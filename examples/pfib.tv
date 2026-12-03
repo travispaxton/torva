@@ -1,0 +1,15 @@
+// Fibonacci, split into parallel tasks down to `depth` levels.
+
+from torva import task
+
+fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn pfib(n: int, depth: int) -> int {
+    if depth == 0 { return fib(n) }
+    a = task.start(pfib, n - 1, depth - 1)
+    b = task.start(pfib, n - 2, depth - 1)
+    return a.wait() + b.wait()
+}

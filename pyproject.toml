@@ -1,0 +1,36 @@
+[project]
+name = "torva"
+version = "0.1.0"
+description = "A lightweight virtual machine that runs programs as fibers across all CPU cores"
+readme = "README.md"
+authors = [
+    { name = "travispaxton", email = "2214573+travispaxton@users.noreply.github.com" }
+]
+requires-python = ">=3.15"
+dependencies = []
+
+[tool.maturin]
+module-name = "torva"
+features = ["python"]
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.rs" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "torva.pyi" }]
+
+[tool.pyrefly]
+project-includes = [
+    "**/*.py*",
+]
+
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "maturin>=1.16.0",
+    "pyrefly>=1.5.1",
+    "pytest>=9.2.0",
+]

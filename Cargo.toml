@@ -1,0 +1,22 @@
+[package]
+name = "torva"
+version = "0.1.0"
+edition = "2024"
+description = "A lightweight virtual machine that runs programs as fibers across all CPU cores"
+readme = "README.md"
+
+[lib]
+name = "torva"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+crossbeam-deque = "0.8.8"
+indexmap = "2.14.2"
+pyo3 = { version = "0.30.1", features = ["abi3-py315"], optional = true }
+
+[features]
+# The Python extension module; maturin enables it.
+python = ["dep:pyo3"]
+# Typed instructions check their operand types even though the verifier proved
+# them, turning a verifier bug into an InternalError instead of undefined behavior.
+checked = []
