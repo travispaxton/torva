@@ -5,13 +5,17 @@
 //! magic "TRVB"
 //! string count, then per string: byte length, UTF-8 bytes
 //! record count, then each record's name (length, bytes), then per record:
-//!               field count, and per field: name length, name bytes, type
+//!               1 if the host declared it or else 0, field count, and per
+//!               field: name length, name bytes, type
 //! type count, then per type: the type
 //! import count, then per import: name length, name bytes, param count,
 //!               param types, return type
 //! function count
-//! per function: name length, name bytes, param count, param types, return
-//!               type, registers, instruction count,
+//! per function: name length, name bytes, param count, param types, default
+//!               count, defaults (each a tag: 0 nil, 1 false, 2 true, 3 int
+//!               then the int, 4 float then the float, 5 string then its
+//!               length and bytes, 6 empty list, 7 empty map), return type,
+//!               registers, instruction count,
 //!               then per instruction: opcode byte, operands in table order,
 //!               then handler count and per handler: start, end, target, reg,
 //!               then line count and per line: start, line
@@ -20,7 +24,7 @@
 use std::sync::Arc;
 
 use crate::program::{Arg, Function, Handler, Import, Kind, Line, Module, Op, RecordDef, Type};
-use crate::value::ErrorKind;
+use crate::value::{ErrorKind, Value};
 
 pub const MAGIC: &[u8; 4] = b"TRVB";
 
@@ -37,6 +41,7 @@ pub fn encode(program: &Module) -> Vec<u8> {
         out.extend_from_slice(record.name.as_bytes());
     }
     for record in &program.records {
+        uint(&mut out, record.host.into());
         uint(&mut out, record.fields.len() as u64);
         for (name, t) in &record.fields {
             uint(&mut out, name.len() as u64);
@@ -65,6 +70,10 @@ pub fn encode(program: &Module) -> Vec<u8> {
         uint(&mut out, function.params.len() as u64);
         for param in &function.params {
             write_type(&mut out, param);
+        }
+        uint(&mut out, function.defaults.len() as u64);
+        for value in &function.defaults {
+            write_default(&mut out, value);
         }
         write_type(&mut out, &function.returns);
         uint(&mut out, function.registers.into());
@@ -132,6 +141,31 @@ fn write_type(out: &mut Vec<u8>, t: &Type) {
     }
 }
 
+/// A parameter's default: a tag, then any payload.
+fn write_default(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Nil => out.push(0),
+        Value::Bool(false) => out.push(1),
+        Value::Bool(true) => out.push(2),
+        Value::Int(i) => {
+            out.push(3);
+            uint(out, ((i << 1) ^ (i >> 63)) as u64);
+        }
+        Value::Float(x) => {
+            out.push(4);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        Value::Str(s) => {
+            out.push(5);
+            uint(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        Value::List(_) => out.push(6),
+        // The verifier allows nothing else.
+        _ => out.push(7),
+    }
+}
+
 fn uint(out: &mut Vec<u8>, mut n: u64) {
     loop {
         let byte = (n & 0x7f) as u8;
@@ -163,6 +197,11 @@ fn decode_program(r: &mut Reader) -> Result<Module, String> {
     }
     let mut records = Vec::new();
     for name in &names {
+        let host = match r.uint()? {
+            0 => false,
+            1 => true,
+            other => return Err(format!("invalid host flag {other} for record {name}")),
+        };
         let mut fields = Vec::new();
         for _ in 0..r.uint()? {
             fields.push((r.text()?, r.type_(&names)?));
@@ -170,6 +209,7 @@ fn decode_program(r: &mut Reader) -> Result<Module, String> {
         records.push(RecordDef {
             name: name.clone(),
             fields,
+            host,
         });
     }
     let mut types = Vec::new();
@@ -195,6 +235,10 @@ fn decode_program(r: &mut Reader) -> Result<Module, String> {
         let mut params = Vec::new();
         for _ in 0..r.uint()? {
             params.push(r.type_(&names)?);
+        }
+        let mut defaults = Vec::new();
+        for _ in 0..r.uint()? {
+            defaults.push(r.default()?);
         }
         let returns = r.type_(&names)?;
         let registers = r.small()?;
@@ -257,6 +301,7 @@ fn decode_program(r: &mut Reader) -> Result<Module, String> {
         functions.push(Function {
             name,
             params,
+            defaults,
             returns,
             registers,
             code,
@@ -284,6 +329,25 @@ impl<'a> Reader<'a> {
         let slice = &self.bytes[self.pos..end.ok_or("unexpected end of input")?];
         self.pos += n;
         Ok(slice)
+    }
+
+    fn default(&mut self) -> Result<Value, String> {
+        Ok(match self.byte()? {
+            0 => Value::Nil,
+            1 => Value::Bool(false),
+            2 => Value::Bool(true),
+            3 => {
+                let n = self.uint()?;
+                Value::Int((n >> 1) as i64 ^ -((n & 1) as i64))
+            }
+            4 => Value::Float(f64::from_le_bytes(
+                self.take(8)?.try_into().expect("took 8 bytes"),
+            )),
+            5 => Value::from(self.text()?.as_str()),
+            6 => Value::List(Arc::new(Vec::new())),
+            7 => Value::Map(Arc::new(Vec::new())),
+            tag => return Err(format!("unknown default tag {tag}")),
+        })
     }
 
     fn text(&mut self) -> Result<String, String> {

@@ -59,6 +59,7 @@ const OPS: &[(&str, &str)] = &[
     ("div_float", "rrr"),
     ("rem_float", "rrr"),
     ("neg_float", "rr"),
+    ("round_float", "rr"),
     ("lt_float", "rrr"),
     ("eq_float", "rrr"),
     ("ne_float", "rrr"),
@@ -95,9 +96,13 @@ fn program(u: &mut Unstructured) -> Result<(String, Vec<Signature>)> {
     let mut text = String::new();
     for (f, sig) in signatures.iter().enumerate() {
         let regs = sig.registers;
-        let reg = |u: &mut Unstructured| -> Result<String> { Ok(format!("r{}", u.int_in_range(0..=regs - 1)?)) };
+        let reg = |u: &mut Unstructured| -> Result<String> {
+            Ok(format!("r{}", u.int_in_range(0..=regs - 1)?))
+        };
         let length = u.int_in_range(1..=24)?;
-        let label = |u: &mut Unstructured| -> Result<String> { Ok(format!("L{}", u.int_in_range(0..=length)?)) };
+        let label = |u: &mut Unstructured| -> Result<String> {
+            Ok(format!("L{}", u.int_in_range(0..=length)?))
+        };
         let _ = write!(
             text,
             "(func f{f} (params {}) (returns {}) (registers {regs})",
@@ -160,10 +165,10 @@ fuzz_target!(|data: &[u8]| {
     if std::env::var_os("TORVA_FUZZ_PRINT").is_some() {
         eprintln!("{text}");
     }
-    let Ok(program) = Module::from_text(&text) else {
+    let Ok(module) = Module::from_text(&text) else {
         return;
     };
-    let vm = VirtualMachine::builder(program)
+    let vm = VirtualMachine::builder()
         .workers(2)
         .limits(Limits {
             fuel: Some(20_000),
@@ -173,17 +178,26 @@ fuzz_target!(|data: &[u8]| {
             ..Limits::default()
         })
         .build()
-        .expect("a loaded program with no imports builds");
+        .expect("a VM with valid limits and workers builds");
     for (f, sig) in signatures.iter().enumerate() {
-        let Ok(args) = sig.params.iter().map(|t| argument(&mut u, t)).collect::<Result<Vec<_>>>() else {
+        let Ok(args) = sig
+            .params
+            .iter()
+            .map(|t| argument(&mut u, t))
+            .collect::<Result<Vec<_>>>()
+        else {
             return;
         };
         // Arguments of type any or error get nil, which `run` may reject.
-        let Ok(call) = vm.run(&format!("f{f}"), args) else {
+        let Ok(call) = vm.run(&module, &format!("f{f}"), args) else {
             continue;
         };
         if let Err(error) = call.wait() {
-            assert_ne!(error.value, Value::Error(ErrorKind::InternalError), "{error}\n{text}");
+            assert_ne!(
+                error.value,
+                Value::Error(ErrorKind::InternalError),
+                "{error}\n{text}"
+            );
         }
     }
 });

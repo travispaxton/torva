@@ -24,10 +24,8 @@ async def fetch_price(item: str) -> float:
 
 async def main() -> None:
     program = torva.compile((HERE / "host.tv").read_text())
-    vm = torva.VirtualMachine(
-        program, functions={"log": log, "fetch_price": fetch_price}
-    )
-    print(await vm.run("total", "apple", "bread"))
+    vm = torva.VirtualMachine(functions={"log": log, "fetch_price": fetch_price})
+    print(await vm.run(program, "total", "apple", "bread"))
 
 
 asyncio.run(main())

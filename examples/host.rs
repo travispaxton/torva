@@ -10,7 +10,7 @@ use torva::{Value, VirtualMachine};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let program = torva::compile(include_str!("host.tv"))?;
-    let vm = VirtualMachine::builder(program)
+    let vm = VirtualMachine::builder()
         // Runs on the worker thread that calls it.
         .function("log", |args| {
             if let [Value::Str(message)] = args {
@@ -31,7 +31,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             });
         })
         .build()?;
-    let total = vm.run("total", vec![Value::from("apple"), Value::from("bread")])?;
+    // One VM runs any number of modules.
+    let total = vm.run(
+        &program,
+        "total",
+        vec![Value::from("apple"), Value::from("bread")],
+    )?;
     println!("{}", total.wait()?);
     Ok(())
 }

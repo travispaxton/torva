@@ -8,45 +8,105 @@ use std::thread::{self, JoinHandle};
 use crate::fiber::{Context, OnExit, Outcome};
 use crate::limits::Limits;
 use crate::program::Module;
-use crate::scheduler::{self, Host, Reply, Shared, Tracer};
+use crate::scheduler::{self, Host, Level, Loaded, Logger, Reply, Shared, Tracer};
 use crate::value::{ErrorKind, Exception, Value};
 
-/// Runs a program's functions as fibers on a pool of worker threads.
+/// Runs modules' functions as fibers on a pool of worker threads, any number
+/// of modules at once: `run` calls a module's function once, and `function`
+/// binds one to call many times.
 pub struct VirtualMachine {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
 }
 
+/// A module loaded on a VM: its imports resolved to that VM's host functions.
+#[derive(Clone)]
+pub(crate) struct Program(pub(crate) Arc<Loaded>);
+
+impl Program {
+    #[cfg(feature = "python")]
+    pub(crate) fn module(&self) -> &Module {
+        &self.0.module
+    }
+}
+
+/// A module's function, bound to a VM by `VirtualMachine::function`, with the
+/// module's imports resolved once.
+pub struct Function<'vm> {
+    vm: &'vm VirtualMachine,
+    program: Program,
+    name: String,
+}
+
+impl Function<'_> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Runs the function in a new fiber, as `VirtualMachine::run` does.
+    pub fn call(&self, args: Vec<Value>) -> Result<Call, String> {
+        self.vm.call(&self.program, &self.name, args)
+    }
+}
+
 impl VirtualMachine {
-    /// Starts configuring a VM for `program`, including the host functions it imports.
-    pub fn builder(program: Module) -> Builder {
+    /// Starts configuring a VM: the host functions modules may import, its
+    /// limits and its workers.
+    pub fn builder() -> Builder {
         Builder {
-            program,
             functions: HashMap::new(),
             workers: None,
             limits: Limits::default(),
             trace: None,
+            logger: None,
         }
     }
 
-    /// `hosts` implement `program.imports`, in order.
+    /// `hosts` are the host functions, by name.
     pub(crate) fn with_hosts(
-        program: Module,
-        hosts: Vec<Host>,
+        hosts: HashMap<String, Host>,
         limits: Limits,
         workers: usize,
         trace: Option<Tracer>,
+        logger: Option<Logger>,
     ) -> VirtualMachine {
-        let (shared, threads) = scheduler::start(program, hosts, limits, workers, trace);
+        let (shared, threads) = scheduler::start(hosts, limits, workers, trace, logger);
         VirtualMachine { shared, threads }
     }
 
-    /// Runs `name` in a new fiber. Arguments are checked against its parameter
-    /// types, and ints passed for float parameters are converted.
-    pub fn run(&self, name: &str, args: Vec<Value>) -> Result<Call, String> {
+    /// Resolves `module`'s imports to the VM's host functions. Fails if it
+    /// imports a function the VM wasn't given.
+    pub(crate) fn load(&self, module: &Module) -> Result<Program, String> {
+        self.shared.load(module.clone()).map(Program)
+    }
+
+    /// Runs `module`'s function `name` in a new fiber. Arguments are checked
+    /// against its parameter types, and ints passed for float parameters are
+    /// converted. Fails if the module imports a function the VM wasn't given.
+    pub fn run(&self, module: &Module, name: &str, args: Vec<Value>) -> Result<Call, String> {
+        self.call(&self.load(module)?, name, args)
+    }
+
+    /// `module`'s function `name`, to call any number of times, with the
+    /// module loaded once. Fails if the module has no such function or
+    /// imports a function the VM wasn't given.
+    pub fn function(&self, module: &Module, name: &str) -> Result<Function<'_>, String> {
+        let program = self.load(module)?;
+        if module.function(name).is_none() {
+            return Err(format!("no function {name}"));
+        }
+        Ok(Function {
+            vm: self,
+            program,
+            name: name.to_string(),
+        })
+    }
+
+    fn call(&self, program: &Program, name: &str, args: Vec<Value>) -> Result<Call, String> {
         let state = Arc::new(CallState::default());
         let finisher = Finisher(Some(state.clone()));
         self.start(
+            program,
             name,
             args,
             Box::new(move |outcome| finisher.finish(outcome)),
@@ -59,39 +119,45 @@ impl VirtualMachine {
     /// starts inherit `context`.
     pub(crate) fn start(
         &self,
+        program: &Program,
         name: &str,
         mut args: Vec<Value>,
         on_exit: OnExit,
         context: Option<Context>,
     ) -> Result<(), String> {
-        let program = &self.shared.program;
+        let loaded = &program.0;
+        let program = &loaded.module;
         let func = program
             .function(name)
             .ok_or_else(|| format!("no function {name}"))?;
-        let params = &program.functions[func as usize].params;
-        if args.len() != params.len() {
+        let function = &program.functions[func as usize];
+        let params = &function.params;
+        let required = params.len() - function.defaults.len();
+        if args.len() < required || args.len() > params.len() {
+            let takes = if required == params.len() {
+                required.to_string()
+            } else {
+                format!("{required} to {}", params.len())
+            };
             return Err(format!(
-                "{name} takes {} arguments, got {}",
-                params.len(),
+                "{name} takes {takes} arguments, got {}",
                 args.len()
             ));
         }
+        // Arguments left out get the function's defaults.
+        let given = args.len();
+        args.extend(function.defaults[given - required..].iter().cloned());
         for (i, (arg, param)) in args.iter_mut().zip(params).enumerate() {
             *arg = param
                 .coerce(std::mem::take(arg), &program.records)
                 .map_err(|e| format!("argument {i} of {name} is {e}"))?;
         }
-        self.shared.submit(func, &args, on_exit, context);
+        self.shared.submit(loaded, func, &args, on_exit, context);
         Ok(())
     }
 
     /// Raises `Interrupted` in fibers started by `run` and `Cancelled` in the
     /// tasks they start, at each one's next jump, call or wait.
-    #[cfg(feature = "python")]
-    pub(crate) fn module(&self) -> &Module {
-        &self.shared.program
-    }
-
     pub fn interrupt(&self) {
         self.shared.interrupt();
     }
@@ -107,14 +173,14 @@ impl Drop for VirtualMachine {
     }
 }
 
-/// Configures a `VirtualMachine`: the functions a program imports, and how
-/// many worker threads run its fibers.
+/// Configures a `VirtualMachine`: the functions programs may import, and how
+/// many worker threads run their fibers.
 pub struct Builder {
-    program: Module,
     functions: HashMap<String, Host>,
     workers: Option<usize>,
     limits: Limits,
     trace: Option<Tracer>,
+    logger: Option<Logger>,
 }
 
 impl Builder {
@@ -161,39 +227,31 @@ impl Builder {
         self
     }
 
+    /// Calls `f` with each message programs log with `log.debug`,
+    /// `log.info`, `log.warning` or `log.error`, on the worker thread running
+    /// the program. Without a logger, logging does nothing.
+    pub fn logger(mut self, f: impl Fn(Level, &str) + Send + Sync + 'static) -> Builder {
+        self.logger = Some(Box::new(f));
+        self
+    }
+
     /// The number of worker threads; by default, one per core.
     pub fn workers(mut self, workers: usize) -> Builder {
         self.workers = Some(workers);
         self
     }
 
-    /// Fails if an import has no function, a function matches no import, or
-    /// there are no workers.
-    pub fn build(mut self) -> Result<VirtualMachine, String> {
-        let hosts = self
-            .program
-            .imports
-            .iter()
-            .map(|import| {
-                self.functions.remove(&import.name).ok_or_else(|| {
-                    format!(
-                        "the program imports {}, but no function was given for it",
-                        import.name
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(name) = self.functions.keys().next() {
-            return Err(format!("the program does not import {name}"));
-        }
+    /// Fails if `host_times` names a function the VM isn't given, or there
+    /// are no workers.
+    pub fn build(self) -> Result<VirtualMachine, String> {
         if let Some(name) = self
             .limits
             .host_times
             .keys()
-            .find(|name| !self.program.imports.iter().any(|i| &i.name == *name))
+            .find(|name| !self.functions.contains_key(*name))
         {
             return Err(format!(
-                "host_times names {name}, which the program does not import"
+                "host_times names {name}, which is not a function given"
             ));
         }
         let workers = self
@@ -203,11 +261,11 @@ impl Builder {
             return Err("workers must be at least 1".into());
         }
         Ok(VirtualMachine::with_hosts(
-            self.program,
-            hosts,
+            self.functions,
             self.limits,
             workers,
             self.trace,
+            self.logger,
         ))
     }
 }

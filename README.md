@@ -30,15 +30,29 @@ record Point { x: float, y: float }
 
 fn centroid(points: list[Point]) -> Point {
     sum = Point { x: 0, y: 0 }
-    i = 0
-    while i < len(points) {
-        sum.x = sum.x + points[i].x
-        sum.y = sum.y + points[i].y
-        i = i + 1
+    for p in points {
+        sum.x = sum.x + p.x
+        sum.y = sum.y + p.y
     }
     return Point { x: sum.x / len(points), y: sum.y / len(points) }
 }
 ```
+
+A parameter can have a default, a literal that calls leaving it out pass
+instead: `fn greet(name: str, greeting: str = "hello")` can be called as
+`greet("ann")`. Defaults are `nil`, `true`, `false`, numbers, strings, `[]`
+or `{}`, and parameters with defaults come last. A host function's defaults
+come from its Python signature (`def log(message: str, level: int = 1)`) or,
+in Rust, `Signature::defaults`. A module stores its functions' defaults, so a
+host calling one with `run` or `function` can leave those arguments out too.
+
+`for item in list { }` runs its body for each item of a list, and
+`for i, item in list { }` gives each one's index too. To loop over a map, loop
+over its `keys()`. The list's length is read once, before the first run, so
+appending to it in the body doesn't make the loop run longer. `while cond { }`
+loops while a condition holds. In either loop, `break` leaves the loop and
+`continue` goes on to the next run; leaving a `try` this way runs its
+`finally` first.
 
 Lists (`list[T]`), maps (`map[K, V]`, keyed by `int`, `str` or `bool`) and
 records live in each fiber's own heap, which has its own garbage collector.
@@ -64,6 +78,21 @@ their types, so calls to them are checked when compiling and again when the VM
 loads the program. `task.start` runs a function in a new fiber, and `.wait()`
 returns its result or raises its error.
 
+The built-in functions are `len`, `str`, `int` and `float`. `from torva import
+math` adds:
+
+| Function | Returns |
+|---|---|
+| `math.abs(x)` | `x` without its sign, an `int` for an `int` |
+| `math.min(a, b)`, `math.max(a, b)` | the smaller or larger, an `int` if both are |
+| `math.round(x)` | the nearest `int`, halves away from zero: `math.round(-2.5)` is `-3` |
+
+`from torva import log` adds `log.debug`, `log.info`, `log.warning` and
+`log.error`, which each take a value of any type and hand it to the VM's
+logger at that level, as `str` would show it: the `logger` a Python
+`VirtualMachine` is given, or `Builder::logger` in Rust. Without a logger,
+they do nothing.
+
 ## Python
 
 [examples/host.py](examples/host.py) supplies the functions and runs `total`:
@@ -84,8 +113,8 @@ async def fetch_price(item: str) -> float:
 
 async def main() -> None:
     program = torva.compile(open("examples/host.tv").read())
-    vm = torva.VirtualMachine(program, functions={"log": log, "fetch_price": fetch_price})
-    print(await vm.run("total", "apple", "bread"))
+    vm = torva.VirtualMachine(functions={"log": log, "fetch_price": fetch_price})
+    print(await vm.run(program, "total", "apple", "bread"))
 
 
 asyncio.run(main())
@@ -97,6 +126,9 @@ $ uv run examples/host.py
 2.75
 ```
 
+- One VM runs any number of modules, side by side: pass the module to
+  `vm.run(module, ...)` or `vm.function(module, ...)`. The VM's functions are
+  available to every module, and each module may import any of them.
 - `vm.run` returns an asyncio future. The VM's worker threads run the program
   without the GIL, so your event loop keeps going.
 - `async def` functions are awaited on that event loop. Plain functions run in
@@ -105,6 +137,117 @@ $ uv run examples/host.py
 - A Python host can leave the types out (`from host import fetch_price`) and
   pass the functions to the compiler instead, which reads their annotations:
   `torva.compile(source, {"fetch_price": fetch_price})`.
+
+### Records from the host
+
+A `torva.Record` subclass declares a record type for programs, so they use it
+without declaring it. The class name is the record's name and its annotations
+are the fields, in order. Records the program returns come back as instances
+of the class.
+
+```python
+class Request(torva.Record):
+    method: str
+    path: str
+
+
+class Response(torva.Record):
+    status: int
+    body: str
+
+
+def route(req: Request) -> Response: ...  # a stub: only its annotations count
+
+
+program = torva.compile(
+    "fn route(req: Request) -> Response { return Response { status: 200, body: req.path } }",
+    exports={"route": route},
+)
+vm = torva.VirtualMachine()
+response = await vm.function(program, "route", route)(Request(method="GET", path="/"))
+assert isinstance(response, Response)
+```
+
+- `compile` finds the record classes that `host` and `exports` annotations
+  name, and those their fields name. List any others the program uses in
+  `records=[...]`.
+- A program that declares a record with the same name fails to compile.
+- `Module.check` compares the host's records with the module's by name and
+  field layout, so a module compiled against an older `Request` is refused.
+  After `check`, the module's records come back as the host's classes.
+- In Rust, pass `RecordDef`s to `compile_with` and `Module::check`. A
+  signature names the host's record `i` as `Type::Record(i, name)`.
+
+#### Resolving records as they're used
+
+Instead of listing records up front, a host can decide on each one the
+program asks for. `resolve` gets each capitalized name the source uses as a
+type or record literal without declaring it, and returns a `Record` subclass,
+or None to leave it unknown:
+
+```python
+module = torva.compile(source, resolve=lambda name: ALLOWED.get(name))
+module.host_records  # ["User"]: the records it took from the host
+```
+
+`Module.check(exports, resolve=...)` asks again for each of a loaded module's
+host records, so a record the host no longer allows, or whose fields changed,
+stops the module from loading.
+
+#### Generic host functions
+
+A host function with a record type parameter is called with a record, and its
+return type follows that record:
+
+```python
+def query[T: torva.Record](
+    record: type[T], sql: str
+) -> list[T]: ...  # record is the class the program named
+
+
+module = torva.compile(
+    'from host import query\nfn names() -> list[User] { return query[User]("...") }',
+    host={"query": query},
+    resolve=lambda name: ALLOWED.get(name),
+)
+```
+
+Each use becomes its own import, `query.User`, typed `(str, str) -> list[User]`,
+which the VM runs with the host's `query`. Only the host's records can be
+used this way.
+
+#### Checking host calls
+
+`checks` maps host function names to functions the compiler calls for each
+call of that host function, so a host can reject arguments before the program
+runs. Each gets the record class (for a generic function), then a `torva.Arg`
+for each argument: its `type` in the source, its `value` if it's a `literal`,
+its `items` if it's a list literal, and its `entries`, pairs of `Arg`s, if it's
+a map literal. An exception fails the compile:
+
+```python
+def query[T: torva.Record](record: type[T], sql: str, params: list[Any]) -> list[T]: ...
+
+
+def check_query(record: type[torva.Record], sql: torva.Arg, params: torva.Arg) -> None:
+    if not sql.literal:
+        raise ValueError("the SQL must be a string literal")
+    if params.items is None:
+        raise ValueError("the params must be a list literal")
+    types = [item.type for item in params.items]  # ["str", "int"] for [name, 1]
+
+
+torva.compile(source, host={"query": query}, checks={"query": check_query})
+# CompileError: line 3: query[User]: the SQL must be a string literal
+```
+
+A parameter annotated `typing.Any` takes a value of any type, and a list
+literal can go where a `list[Any]` is wanted, so `[name, 1]` passes a `str`
+and an `int`. Torva source has no `any` type itself.
+
+From Rust, `compile_checked` takes a closure that gets each `HostCall`
+(`function`, `record`, `args` and `line`, each `Arg` with `ty`, `value`,
+`items` and `entries`) and returns `Err(message)` to fail the compile.
 
 ## Rust
 
@@ -116,7 +259,7 @@ use std::thread;
 use torva::{Value, VirtualMachine};
 
 let program = torva::compile(include_str!("host.tv"))?;
-let vm = VirtualMachine::builder(program)
+let vm = VirtualMachine::builder()
     // Runs on the worker thread that calls it; keep it quick.
     .function("log", |args| {
         if let [Value::Str(message)] = args {
@@ -137,7 +280,7 @@ let vm = VirtualMachine::builder(program)
     })
     .build()?;
 
-let total = vm.run("total", vec![Value::from("apple"), Value::from("bread")])?;
+let total = vm.run(&program, "total", vec![Value::from("apple"), Value::from("bread")])?;
 println!("{}", total.wait()?);   // or `total.await` in any async runtime
 ```
 
@@ -149,7 +292,10 @@ $ cargo run --example host
 
 - `function_async` callbacks don't hold up a worker thread while they wait.
 - Returning `Err(message)` raises a `HostError` the program can catch.
-- `build()` fails if the program imports a function you didn't provide.
+- One VM runs any number of modules. `vm.run(&module, ...)` calls a function
+  once; `vm.function(&module, name)` returns a `Function` to `call` many
+  times, with the module's imports resolved once. Both fail if the module
+  imports a function you didn't provide.
 
 ## Sandboxing
 
@@ -173,12 +319,18 @@ waits on, the call raises `Deadlock`, which the program cannot catch either.
 | Seconds a host function may take to reply | `host_time=`, `host_times={name: s}` | `host_time`, `host_times` |
 
 ```python
-vm = torva.VirtualMachine(program, functions=..., fuel=10_000_000, time=2.0,
-                          memory=64 << 20, cores=2, host_times={"fetch_price": 1.0})
+vm = torva.VirtualMachine(
+    functions=...,
+    fuel=10_000_000,
+    time=2.0,
+    memory=64 << 20,
+    cores=2,
+    host_times={"fetch_price": 1.0},
+)
 ```
 
 ```rust
-let vm = VirtualMachine::builder(program)
+let vm = VirtualMachine::builder()
     .limits(Limits { fuel: Some(10_000_000), cores: Some(2), ..Limits::default() })
     .build()?;
 ```

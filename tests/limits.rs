@@ -89,16 +89,24 @@ const PROGRAM: &str = r#"
   (ret r4))
 "#;
 
-fn vm(limits: Limits) -> VirtualMachine {
-    VirtualMachine::builder(Module::from_text(PROGRAM).unwrap())
+/// A VM and the module to run on it.
+type Loaded = (VirtualMachine, Module);
+
+fn loaded(vm: VirtualMachine, module: Module) -> Loaded {
+    (vm, module)
+}
+
+fn vm(limits: Limits) -> Loaded {
+    let vm = VirtualMachine::builder()
         .limits(limits)
         .workers(4)
         .build()
-        .unwrap()
+        .unwrap();
+    loaded(vm, Module::from_text(PROGRAM).unwrap())
 }
 
-fn run(vm: &VirtualMachine, name: &str, args: Vec<Value>) -> Result<Value, Exception> {
-    vm.run(name, args).unwrap().wait()
+fn run((vm, program): &Loaded, name: &str, args: Vec<Value>) -> Result<Value, Exception> {
+    vm.run(program, name, args).unwrap().wait()
 }
 
 fn exceeded(result: Result<Value, Exception>, limit: &str) {
@@ -220,7 +228,7 @@ fn host_panics_and_silence() {
          (func wait (params) (returns int) (registers 1) (call_host r0 silent r0 0) (ret r0))",
     )
     .unwrap();
-    let vm = VirtualMachine::builder(program)
+    let vm = VirtualMachine::builder()
         .function("boom", |_| panic!("kaboom"))
         .function_async("silent", |_, reply| std::mem::forget(reply))
         .limits(Limits {
@@ -230,6 +238,7 @@ fn host_panics_and_silence() {
         .workers(1)
         .build()
         .unwrap();
+    let vm = loaded(vm, program);
     for _ in 0..3 {
         // The single worker survives each panic.
         let error = run(&vm, "boom_once", vec![]).unwrap_err();
@@ -256,7 +265,7 @@ fn host_times_per_function() {
          (func call_quick (params) (returns int) (registers 1) (call_host r0 quick r0 0) (ret r0))",
     )
     .unwrap();
-    let vm = VirtualMachine::builder(program)
+    let vm = VirtualMachine::builder()
         .function_async("slow", |_, reply| std::mem::forget(reply))
         .function_async("quick", |_, reply| std::mem::forget(reply))
         .limits(Limits {
@@ -266,6 +275,7 @@ fn host_times_per_function() {
         })
         .build()
         .unwrap();
+    let vm = loaded(vm, program);
     let message = |name| run(&vm, name, vec![]).unwrap_err().message;
     assert_eq!(
         message("call_quick"),
@@ -276,7 +286,7 @@ fn host_times_per_function() {
         "call_slow instruction 0: slow did not reply within 300ms"
     );
 
-    let unknown = VirtualMachine::builder(Module::from_text("").unwrap())
+    let unknown = VirtualMachine::builder()
         .limits(Limits {
             host_times: [("nope".to_string(), Duration::from_secs(1))].into(),
             ..Limits::default()
@@ -286,7 +296,7 @@ fn host_times_per_function() {
         .unwrap();
     assert_eq!(
         unknown,
-        "host_times names nope, which the program does not import"
+        "host_times names nope, which is not a function given"
     );
 }
 
@@ -321,10 +331,8 @@ fn handler_loops_are_limited() {
             "time",
         ),
     ] {
-        let vm = VirtualMachine::builder(program())
-            .limits(limits)
-            .build()
-            .unwrap();
+        let vm = VirtualMachine::builder().limits(limits).build().unwrap();
+        let vm = loaded(vm, program());
         exceeded(run(&vm, "retry", vec![]), limit);
     }
 }

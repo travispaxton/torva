@@ -154,8 +154,15 @@ const PROGRAM: &str = r#"
   (ret r1))
 "#;
 
-fn vm(limits: Limits) -> VirtualMachine {
-    VirtualMachine::builder(Module::from_text(PROGRAM).unwrap())
+/// A VM and the module to run on it.
+type Loaded = (VirtualMachine, Module);
+
+fn loaded(vm: VirtualMachine, module: Module) -> Loaded {
+    (vm, module)
+}
+
+fn vm(limits: Limits) -> Loaded {
+    let vm = VirtualMachine::builder()
         .function("summarize", |args| match args {
             [Value::List(items)] => {
                 let total = items
@@ -174,11 +181,12 @@ fn vm(limits: Limits) -> VirtualMachine {
         })
         .limits(limits)
         .build()
-        .unwrap()
+        .unwrap();
+    loaded(vm, Module::from_text(PROGRAM).unwrap())
 }
 
-fn run(vm: &VirtualMachine, name: &str, args: Vec<Value>) -> Result<Value, Exception> {
-    vm.run(name, args).unwrap().wait()
+fn run((vm, program): &Loaded, name: &str, args: Vec<Value>) -> Result<Value, Exception> {
+    vm.run(program, name, args).unwrap().wait()
 }
 
 fn ints(values: &[i64]) -> Value {
@@ -274,7 +282,7 @@ fn records() {
     );
     let missing = Value::Map(Arc::new(vec![(Value::from("x"), Value::Float(1.0))]));
     assert_eq!(
-        vm.run("moved", vec![missing, Value::Float(1.0)])
+        vm.0.run(&vm.1, "moved", vec![missing, Value::Float(1.0)])
             .err()
             .unwrap(),
         "argument 0 of moved is Point is missing field y"
@@ -373,7 +381,7 @@ fn verifier_rejects_unsound_heap_use() {
 fn memory_limit_covers_tasks() {
     // One worker runs the tasks in the order they start, so every unclaimed
     // result is stored before the caller resumes.
-    let vm = VirtualMachine::builder(Module::from_text(PROGRAM).unwrap())
+    let vm = VirtualMachine::builder()
         .function("summarize", |_| Ok(Value::Nil))
         .limits(Limits {
             memory: Some(1 << 20),
@@ -382,6 +390,7 @@ fn memory_limit_covers_tasks() {
         .workers(1)
         .build()
         .unwrap();
+    let vm = loaded(vm, Module::from_text(PROGRAM).unwrap());
     // Each 10,000-int result is about 160 KB: eight taken one at a time fit in
     // 1 MB, eight left waiting at once do not.
     assert_eq!(run(&vm, "drain", vec![Value::Int(8)]), Ok(Value::Int(8)));

@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::heap::Heap;
 use crate::limits::{Budget, REGISTER};
-use crate::program::{Module, Reg};
+use crate::program::Reg;
+use crate::scheduler::Loaded;
 use crate::value::{Exception, TaskId, Value};
 
 pub type Outcome = Result<Value, Exception>;
@@ -48,6 +49,8 @@ pub struct Frame {
 }
 
 pub struct Fiber {
+    /// The program it runs, which the tasks it starts run too.
+    pub program: Arc<Loaded>,
     pub frames: Vec<Frame>,
     pub regs: Vec<Value>,
     pub finish: Finish,
@@ -75,7 +78,7 @@ impl Fiber {
     /// copied into the new fiber's heap.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        program: &Module,
+        program: &Arc<Loaded>,
         id: u64,
         func: u32,
         args: &[Value],
@@ -84,12 +87,13 @@ impl Fiber {
         context: Option<Context>,
         budget: Option<Arc<Budget>>,
     ) -> Box<Fiber> {
-        let function = &program.functions[func as usize];
+        let module = &program.module;
+        let function = &module.functions[func as usize];
         let mut heap = Heap::default();
         let mut regs = args
             .iter()
             .map(|arg| {
-                heap.import(arg, &|name| program.record(name))
+                heap.import(arg, &|name| module.record(name))
                     .expect("arguments were checked or copied out of another heap")
                     .0
             })
@@ -100,6 +104,7 @@ impl Fiber {
             budget.fiber_started();
         }
         Box::new(Fiber {
+            program: program.clone(),
             frames: vec![Frame {
                 func,
                 pc: 0,

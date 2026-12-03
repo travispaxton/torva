@@ -1,6 +1,6 @@
 [project]
 name = "torva"
-version = "0.1.0"
+version = "0.2.0"
 description = "A lightweight virtual machine that runs programs as fibers across all CPU cores"
 readme = "README.md"
 authors = [
@@ -33,4 +33,5 @@ dev = [
     "maturin>=1.16.0",
     "pyrefly>=1.5.1",
     "pytest>=9.2.0",
+    "ruff>=0.17.6",
 ]

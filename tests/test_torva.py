@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 
 import pytest
@@ -106,8 +107,8 @@ def run(
     workers: int | None = None,
 ) -> object:
     async def main() -> object:
-        vm = torva.VirtualMachine(load(program), workers=workers)
-        return await vm.run(function, *args)
+        vm = torva.VirtualMachine(workers=workers)
+        return await vm.run(load(program), function, *args)
 
     return asyncio.run(main())
 
@@ -118,17 +119,17 @@ def test_loop() -> None:
 
 def test_function() -> None:
     async def main() -> list[torva.Value]:
-        vm = torva.VirtualMachine(load(PROGRAM))
-        count = vm.function("count")
+        vm = torva.VirtualMachine()
+        count = vm.function(load(PROGRAM), "count")
         assert count.name == "count" and repr(count) == "<torva function count>"
         with pytest.raises(ValueError, match="no function nope"):
-            vm.function("nope")
+            vm.function(load(PROGRAM), "nope")
         return [await count(10), await count(20)]
 
     assert asyncio.run(main()) == [10, 20]
 
 
-def test_logger() -> None:
+def test_trace() -> None:
     logger = logging.getLogger("torva.test")
     logger.setLevel(logging.DEBUG)
     lines: list[str] = []
@@ -141,8 +142,8 @@ def test_logger() -> None:
     program = torva.compile("fn add(a: int, b: int) -> int { return a + b }")
 
     async def main() -> object:
-        vm = torva.VirtualMachine(program, logger=logger)
-        result = await vm.function("add")(2, 3)
+        vm = torva.VirtualMachine(logger=logger, trace=True)
+        result = await vm.function(program, "add")(2, 3)
         # Lines are logged on their own thread, which may lag the result.
         for _ in range(100):
             if len(lines) == 2:
@@ -157,10 +158,86 @@ def test_logger() -> None:
     ]
 
 
+def test_log() -> None:
+    logger = logging.getLogger("torva.test.log")
+    logger.setLevel(logging.DEBUG)
+    records: list[tuple[int, str]] = []
+
+    class Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append((record.levelno, record.getMessage()))
+
+    logger.addHandler(Collect())
+    program = torva.compile(
+        """
+from torva import log
+
+fn greet(name: str) -> str {
+    log.debug("about to greet")
+    log.info("greeting " + name)
+    log.warning("100% sure")
+    log.error("done")
+    log.info(42)
+    log.info([1, 2])
+    log.info(nil)
+    return "hi " + name
+}
+"""
+    )
+
+    async def main(logger: logging.Logger | None) -> object:
+        vm = torva.VirtualMachine(logger=logger)
+        result = await vm.run(program, "greet", "ann")
+        # Lines are logged on their own thread, which may lag the result.
+        for _ in range(100):
+            if len(records) == 7:
+                break
+            await asyncio.sleep(0.01)
+        return result
+
+    assert asyncio.run(main(logger)) == "hi ann"
+    # Only what the program logs: without trace=True, no instructions.
+    assert records == [
+        (logging.DEBUG, "about to greet"),
+        (logging.INFO, "greeting ann"),
+        (logging.WARNING, "100% sure"),
+        (logging.ERROR, "done"),
+        # Anything else is logged as str() shows it.
+        (logging.INFO, "42"),
+        (logging.INFO, "[1, 2]"),
+        (logging.INFO, "nil"),
+    ]
+    # Without a logger, logging does nothing.
+    assert asyncio.run(main(None)) == "hi ann"
+    assert len(records) == 7
+    with pytest.raises(ValueError, match="trace needs a logger"):
+        torva.VirtualMachine(trace=True)
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (
+            'from torva import log\nfn f() { log.fatal("x") }',
+            "line 2: log has no function fatal",
+        ),
+        (
+            'from torva import log\nfn f() { log.info("a", "b") }',
+            "line 2: log.info takes 1 arguments, got 2",
+        ),
+        ('fn f() { log.info("x") }', "line 1: undefined variable log"),
+    ],
+)
+def test_log_errors(source: str, message: str) -> None:
+    with pytest.raises(torva.CompileError, match=re.escape(message)):
+        torva.compile(source)
+
+
 def test_tasks() -> None:
     async def main() -> list[torva.Value]:
-        vm = torva.VirtualMachine(load(PROGRAM))
-        return await asyncio.gather(*(vm.run("pair", n) for n in range(1000)))
+        vm = torva.VirtualMachine()
+        program = load(PROGRAM)
+        return await asyncio.gather(*(vm.run(program, "pair", n) for n in range(1000)))
 
     assert asyncio.run(main()) == [4 * n for n in range(1000)]
 
@@ -310,7 +387,7 @@ def test_binary_errors() -> None:
 
 def test_event_loop_runs_while_vm_works() -> None:
     async def main() -> tuple[int, object]:
-        future = torva.VirtualMachine(load(PROGRAM)).run("count", 20_000_000)
+        future = torva.VirtualMachine().run(load(PROGRAM), "count", 20_000_000)
         ticks = 0
         while not future.done():
             await asyncio.sleep(0)
@@ -328,9 +405,10 @@ def test_fibers_run_in_parallel() -> None:
     fibers = 4
 
     async def timed(count: int) -> float:
-        vm = torva.VirtualMachine(load(PROGRAM), workers=fibers)
+        vm = torva.VirtualMachine(workers=fibers)
+        program = load(PROGRAM)
         start = time.perf_counter()
-        await asyncio.gather(*(vm.run("count", n) for _ in range(count)))
+        await asyncio.gather(*(vm.run(program, "count", n) for _ in range(count)))
         return time.perf_counter() - start
 
     one = asyncio.run(timed(1))
@@ -384,3 +462,23 @@ def test_lists_maps_and_records() -> None:
     nested.append(nested)
     with pytest.raises(ValueError, match="containing itself"):
         run(HEAP, "total", nested)
+
+
+def test_one_vm_runs_many_modules() -> None:
+    def scale(x: int) -> int:
+        return x * 10
+
+    first = torva.compile("fn main(n: int) -> int { return n + 1 }")
+    second = torva.compile(
+        "from host import scale\nfn main(n: int) -> int { return scale(n) }",
+        {"scale": scale},
+    )
+
+    async def main() -> list[torva.Value]:
+        vm = torva.VirtualMachine(functions={"scale": scale})
+        both = vm.function(second, "main")
+        return await asyncio.gather(
+            *(vm.run(first, "main", n) for n in range(3)), *(both(n) for n in range(3))
+        )
+
+    assert asyncio.run(main()) == [1, 2, 3, 0, 10, 20]

@@ -12,6 +12,11 @@
 //!   (handler try_start try_end on_error r4))   ; catch throws in try_start..try_end
 //! ```
 //!
+//! A function whose last parameters have defaults lists them after its
+//! params: `(func greet (params str str) (defaults "hello") ...)`. Each is
+//! `nil`, `true`, `false`, a number, a string, `list` (an empty list) or `map`
+//! (an empty map).
+//!
 //! Directives (`label`, `handler`, `line`) may appear anywhere in a function
 //! body. `(line N)` says the instructions after it come from source line N.
 
@@ -20,9 +25,10 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use crate::program::{
-    Arg, Function, Handler, Import, Kind, Line, Module, Op, RecordDef, Type, is_symbol,
+    Arg, Function, Handler, Import, Kind, Line, Module, Op, RecordDef, Type, is_import_name,
+    is_symbol,
 };
-use crate::value::{ErrorKind, Str};
+use crate::value::{ErrorKind, Str, Value};
 
 enum Sexp {
     Atom(String, usize),
@@ -102,7 +108,10 @@ impl Names {
 
 pub fn parse(text: &str) -> Result<Module, String> {
     let forms = read(text)?;
-    let record_forms: Vec<&Sexp> = forms.iter().filter(|f| head(f) == Some("record")).collect();
+    let record_forms: Vec<&Sexp> = forms
+        .iter()
+        .filter(|f| matches!(head(f), Some("record" | "host_record")))
+        .collect();
     let mut names = Names::default();
     // Record names come first, since any type may name any record.
     for (index, form) in record_forms.iter().enumerate() {
@@ -135,7 +144,7 @@ pub fn parse(text: &str) -> Result<Module, String> {
         .collect::<Result<Vec<_>, _>>()?;
     let headers = forms
         .iter()
-        .filter(|f| !matches!(head(f), Some("record" | "import")))
+        .filter(|f| !matches!(head(f), Some("record" | "host_record" | "import")))
         .map(|form| header(form, &names))
         .collect::<Result<Vec<_>, _>>()?;
     for (index, i) in imports.iter().enumerate() {
@@ -157,6 +166,7 @@ pub fn parse(text: &str) -> Result<Module, String> {
         functions.push(Function {
             name: h.name.to_string(),
             params: h.params,
+            defaults: h.defaults,
             returns: h.returns,
             registers: h.registers,
             code,
@@ -178,7 +188,7 @@ fn head(form: &Sexp) -> Option<&str> {
     form.list()?.first()?.atom()
 }
 
-/// `(record NAME (FIELD TYPE)...)`
+/// `(record NAME (FIELD TYPE)...)`, or `host_record` for one the host declared.
 fn record(form: &Sexp, names: &Names) -> Result<RecordDef, String> {
     let line = form.line();
     let expected = || format!("line {line}: expected (record NAME (FIELD TYPE)...)");
@@ -186,6 +196,7 @@ fn record(form: &Sexp, names: &Names) -> Result<RecordDef, String> {
         return Err(expected());
     };
     Ok(RecordDef {
+        host: head(form) == Some("host_record"),
         name: name.atom().ok_or_else(expected)?.to_string(),
         fields: fields
             .iter()
@@ -211,7 +222,10 @@ fn import(form: &Sexp, names: &Names) -> Result<Import, String> {
     let [_, name, params, returns] = form.list().ok_or_else(expected)? else {
         return Err(expected());
     };
-    let name = name.atom().filter(|n| is_symbol(n)).ok_or_else(expected)?;
+    let name = name
+        .atom()
+        .filter(|n| is_import_name(n))
+        .ok_or_else(expected)?;
     let parse_type = |text: &str| names.type_(text, line);
     let [returns] = clause(returns, "returns", &expected)?[..] else {
         return Err(expected());
@@ -326,6 +340,7 @@ struct Header<'a> {
     name: &'a str,
     line: usize,
     params: Vec<Type>,
+    defaults: Vec<Value>,
     returns: Type,
     registers: u16,
     body: &'a [Sexp],
@@ -350,7 +365,45 @@ fn clause<'a>(
         .collect()
 }
 
-/// `(func NAME (params TYPE...) (returns TYPE) (registers N) BODY...)`
+/// A default's text: `nil`, `true`, `false`, a number, a string, `list` or
+/// `map`.
+pub(crate) fn default_text(value: &Value) -> String {
+    match value {
+        Value::Nil => "nil".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(n) => n.to_string(),
+        Value::Float(x) => format!("{x:?}"),
+        Value::Str(s) => {
+            let mut out = String::new();
+            quote(&mut out, s);
+            out
+        }
+        Value::List(_) => "list".into(),
+        Value::Map(_) => "map".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn default_value(form: &Sexp) -> Option<Value> {
+    Some(match form {
+        Sexp::Str(s, _) => Value::from(s.as_str()),
+        Sexp::Atom(text, _) => match text.as_str() {
+            "nil" => Value::Nil,
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            "list" => Value::List(Arc::new(Vec::new())),
+            "map" => Value::Map(Arc::new(Vec::new())),
+            text => match text.parse::<i64>() {
+                Ok(n) => Value::Int(n),
+                Err(_) => Value::Float(text.parse().ok()?),
+            },
+        },
+        Sexp::List(..) => return None,
+    })
+}
+
+/// `(func NAME (params TYPE...) [(defaults VALUE...)] (returns TYPE)
+/// (registers N) BODY...)`
 fn header<'a>(form: &'a Sexp, names: &Names) -> Result<Header<'a>, String> {
     let line = form.line();
     let expected = || {
@@ -359,7 +412,22 @@ fn header<'a>(form: &'a Sexp, names: &Names) -> Result<Header<'a>, String> {
         )
     };
     let items = form.list().ok_or_else(expected)?;
-    let [keyword, name, params, returns, registers, body @ ..] = items else {
+    let [keyword, name, params, rest @ ..] = items else {
+        return Err(expected());
+    };
+    let (defaults, rest) = match rest {
+        [first, rest @ ..]
+            if first.list().and_then(|l| l.first()).and_then(Sexp::atom) == Some("defaults") =>
+        {
+            let values = first.list().expect("a list")[1..]
+                .iter()
+                .map(|v| default_value(v).ok_or_else(|| format!("line {line}: invalid default")))
+                .collect::<Result<Vec<_>, _>>()?;
+            (values, rest)
+        }
+        _ => (Vec::new(), rest),
+    };
+    let [returns, registers, body @ ..] = rest else {
         return Err(expected());
     };
     if keyword.atom() != Some("func") {
@@ -382,6 +450,7 @@ fn header<'a>(form: &'a Sexp, names: &Names) -> Result<Header<'a>, String> {
         name,
         line,
         params,
+        defaults,
         returns: parse_type(returns)?,
         registers: registers.parse().map_err(|_| expected())?,
         body,
@@ -582,7 +651,8 @@ pub fn print(program: &Module) -> String {
             .iter()
             .map(|(f, t)| format!(" ({f} {t})"))
             .collect();
-        let _ = writeln!(out, "(record {}{fields})", record.name);
+        let head = if record.host { "host_record" } else { "record" };
+        let _ = writeln!(out, "({head} {}{fields})", record.name);
     }
     for import in &program.imports {
         let _ = writeln!(
@@ -598,9 +668,15 @@ pub fn print(program: &Module) -> String {
             out.push('\n');
         }
         let params: Vec<String> = function.params.iter().map(Type::to_string).collect();
+        let defaults: String = if function.defaults.is_empty() {
+            String::new()
+        } else {
+            let values: Vec<String> = function.defaults.iter().map(default_text).collect();
+            format!(" (defaults {})", values.join(" "))
+        };
         let _ = write!(
             out,
-            "(func {} (params{}{}) (returns {}) (registers {})",
+            "(func {} (params{}{}){defaults} (returns {}) (registers {})",
             function.name,
             if params.is_empty() { "" } else { " " },
             params.join(" "),

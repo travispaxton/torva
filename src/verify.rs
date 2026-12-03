@@ -8,6 +8,22 @@ use crate::program::{Function, Op, Reg, Tables, Type};
 type State = Vec<Type>;
 
 pub fn verify(tables: &Tables, function: &Function) -> Result<(), String> {
+    let Some(first) = function.params.len().checked_sub(function.defaults.len()) else {
+        return Err("more defaults than parameters".into());
+    };
+    for (i, (param, value)) in function.params[first..]
+        .iter()
+        .zip(&function.defaults)
+        .enumerate()
+    {
+        if !param.takes_default(value) {
+            return Err(format!(
+                "parameter {} of type {param} cannot default to {}",
+                first + i,
+                crate::text::default_text(value)
+            ));
+        }
+    }
     let mut entry = vec![Type::Nil; usize::from(function.registers)];
     for (register, param) in entry.iter_mut().zip(&function.params) {
         *register = param.clone();
@@ -158,7 +174,7 @@ fn step(tables: &Tables, function: &Function, op: &Op, mut s: State) -> Result<S
             require(&s, b, &Type::Float)?;
             (dst, Type::Float)
         }
-        Op::NegFloat { dst, src } => {
+        Op::NegFloat { dst, src } | Op::RoundFloat { dst, src } => {
             require(&s, src, &Type::Float)?;
             (dst, Type::Float)
         }
@@ -292,6 +308,13 @@ fn step(tables: &Tables, function: &Function, op: &Op, mut s: State) -> Result<S
                 other => return Err(format!("{other} is not a map")),
             }
             (dst, Type::Bool)
+        }
+        Op::Log { level, message } => {
+            if usize::from(level) >= crate::scheduler::Level::ALL.len() {
+                return Err(format!("unknown log level {level}"));
+            }
+            fits(&s, message, &Type::Str)?;
+            return Ok(s);
         }
         Op::Remove { map, key } => {
             match t(&s, map) {

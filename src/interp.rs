@@ -51,8 +51,11 @@ pub fn run(fiber: &mut Fiber, ctx: &Ctx) -> Exit {
 /// With `TRACE`, reports each instruction to the VM's tracer before running
 /// it; the copy without it has no tracing code.
 fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> Exit {
-    let functions = &ctx.shared.program.functions;
-    let strings = &ctx.shared.program.strings;
+    // Held here, not borrowed from `fiber`, which the loop changes.
+    let loaded = fiber.program.clone();
+    let module = &loaded.module;
+    let functions = &module.functions;
+    let strings = &module.strings;
     let mut frame = *fiber.frames.last().expect("a runnable fiber has a frame");
     let mut code: &[Op] = &functions[frame.func as usize].code;
     // A local, not `left`, so it stays in a register through the hot loop.
@@ -199,7 +202,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
     /// A standalone copy of register `$r`, to leave this fiber.
     macro_rules! export {
         ($value:expr) => {
-            match fiber.heap.export($value, &ctx.shared.program.records) {
+            match fiber.heap.export($value, &module.records) {
                 Ok(value) => value,
                 Err(error) => fail!(ValueError, "{error}"),
             }
@@ -208,7 +211,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
     /// Standalone copies of `$count` registers from `$start`, to leave this fiber.
     macro_rules! export_all {
         ($start:expr, $count:expr) => {{
-            let records = &ctx.shared.program.records;
+            let records = &module.records;
             let exported: Result<Vec<Value>, String> = fiber.regs
                 [$start..$start + usize::from($count)]
                 .iter()
@@ -223,8 +226,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
     /// Copies a standalone value into this fiber's heap.
     macro_rules! import {
         ($value:expr) => {{
-            let program = &ctx.shared.program;
-            match fiber.heap.import(&$value, &|name| program.record(name)) {
+            match fiber.heap.import(&$value, &|name| module.record(name)) {
                 Ok((value, bytes)) => {
                     charge!(bytes);
                     value
@@ -513,7 +515,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             }
             Op::NewRecord { dst, record, first } => {
                 collect_if_due!();
-                let fields = ctx.shared.program.records[record as usize].fields.len();
+                let fields = module.records[record as usize].fields.len();
                 let start = frame.base as usize + usize::from(first);
                 let values = fiber.regs[start..start + fields].to_vec();
                 let (object, bytes) = fiber.heap.alloc(Object::Record(record, values.into()));
@@ -629,6 +631,15 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                     _ => fail!(KeyError, "no key {}", reg!(key)),
                 }
             }
+            Op::Log { level, message } => {
+                if let Some(logger) = &ctx.shared.logger {
+                    let level = crate::scheduler::Level::ALL[usize::from(level)];
+                    match &reg!(message) {
+                        Value::Str(text) => logger(level, text),
+                        other => fail!(TypeError, "can only log a str, not {}", other.type_name()),
+                    }
+                }
+            }
             Op::Keys { dst, map } => {
                 collect_if_due!();
                 let handle = object!(map);
@@ -686,6 +697,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 reg!(dst) = Value::Float(float!(a) % float!(b))
             }
             Op::NegFloat { dst, src } => put!(dst, Value::Float(-float!(src))),
+            Op::RoundFloat { dst, src } => put!(dst, Value::Float(float!(src).round())),
             Op::LtFloat { dst, a, b } => put!(dst, Value::Bool(float!(a) < float!(b))),
             Op::EqFloat { dst, a, b } => put!(dst, Value::Bool(float!(a) == float!(b))),
             Op::NeFloat { dst, a, b } => put!(dst, Value::Bool(float!(a) != float!(b))),
@@ -746,7 +758,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 match fiber.frames.last() {
                     None => {
                         // The result leaves the fiber, so it can't stay in its heap.
-                        let result = match fiber.heap.export(&value, &ctx.shared.program.records) {
+                        let result = match fiber.heap.export(&value, &module.records) {
                             Ok(result) => result,
                             Err(error) => leave!(Exit::Error(Exception {
                                 value: Value::Error(ErrorKind::ValueError),
@@ -768,8 +780,13 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             } => {
                 let start = frame.base as usize + usize::from(first);
                 let args = export_all!(start, argc);
-                let Some(id) = ctx.start(func, &args, fiber.context.clone(), fiber.budget.clone())
-                else {
+                let Some(id) = ctx.start(
+                    &loaded,
+                    func,
+                    &args,
+                    fiber.context.clone(),
+                    fiber.budget.clone(),
+                ) else {
                     // Every task slot is in use: wait for one, then try again.
                     frame.pc -= 1;
                     fiber.rerun = true;
@@ -819,7 +836,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 let Some((id, task)) = fiber.host_call.take() else {
                     let start = frame.base as usize + usize::from(first);
                     let args = export_all!(start, argc);
-                    let (id, task) = ctx.call_host(host, args, fiber.context.as_ref());
+                    let (id, task) = ctx.call_host(&loaded, host, args, fiber.context.as_ref());
                     fiber.host_call = Some((id, task.clone()));
                     frame.pc -= 1;
                     fiber.rerun = true;
@@ -898,7 +915,7 @@ fn fault(
 /// of the registers it reads: `[task 2] add 0: add_int r2 r0 r1 ; r0=2 r1=3`.
 #[inline(never)]
 fn trace(ctx: &Ctx, fiber: &Fiber, frame: Frame, op: &Op) {
-    let program = &ctx.shared.program;
+    let program = &fiber.program.module;
     let fiber_kind = if fiber.is_task() { "task" } else { "run" };
     let mut line = format!(
         "[{fiber_kind} {}] {} {}: ",

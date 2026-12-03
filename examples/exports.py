@@ -53,15 +53,17 @@ async def main() -> None:
     logging.basicConfig(level=logging.DEBUG, format="%(name)s: %(message)s")
     logger = logging.getLogger("torva")
 
-    # Load the module into the VM, giving the guest the host's sub
-    vm = torva.VirtualMachine(program, functions={"sub": sub}, logger=logger, cores=4)
+    # A VM gives the modules it runs the host's sub
+    vm = torva.VirtualMachine(
+        functions={"sub": sub}, logger=logger, trace=True, cores=4
+    )
 
-    # Bind the guest's add to a Python variable, typed by the add stub
-    guest_add = vm.function("add", add)
+    # Bind the module's add to a Python variable, typed by the add stub
+    guest_add = vm.function(program, "add", add)
     print(await guest_add(2, 3))
 
     # both starts two tasks and waits for them
-    guest_both = vm.function("both", both)
+    guest_both = vm.function(program, "both", both)
     print(await guest_both(2, 3))
 
 

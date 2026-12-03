@@ -14,23 +14,32 @@ use crate::fiber::{Context, Fiber, Finish, OnExit, Outcome, Task};
 use crate::heap::standalone_size;
 use crate::interp::{self, Exit};
 use crate::limits::{Budget, Limits, Wait};
-use crate::program::Module;
+use crate::program::{Module, import_base};
 use crate::value::{ErrorKind, Exception, TaskId, Value};
 
 /// Runs a host function. It must not block: it starts the call and returns,
 /// and the call later answers through the `Reply`, from any thread.
 pub type Host = Box<dyn Fn(Vec<Value>, Option<&Context>, Reply) + Send + Sync>;
 
-pub struct Shared {
-    pub program: Module,
-    /// Called with each instruction before it runs, when tracing.
-    pub trace: Option<Tracer>,
-    /// Budgets of runs that may have fibers waiting for a task slot.
-    budgets: Mutex<Vec<Weak<Budget>>>,
-    /// Implementations of `program.imports`, by index.
-    hosts: Vec<Host>,
+/// A module ready to run on one VM: its imports resolved to that VM's host
+/// functions.
+pub struct Loaded {
+    pub module: Module,
+    /// Implementations of `module.imports`, by index.
+    hosts: Vec<Arc<Host>>,
     /// How long each host function may take to reply, by import.
     host_times: Vec<Option<Duration>>,
+}
+
+pub struct Shared {
+    /// Called with each instruction before it runs, when tracing.
+    pub trace: Option<Tracer>,
+    /// Receives what programs log with `log.info(...)` and the like.
+    pub logger: Option<Logger>,
+    /// Budgets of runs that may have fibers waiting for a task slot.
+    budgets: Mutex<Vec<Weak<Budget>>>,
+    /// Host functions, by name.
+    hosts: HashMap<String, Arc<Host>>,
     limits: Limits,
     injector: Injector<Box<Fiber>>,
     stealers: Vec<Stealer<Box<Fiber>>>,
@@ -55,6 +64,35 @@ pub struct Shared {
 /// the values of the registers it reads.
 pub type Tracer = Box<dyn Fn(&str) + Send + Sync>;
 
+/// Receives each message a program logs, with its level, on the worker
+/// running it.
+pub type Logger = Box<dyn Fn(Level, &str) + Send + Sync>;
+
+/// How important a logged message is: `log.debug`, `log.info`,
+/// `log.warning` or `log.error`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
+impl Level {
+    /// The levels, by the number the `log` instruction names them with.
+    pub const ALL: [Level; 4] = [Level::Debug, Level::Info, Level::Warning, Level::Error];
+
+    /// The level's name in Torva, and in Python's `logging`: `info`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warning => "warning",
+            Level::Error => "error",
+        }
+    }
+}
+
 /// Time limits waiting to expire, soonest first.
 #[derive(Default)]
 struct Alarms {
@@ -66,13 +104,45 @@ struct Alarms {
 enum Alarm {
     /// A run's time limit.
     Run(Weak<Budget>),
-    /// A host call's reply deadline.
-    HostCall(Weak<Task>, u32, Duration),
+    /// A host call's reply deadline: the call, the function's name, and its time.
+    HostCall(Weak<Task>, Arc<str>, Duration),
 }
 
 impl Shared {
+    /// Resolves `module`'s imports to this VM's host functions.
+    pub fn load(&self, module: Module) -> Result<Arc<Loaded>, String> {
+        let hosts = module
+            .imports
+            .iter()
+            .map(|import| {
+                let name = import_base(&import.name);
+                self.hosts.get(name).cloned().ok_or_else(|| {
+                    format!("the program imports {name}, but no function was given for it")
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let host_times = module
+            .imports
+            .iter()
+            .map(|i| {
+                self.limits
+                    .host_times
+                    .get(import_base(&i.name))
+                    .copied()
+                    .or(self.limits.host_time)
+            })
+            .collect();
+        Ok(Arc::new(Loaded {
+            module,
+            hosts,
+            host_times,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn fiber(
         &self,
+        program: &Arc<Loaded>,
         id: u64,
         func: u32,
         args: &[Value],
@@ -81,7 +151,7 @@ impl Shared {
         budget: Option<Arc<Budget>>,
     ) -> Box<Fiber> {
         Fiber::new(
-            &self.program,
+            program,
             id,
             func,
             args,
@@ -93,7 +163,14 @@ impl Shared {
     }
 
     /// Starts a fiber from outside the workers, with a fresh budget under the VM's limits.
-    pub fn submit(&self, func: u32, args: &[Value], on_exit: OnExit, context: Option<Context>) {
+    pub fn submit(
+        &self,
+        program: &Arc<Loaded>,
+        func: u32,
+        args: &[Value],
+        on_exit: OnExit,
+        context: Option<Context>,
+    ) {
         let budget = self
             .limits
             .budgeted()
@@ -108,7 +185,15 @@ impl Shared {
         }
         // Not a task, but numbered alongside them so every fiber's id differs.
         let id = self.next_task.fetch_add(1, Ordering::Relaxed);
-        let fiber = self.fiber(id, func, args, Finish::Host(on_exit), context, budget);
+        let fiber = self.fiber(
+            program,
+            id,
+            func,
+            args,
+            Finish::Host(on_exit),
+            context,
+            budget,
+        );
         self.injector.push(fiber);
         self.wake();
     }
@@ -232,14 +317,13 @@ impl Shared {
                     self.wake_waiters();
                 }
             }
-            Alarm::HostCall(task, import, time) => {
+            Alarm::HostCall(task, name, time) => {
                 if let Some(task) = task.upgrade() {
-                    let import = &self.program.imports[import as usize];
                     self.settle(
                         &task,
                         Err(Exception {
                             value: Value::Error(ErrorKind::HostError),
-                            message: format!("{} did not reply within {time:?}", import.name),
+                            message: format!("{name} did not reply within {time:?}"),
                         }),
                     );
                 }
@@ -281,6 +365,7 @@ pub enum Awaited {
 /// answers with a `HostError`.
 pub struct Reply {
     shared: Arc<Shared>,
+    program: Arc<Loaded>,
     task: Arc<Task>,
     import: u32,
     sent: bool,
@@ -290,8 +375,8 @@ impl Reply {
     /// `Err` carries a description of what the host function raised.
     pub fn send(mut self, result: Result<Value, String>) {
         self.sent = true;
-        let import = &self.shared.program.imports[self.import as usize];
-        let records = &self.shared.program.records;
+        let import = &self.program.module.imports[self.import as usize];
+        let records = &self.program.module.records;
         let outcome = match result.map(|value| import.returns.coerce(value, records)) {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => Err(Exception {
@@ -310,7 +395,7 @@ impl Reply {
 impl Drop for Reply {
     fn drop(&mut self) {
         if !self.sent {
-            let import = &self.shared.program.imports[self.import as usize];
+            let import = &self.program.module.imports[self.import as usize];
             self.shared.settle(
                 &self.task,
                 Err(Exception {
@@ -329,9 +414,10 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// Starts a task under `budget`; None if that exceeds its task limit.
+    /// Starts a task of `program` under `budget`; None if that exceeds its task limit.
     pub fn start(
         &self,
+        program: &Arc<Loaded>,
         func: u32,
         args: &[Value],
         context: Option<Context>,
@@ -343,31 +429,34 @@ impl Ctx<'_> {
         let (id, task) = self.shared.new_task();
         let fiber = self
             .shared
-            .fiber(id, func, args, Finish::Task(task), context, budget);
+            .fiber(program, id, func, args, Finish::Task(task), context, budget);
         self.local.push(fiber);
         self.shared.wake();
         Some(id)
     }
 
-    /// Starts host call `import`; its result arrives in the returned task.
+    /// Starts `program`'s host call `import`; its result arrives in the returned task.
     pub fn call_host(
         &self,
+        program: &Arc<Loaded>,
         import: u32,
         args: Vec<Value>,
         context: Option<&Context>,
     ) -> (TaskId, Arc<Task>) {
         let (id, task) = self.shared.new_task();
-        if let Some(time) = self.shared.host_times[import as usize] {
-            let alarm = Alarm::HostCall(Arc::downgrade(&task), import, time);
+        if let Some(time) = program.host_times[import as usize] {
+            let name = program.module.imports[import as usize].name.as_str().into();
+            let alarm = Alarm::HostCall(Arc::downgrade(&task), name, time);
             self.shared.alarm(Instant::now() + time, alarm);
         }
         let reply = Reply {
             shared: self.shared.clone(),
+            program: program.clone(),
             task: task.clone(),
             import,
             sent: false,
         };
-        let host = &self.shared.hosts[import as usize];
+        let host = &program.hosts[import as usize];
         // A panic drops the reply, which answers the call with an error.
         let _ = panic::catch_unwind(AssertUnwindSafe(|| host(args, context, reply)));
         (id, task)
@@ -565,28 +654,25 @@ fn work(shared: &Arc<Shared>, local: &Worker<Box<Fiber>>) {
 }
 
 /// Starts one worker thread per core the VM may use, plus a timer thread
-/// when there are time limits. `hosts` implement `program.imports`, in order.
+/// when there are time limits. `hosts` are the host functions, by name.
 pub fn start(
-    program: Module,
-    hosts: Vec<Host>,
+    hosts: HashMap<String, Host>,
     limits: Limits,
     workers: usize,
     trace: Option<Tracer>,
+    logger: Option<Logger>,
 ) -> (Arc<Shared>, Vec<JoinHandle<()>>) {
-    assert_eq!(hosts.len(), program.imports.len(), "one host per import");
-    let host_times: Vec<_> = program
-        .imports
-        .iter()
-        .map(|i| limits.host_times.get(&i.name).copied().or(limits.host_time))
-        .collect();
-    let timed = limits.time.is_some() || host_times.iter().any(Option::is_some);
+    let timed =
+        limits.time.is_some() || limits.host_time.is_some() || !limits.host_times.is_empty();
     let locals: Vec<_> = (0..workers).map(|_| Worker::new_fifo()).collect();
     let shared = Arc::new(Shared {
-        program,
         trace,
+        logger,
         budgets: Mutex::default(),
-        hosts,
-        host_times,
+        hosts: hosts
+            .into_iter()
+            .map(|(name, host)| (name, Arc::new(host)))
+            .collect(),
         limits,
         injector: Injector::new(),
         stealers: locals.iter().map(Worker::stealer).collect(),

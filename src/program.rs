@@ -229,6 +229,11 @@ ops! {
     67 "has" Has { dst: Reg, map: Reg, key: Reg }
     68 "remove" Remove { map: Reg, key: Reg }
     69 "keys" Keys { dst: Reg, map: Reg }
+    // Rounds a float to the nearest whole float, halves away from zero.
+    70 "round_float" RoundFloat { dst: Reg, src: Reg }
+    // Hands string `message` to the VM's logger at `level`: 0 debug, 1 info,
+    // 2 warning, 3 error. Does nothing without a logger.
+    71 "log" Log { level: Count, message: Reg }
 }
 
 /// A register's static type. `Any` holds any value and is checked at runtime.
@@ -301,6 +306,25 @@ impl Type {
     /// Whether a value of this type may go where `slot` is expected.
     pub fn fits(&self, slot: &Type) -> bool {
         *slot == Type::Any || self == slot
+    }
+
+    /// Whether `value` can be a default for a parameter of this type: a
+    /// scalar of this type, or an empty list or map for a list or map type.
+    pub fn takes_default(&self, value: &Value) -> bool {
+        match (self, value) {
+            (Type::List(_), Value::List(items)) => items.is_empty(),
+            (Type::Map(..), Value::Map(entries)) => entries.is_empty(),
+            (
+                Type::Any,
+                Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_),
+            ) => true,
+            (Type::Nil, Value::Nil)
+            | (Type::Bool, Value::Bool(_))
+            | (Type::Int, Value::Int(_))
+            | (Type::Float, Value::Float(_))
+            | (Type::Str, Value::Str(_)) => true,
+            _ => false,
+        }
     }
 
     /// Whether this type can key a map.
@@ -434,11 +458,13 @@ impl fmt::Display for Type {
     }
 }
 
-/// A record type: its name and its fields, in order.
+/// A record type: its name, its fields, in order, and whether the host
+/// declared it rather than the program.
 #[derive(Clone, Debug)]
 pub struct RecordDef {
     pub name: String,
     pub fields: Vec<(String, Type)>,
+    pub host: bool,
 }
 
 /// What instructions refer to by index, for validating and verifying them.
@@ -454,6 +480,9 @@ pub struct Tables<'a> {
 pub struct Function {
     pub name: String,
     pub params: Vec<Type>,
+    /// Values for the last `defaults.len()` parameters, which a call may
+    /// leave out: nil, a bool, number or string, or an empty list or map.
+    pub defaults: Vec<Value>,
     pub returns: Type,
     pub registers: u16,
     pub code: Vec<Op>,
@@ -502,9 +531,13 @@ pub struct Import {
 /// A compiled program, checked once when it is built: every register,
 /// jump target and index is in range, and the verifier has proved the types
 /// typed instructions rely on. Its fields are private to the crate, so a
-/// `Module` can't change after that check.
+/// `Module` can't change after that check. Cloning one is cheap: clones
+/// share its contents.
 #[derive(Clone)]
-pub struct Module {
+pub struct Module(Arc<ModuleData>);
+
+/// A module's contents, which `Module` derefs to within the crate.
+pub struct ModuleData {
     pub(crate) records: Vec<RecordDef>,
     /// Types instructions refer to, such as a new list's item type.
     pub(crate) types: Vec<Type>,
@@ -513,6 +546,14 @@ pub struct Module {
     /// String constants, referenced by index from `load_string`.
     pub(crate) strings: Vec<Str>,
     names: HashMap<String, u32>,
+}
+
+impl std::ops::Deref for Module {
+    type Target = ModuleData;
+
+    fn deref(&self) -> &ModuleData {
+        &self.0
+    }
 }
 
 impl Module {
@@ -548,7 +589,7 @@ impl Module {
         }
         let mut seen = std::collections::HashSet::new();
         for import in &imports {
-            if !is_symbol(&import.name) || !seen.insert(&import.name) {
+            if !is_import_name(&import.name) || !seen.insert(&import.name) {
                 return Err(format!("invalid or duplicate import {:?}", import.name));
             }
         }
@@ -573,14 +614,14 @@ impl Module {
                 .and_then(|()| verify::verify(&tables, function))
                 .map_err(|e| format!("{}: {e}", function.name))?;
         }
-        Ok(Module {
+        Ok(Module(Arc::new(ModuleData {
             records,
             types,
             imports,
             functions,
             strings,
             names,
-        })
+        })))
     }
 
     /// Reads a module in the text format.
@@ -601,6 +642,11 @@ impl Module {
         crate::binary::encode(self)
     }
 
+    /// Its record types, the host's included.
+    pub fn records(&self) -> &[RecordDef] {
+        &self.records
+    }
+
     pub(crate) fn record(&self, name: &str) -> Option<u32> {
         self.records
             .iter()
@@ -611,6 +657,20 @@ impl Module {
     pub(crate) fn function(&self, name: &str) -> Option<u32> {
         self.names.get(name).copied()
     }
+}
+
+/// An import's name: a host function's, or for a generic host function's
+/// use with a record, `FUNCTION.RECORD`.
+pub fn is_import_name(name: &str) -> bool {
+    let mut parts = name.split('.');
+    parts.next().is_some_and(is_symbol)
+        && parts.next().is_none_or(is_symbol)
+        && parts.next().is_none()
+}
+
+/// The host function an import names: `query` for `query.Router`.
+pub fn import_base(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
 }
 
 /// A name the text format can write back unchanged.

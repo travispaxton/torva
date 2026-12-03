@@ -8,10 +8,30 @@ use std::rc::Rc;
 use super::syntax::{Catch, Expr, Function, Param, Stmt};
 use super::{CompileError, Result, error};
 use crate::program::Type;
-use crate::text::quote;
-use crate::value::ErrorKind;
+use crate::text::{default_text, quote};
+use crate::value::{ErrorKind, Value};
+
+use super::{Arg, HostCall, default_value};
+
+/// Where `continue` and `break` go in a loop.
+#[derive(Clone)]
+struct Loop {
+    next: String,
+    end: String,
+    protected_depth: usize,
+}
 
 type Reg = usize;
+
+struct ProtectedBlock {
+    start: String,
+    start_pc: usize,
+    target: String,
+    error: Reg,
+    ranges: Vec<String>,
+    finally: Option<Rc<[Stmt]>>,
+    loop_depth: usize,
+}
 
 /// Built-in functions of one argument: the instruction each compiles to and
 /// its result type. Which arguments they accept is checked in `builtin`.
@@ -150,6 +170,8 @@ pub struct ProgramCompiler {
     returns: HashMap<String, Type>,
     pub output: HashMap<String, String>,
     compiling: HashSet<String>,
+    /// Every call to a host function, for the host to check.
+    pub host_calls: Vec<HostCall>,
 }
 
 impl ProgramCompiler {
@@ -172,6 +194,7 @@ impl ProgramCompiler {
             imports,
             records,
             wrappers: Vec::new(),
+            host_calls: Vec::new(),
             returns,
             output: HashMap::new(),
             compiling: HashSet::new(),
@@ -259,8 +282,10 @@ struct FunctionCompiler<'p> {
     source_line: usize,
     handlers: Vec<String>,
     labels: usize,
-    /// `finally` bodies enclosing the code being compiled, which `return` must run.
-    finally_stack: Vec<Vec<Stmt>>,
+    protected: Vec<ProtectedBlock>,
+    pc: usize,
+    /// The loops enclosing the code being compiled, innermost last.
+    loops: Vec<Loop>,
     inferred: Option<Type>,
     return_type: Type,
 }
@@ -295,7 +320,9 @@ impl<'p> FunctionCompiler<'p> {
             source_line: 0,
             handlers: Vec::new(),
             labels: 0,
-            finally_stack: Vec::new(),
+            protected: Vec::new(),
+            pc: 0,
+            loops: Vec::new(),
             inferred: None,
             return_type: Type::Nil,
         })
@@ -327,8 +354,18 @@ impl<'p> FunctionCompiler<'p> {
             ));
         }
         let params: String = f.params.iter().map(|p| format!(" {}", p.ty)).collect();
+        let defaults: Vec<String> = f
+            .params
+            .iter()
+            .filter_map(|p| Some(default_text(&default_value(p.default.as_ref()?, &p.ty))))
+            .collect();
+        let defaults = if defaults.is_empty() {
+            String::new()
+        } else {
+            format!(" (defaults {})", defaults.join(" "))
+        };
         let mut out = format!(
-            "(func {} (params{params}) (returns {}) (registers {})",
+            "(func {} (params{params}){defaults} (returns {}) (registers {})",
             f.name, self.return_type, self.registers
         );
         for line in self.lines.iter().chain(&self.handlers) {
@@ -339,6 +376,7 @@ impl<'p> FunctionCompiler<'p> {
     }
 
     fn emit(&mut self, line: String) {
+        self.pc += 1;
         self.lines.push(line);
     }
 
@@ -386,6 +424,10 @@ impl<'p> FunctionCompiler<'p> {
             self.emit(format!("(to_float r{register} r{register})"));
             return Ok(());
         }
+        // Every value carries its type, so any value can go where any is wanted.
+        if *wanted == Type::Any {
+            return Ok(());
+        }
         Err(error(
             line,
             format!("{what} must be {wanted}, not {actual}"),
@@ -410,14 +452,58 @@ impl<'p> FunctionCompiler<'p> {
         converted
     }
 
-    /// Inlines every enclosing `finally`, innermost first, before a `return`.
-    fn run_finally(&mut self) -> Result<()> {
-        let stack = self.finally_stack.clone();
-        for depth in (0..stack.len()).rev() {
-            self.finally_stack = stack[..depth].to_vec();
-            self.block(&stack[depth])?;
+    fn begin_protected(&mut self, target: &str, error: Reg, finally: Option<Rc<[Stmt]>>) {
+        let start = self.label("protected");
+        self.place(&start);
+        self.protected.push(ProtectedBlock {
+            start,
+            start_pc: self.pc,
+            target: target.to_owned(),
+            error,
+            ranges: Vec::new(),
+            finally,
+            loop_depth: self.loops.len(),
+        });
+    }
+
+    fn end_protected_range(&mut self) -> ProtectedBlock {
+        let mut block = self.protected.pop().expect("protected block");
+        if block.start_pc < self.pc {
+            let end = self.label("protected_end");
+            self.place(&end);
+            block.ranges.push(format!(
+                "(handler {} {end} {} r{})",
+                block.start, block.target, block.error
+            ));
         }
-        self.finally_stack = stack;
+        block
+    }
+
+    // Close each exited handler before compiling its cleanup. Outer handlers
+    // can still catch cleanup errors until control leaves their own scopes.
+    fn exit_protected(&mut self, depth: usize, transfer: String) -> Result<()> {
+        let mut exited = Vec::new();
+        let mut terminates = false;
+        while self.protected.len() > depth && !terminates {
+            let block = self.end_protected_range();
+            if let Some(finally) = &block.finally {
+                let inner_loops = self.loops.split_off(block.loop_depth);
+                terminates = self.block(finally)?;
+                self.loops.extend(inner_loops);
+            }
+            exited.push(block);
+        }
+        if !terminates {
+            self.emit(transfer);
+        }
+        // Subsequent code may be reached by a different branch inside the
+        // original try. Resume its protection at the current instruction.
+        for mut block in exited.into_iter().rev() {
+            block.start = self.label("protected");
+            block.start_pc = self.pc;
+            self.place(&block.start);
+            self.protected.push(block);
+        }
         Ok(())
     }
 
@@ -453,7 +539,7 @@ impl<'p> FunctionCompiler<'p> {
     fn statement(&mut self, stmt: &Stmt) -> Result<bool> {
         if stmt.line() != self.source_line {
             self.source_line = stmt.line();
-            self.emit(format!("(line {})", self.source_line));
+            self.lines.push(format!("(line {})", self.source_line));
         }
         match stmt {
             Stmt::Assign {
@@ -507,14 +593,34 @@ impl<'p> FunctionCompiler<'p> {
                 self.emit(format!("(jump_unless r{cond} {end})"));
                 self.free();
                 let before = self.assigned.clone();
-                self.block(body)?;
+                self.loop_body(body, &start, &end)?;
                 self.emit(format!("(jump {start})"));
                 self.place(&end);
                 self.assigned = before;
                 Ok(false)
             }
+            Stmt::For {
+                index,
+                item,
+                list,
+                body,
+                line,
+            } => {
+                self.for_statement(index.as_deref(), item, list, body, *line)?;
+                Ok(false)
+            }
             Stmt::Return { value, line } => {
                 self.return_statement(value.as_ref(), *line)?;
+                Ok(true)
+            }
+            Stmt::Break(line) | Stmt::Continue(line) => {
+                let is_break = matches!(stmt, Stmt::Break(_));
+                let Some(inner) = self.loops.last().cloned() else {
+                    let word = if is_break { "break" } else { "continue" };
+                    return Err(error(*line, format!("{word} outside a loop")));
+                };
+                let target = if is_break { inner.end } else { inner.next };
+                self.exit_protected(inner.protected_depth, format!("(jump {target})"))?;
                 Ok(true)
             }
             Stmt::Expr(expr, _) => {
@@ -542,6 +648,111 @@ impl<'p> FunctionCompiler<'p> {
                 finally,
                 ..
             } => self.try_statement(body, catches, finally.as_ref()),
+        }
+    }
+
+    /// Compiles `for index, item in list { body }` as the `while` loop it
+    /// stands for. The list and its length are read once, so appending to it
+    /// in the body doesn't make the loop run longer.
+    fn for_statement(
+        &mut self,
+        index: Option<&str>,
+        item: &str,
+        list: &Expr,
+        body: &[Stmt],
+        line: usize,
+    ) -> Result<()> {
+        if index == Some(item) {
+            return Err(error(
+                line,
+                format!("the index and the item are both {item}"),
+            ));
+        }
+        // Hidden locals: the list, its length and the position in it.
+        let (items, length, position) = (self.local(), self.local(), self.local());
+        let (register, t) = self.expr(list, Some(items), None)?;
+        let item_type = match t {
+            Type::List(item_type) => *item_type,
+            Type::Map(..) => {
+                return Err(error(
+                    line,
+                    format!("cannot loop over {t}; loop over its keys()"),
+                ));
+            }
+            other => {
+                return Err(error(
+                    line,
+                    format!("cannot loop over {other}, only a list"),
+                ));
+            }
+        };
+        if register != items {
+            self.emit(format!("(move r{items} r{register})"));
+        }
+        self.free();
+        self.emit(format!("(length r{length} r{items})"));
+        self.emit(format!("(load_int r{position} 0)"));
+        let item_register = self.loop_variable(item, &item_type, line)?;
+        let index_register = match index {
+            Some(index) => Some(self.loop_variable(index, &Type::Int, line)?),
+            None => None,
+        };
+        let (start, end) = (self.label("for"), self.label("end"));
+        self.place(&start);
+        let more = self.temp();
+        self.emit(format!("(lt_int r{more} r{position} r{length})"));
+        self.emit(format!("(jump_unless r{more} {end})"));
+        self.free();
+        self.emit(format!("(get r{item_register} r{items} r{position})"));
+        if let Some(index_register) = index_register {
+            self.emit(format!("(move r{index_register} r{position})"));
+        }
+        // Like a while loop's body, it might not run, so what it assigns,
+        // the loop variables included, isn't assigned after it.
+        let before = self.assigned.clone();
+        self.assigned.insert(item.to_string());
+        if let Some(index) = index {
+            self.assigned.insert(index.to_string());
+        }
+        let next = self.label("next");
+        self.loop_body(body, &next, &end)?;
+        self.place(&next);
+        self.emit(format!("(add_int_const r{position} r{position} 1)"));
+        self.emit(format!("(jump {start})"));
+        self.place(&end);
+        self.assigned = before;
+        Ok(())
+    }
+
+    /// A loop's body, where `continue` jumps to `next` and `break` to `end`.
+    fn loop_body(&mut self, body: &[Stmt], next: &str, end: &str) -> Result<()> {
+        self.loops.push(Loop {
+            next: next.to_string(),
+            end: end.to_string(),
+            protected_depth: self.protected.len(),
+        });
+        let result = self.block(body);
+        self.loops.pop();
+        result.map(|_| ())
+    }
+
+    /// The register of a loop variable, declaring it if it's new.
+    fn loop_variable(&mut self, name: &str, t: &Type, line: usize) -> Result<Reg> {
+        if self.program.imports.contains_key(name) {
+            return Err(error(line, format!("cannot assign to imported {name}")));
+        }
+        match self.types.get(name) {
+            Some(existing) if existing != t => Err(error(
+                line,
+                format!("{name} is {existing}, so it cannot loop over {t} items"),
+            )),
+            Some(_) => Ok(self.locals[name]),
+            None => {
+                let register = self.local();
+                self.locals.insert(name.to_string(), register);
+                self.types.insert(name.to_string(), t.clone());
+                Ok(register)
+            }
         }
     }
 
@@ -623,7 +834,7 @@ impl<'p> FunctionCompiler<'p> {
 
     fn return_statement(&mut self, value: Option<&Expr>, line: usize) -> Result<()> {
         // A `finally` run before returning must not reuse the result's register.
-        let target = if self.finally_stack.is_empty() {
+        let target = if self.protected.iter().all(|block| block.finally.is_none()) {
             None
         } else {
             Some(self.local())
@@ -661,9 +872,7 @@ impl<'p> FunctionCompiler<'p> {
             }
             Some(_) => {}
         }
-        self.run_finally()?;
-        self.emit(format!("(ret r{register})"));
-        Ok(())
+        self.exit_protected(0, format!("(ret r{register})"))
     }
 
     /// Layout, where handlers cover the body and, with `finally`, the catches:
@@ -680,30 +889,28 @@ impl<'p> FunctionCompiler<'p> {
         catches: &[Catch],
         finally: Option<&Vec<Stmt>>,
     ) -> Result<bool> {
-        let (start, end, finish) = (
-            self.label("try"),
-            self.label("try_end"),
-            self.label("finish"),
-        );
+        let finish = self.label("finish");
         let before = self.assigned.clone();
         let mut paths = Vec::new();
-        if let Some(finally) = finally {
-            self.finally_stack.push(finally.clone());
-        }
-        self.place(&start);
+        let finally: Option<Rc<[Stmt]>> = finally.map(|body| Rc::from(body.as_slice()));
+        let cleanup = finally
+            .as_ref()
+            .map(|_| (self.label("cleanup"), self.local()));
+        let catch = (!catches.is_empty()).then(|| (self.label("catch"), self.local()));
+        let (target, reg) = catch.as_ref().or(cleanup.as_ref()).expect("try handler");
+        self.begin_protected(target, *reg, finally.clone());
         let terminates = self.block(body)?;
-        self.place(&end);
+        let body_handler = self.end_protected_range();
+        self.handlers.extend(body_handler.ranges);
         if !terminates {
             self.emit(format!("(jump {finish})"));
         }
         paths.push((terminates, self.assigned.clone()));
-        let mut covered = (start.clone(), end.clone());
-        if !catches.is_empty() {
-            let caught = self.local();
-            let (catch_start, catch_end) = (self.label("catch"), self.label("catch_end"));
-            self.handlers
-                .push(format!("(handler {start} {end} {catch_start} r{caught})"));
+        if let Some((catch_start, caught)) = catch {
             self.place(&catch_start);
+            if let Some((target, reg)) = &cleanup {
+                self.begin_protected(target, *reg, finally.clone());
+            }
             for clause in catches {
                 self.assigned = before.clone();
                 let next = self.label("next");
@@ -725,27 +932,24 @@ impl<'p> FunctionCompiler<'p> {
                 self.place(&next);
             }
             self.emit(format!("(throw r{caught})"));
-            self.place(&catch_end);
-            covered = (catch_start, catch_end);
+            if cleanup.is_some() {
+                let catch_handler = self.end_protected_range();
+                self.handlers.extend(catch_handler.ranges);
+            }
         }
         self.assigned = before.clone();
         let mut always_exits = self.branches(paths);
         let after = self.assigned.clone();
-        if let Some(finally) = finally {
-            self.finally_stack.pop();
-            let (cleanup, pending) = (self.label("cleanup"), self.local());
-            self.handlers.push(format!(
-                "(handler {} {} {cleanup} r{pending})",
-                covered.0, covered.1
-            ));
+        if let (Some(finally), Some((cleanup, pending))) = (finally, cleanup) {
             self.place(&cleanup);
             self.assigned = before;
-            self.block(finally)?;
-            self.emit(format!("(throw r{pending})"));
+            if !self.block(&finally)? {
+                self.emit(format!("(throw r{pending})"));
+            }
             self.assigned = after;
             if !always_exits {
                 self.place(&finish);
-                always_exits = self.block(finally)?;
+                always_exits = self.block(&finally)?;
             }
         } else if !always_exits {
             self.place(&finish);
@@ -1025,15 +1229,86 @@ impl<'p> FunctionCompiler<'p> {
     /// The type of `expr` without keeping its code: what a list or map
     /// literal's first entry decides its type from.
     fn static_type(&mut self, expr: &Expr, line: usize) -> Result<Type> {
-        let (lines, labels, top) = (self.lines.len(), self.labels, self.top);
-        let (_, t) = self.expr(expr, None, None)?;
-        self.lines.truncate(lines);
-        self.labels = labels;
-        self.top = top;
+        let t = self.type_of(expr, None)?;
         if t == Type::Nil {
             return Err(error(line, "cannot infer a type from nil; annotate it"));
         }
         Ok(t)
+    }
+
+    /// The type of `expr`, without emitting its code.
+    fn type_of(&mut self, expr: &Expr, expected: Option<&Type>) -> Result<Type> {
+        let (lines, labels, top) = (self.lines.len(), self.labels, self.top);
+        let (_, t) = self.expr(expr, None, expected)?;
+        self.lines.truncate(lines);
+        self.labels = labels;
+        self.top = top;
+        Ok(t)
+    }
+
+    /// A call to host function `name` (`query.Router` for `query[Router]`),
+    /// for the host to check.
+    fn host_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        params: &[Type],
+        line: usize,
+    ) -> Result<HostCall> {
+        let (function, record, args, params) = match name.split_once('.') {
+            // The first argument of a generic call is the record's name.
+            Some((function, record)) => {
+                (function, Some(record.to_string()), &args[1..], &params[1..])
+            }
+            None => (name, None, args, params),
+        };
+        let args = args
+            .iter()
+            .zip(params)
+            .map(|(arg, param)| self.host_arg(arg, param))
+            .collect::<Result<_>>()?;
+        Ok(HostCall {
+            function: function.to_string(),
+            record,
+            args,
+            line,
+        })
+    }
+
+    /// `arg`, passed where a `param` is wanted.
+    fn host_arg(&mut self, arg: &Expr, param: &Type) -> Result<Arg> {
+        let value = match arg {
+            Expr::Str(s) => Some(Value::from(s.as_str())),
+            Expr::Int(n) => Some(Value::Int(*n)),
+            Expr::Float(x) => Some(Value::Float(*x)),
+            Expr::Bool(b) => Some(Value::Bool(*b)),
+            Expr::Nil => Some(Value::Nil),
+            _ => None,
+        };
+        let items = match (arg, param) {
+            (Expr::List(items, _), Type::List(item)) => Some(
+                items
+                    .iter()
+                    .map(|i| self.host_arg(i, item))
+                    .collect::<Result<_>>()?,
+            ),
+            _ => None,
+        };
+        let entries = match (arg, param) {
+            (Expr::Map(entries, _), Type::Map(key, value)) => Some(
+                entries
+                    .iter()
+                    .map(|(k, v)| Ok((self.host_arg(k, key)?, self.host_arg(v, value)?)))
+                    .collect::<Result<_>>()?,
+            ),
+            _ => None,
+        };
+        Ok(Arg {
+            ty: self.type_of(arg, Some(param))?,
+            value,
+            items,
+            entries,
+        })
     }
 
     fn binary(
@@ -1132,6 +1407,50 @@ impl<'p> FunctionCompiler<'p> {
             let (register, result) = self.call(&function, rest, line, target, "async")?;
             return Ok((register, Type::Task(Box::new(result))));
         }
+        if let Expr::Name(library, _) = receiver
+            && self.program.imports.get(library).map(String::as_str) == Some("torva.log")
+            && !self.locals.contains_key(library)
+        {
+            let Some(level) = ["debug", "info", "warning", "error"]
+                .iter()
+                .position(|l| *l == name)
+            else {
+                return Err(error(line, format!("log has no function {name}")));
+            };
+            let [message] = args else {
+                return Err(error(
+                    line,
+                    format!("log.{name} takes 1 arguments, got {}", args.len()),
+                ));
+            };
+            // Anything can be logged: what isn't a str is logged as str(x) shows it.
+            let (mut register, t) = self.expr(message, None, None)?;
+            if t != Type::Str {
+                let text = self.temp();
+                self.emit(format!("(to_string r{text} r{register})"));
+                register = text;
+            }
+            self.emit(format!("(log {level} r{register})"));
+            if !needs_value {
+                return Ok((0, Type::Nil));
+            }
+            let register = target.unwrap_or_else(|| self.temp());
+            self.emit(format!("(load_nil r{register})"));
+            return Ok((register, Type::Nil));
+        }
+        if let Expr::Name(library, _) = receiver
+            && self.program.imports.get(library).map(String::as_str) == Some("torva.math")
+            && !self.locals.contains_key(library)
+        {
+            let (register, t) = self.math(name, args, line)?;
+            return Ok(match target {
+                Some(target) if target != register => {
+                    self.emit(format!("(move r{target} r{register})"));
+                    (target, t)
+                }
+                _ => (register, t),
+            });
+        }
         let (object, t) = self.expr(receiver, None, None)?;
         let arity = |count: usize| {
             if args.len() == count {
@@ -1194,6 +1513,81 @@ impl<'p> FunctionCompiler<'p> {
         })
     }
 
+    /// `math.abs(x)`, `math.min(a, b)`, `math.max(a, b)` or `math.round(x)`,
+    /// in a new temporary.
+    fn math(&mut self, name: &str, args: &[Expr], line: usize) -> Result<(Reg, Type)> {
+        let count = match name {
+            "abs" | "round" => 1,
+            "min" | "max" => 2,
+            _ => return Err(error(line, format!("math has no function {name}"))),
+        };
+        if args.len() != count {
+            return Err(error(
+                line,
+                format!("math.{name} takes {count} arguments, got {}", args.len()),
+            ));
+        }
+        let mut values = Vec::new();
+        for arg in args {
+            let (register, t) = self.expr(arg, None, None)?;
+            if !numeric(&t) {
+                return Err(error(line, format!("math.{name} takes numbers, not {t}")));
+            }
+            values.push((register, t));
+        }
+        let result = self.temp();
+        let end = self.label("end");
+        let t = match name {
+            "abs" => {
+                let (x, t) = values[0].clone();
+                let negative = self.temp();
+                self.emit(format!("(move r{result} r{x})"));
+                if t == Type::Int {
+                    self.emit(format!("(lt_int_const r{negative} r{result} 0)"));
+                } else {
+                    self.emit(format!("(load_float r{negative} 0.0)"));
+                    self.emit(format!("(lt_float r{negative} r{result} r{negative})"));
+                }
+                self.emit(format!("(jump_unless r{negative} {end})"));
+                self.emit(format!("(neg r{result} r{result})"));
+                t
+            }
+            "round" => {
+                let (x, t) = values[0].clone();
+                if t == Type::Int {
+                    self.emit(format!("(move r{result} r{x})"));
+                } else {
+                    self.emit(format!("(round_float r{result} r{x})"));
+                    self.emit(format!("(to_int r{result} r{result})"));
+                }
+                Type::Int
+            }
+            _ => {
+                let ((a, ta), (b, tb)) = (values[0].clone(), values[1].clone());
+                let (a, b, t, suffix) = if ta == Type::Int && tb == Type::Int {
+                    (a, b, Type::Int, "_int")
+                } else {
+                    (
+                        self.widen(a, &ta),
+                        self.widen(b, &tb),
+                        Type::Float,
+                        "_float",
+                    )
+                };
+                // min takes b if b < a; max takes b if a < b.
+                let take_b = self.temp();
+                let (left, right) = if name == "min" { (b, a) } else { (a, b) };
+                self.emit(format!("(lt{suffix} r{take_b} r{left} r{right})"));
+                self.emit(format!("(move r{result} r{a})"));
+                self.emit(format!("(jump_unless r{take_b} {end})"));
+                self.emit(format!("(move r{result} r{b})"));
+                t
+            }
+        };
+        self.place(&end);
+        Ok((result, t))
+    }
+
     fn variable(&mut self, name: &str, line: usize, target: Option<Reg>) -> Result<(Reg, Type)> {
         if self.program.imports.contains_key(name) && !self.locals.contains_key(name) {
             return Err(error(line, format!("{name} is a library, not a value")));
@@ -1226,18 +1620,50 @@ impl<'p> FunctionCompiler<'p> {
         let Some(function) = self.program.functions.get(name).cloned().or(host.clone()) else {
             return Err(error(line, format!("undefined function {name}")));
         };
-        if args.len() != function.params.len() {
+        let all = function.params.len();
+        let required = function
+            .params
+            .iter()
+            .filter(|p| p.default.is_none())
+            .count();
+        if args.len() < required || args.len() > all {
+            let takes = if required == all {
+                all.to_string()
+            } else {
+                format!("{required} to {all}")
+            };
             return Err(error(
                 line,
-                format!(
-                    "{name} takes {} arguments, got {}",
-                    function.params.len(),
-                    args.len()
-                ),
+                format!("{name} takes {takes} arguments, got {}", args.len()),
             ));
         }
+        // Parameters the call leaves out get their defaults.
+        let args: Vec<Expr> = args
+            .iter()
+            .cloned()
+            .chain(
+                function.params[args.len()..]
+                    .iter()
+                    .filter_map(|p| p.default.clone()),
+            )
+            .collect();
+        let args = args.as_slice();
+        if host.is_some() {
+            let params: Vec<Type> = function.params.iter().map(|p| p.ty.clone()).collect();
+            let call = self.host_call(name, args, &params, line)?;
+            self.program.host_calls.push(call);
+        }
         let first = self.block_of(args.len());
-        for (i, (arg, Param { name: param, ty })) in args.iter().zip(&function.params).enumerate() {
+        for (
+            i,
+            (
+                arg,
+                Param {
+                    name: param, ty, ..
+                },
+            ),
+        ) in args.iter().zip(&function.params).enumerate()
+        {
             let (_, actual) = self.expr(arg, Some(first + i), Some(ty))?;
             self.convert(
                 first + i,

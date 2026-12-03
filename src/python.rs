@@ -10,10 +10,10 @@ use std::time::Duration;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple, PyType};
 
 use crate::limits::Limits;
-use crate::program::Type;
+use crate::program::{RecordDef, Type};
 use crate::value::{ErrorKind, RecordValue, Value};
 use crate::{fiber, scheduler, vm};
 
@@ -28,6 +28,14 @@ struct Completion {
     _vm: Py<PyVirtualMachine>,
     event_loop: Py<PyAny>,
     future: Py<PyAny>,
+    classes: Classes,
+}
+
+/// What a `run` call's fibers, and the tasks they start, carry for Python:
+/// the event loop the call was made on, and the classes of its module's records.
+struct RunContext {
+    event_loop: Py<PyAny>,
+    classes: Classes,
 }
 
 /// A Torva call to a Python function, made on the event loop of the `run` that
@@ -35,6 +43,9 @@ struct Completion {
 struct HostCall {
     function: Arc<Py<PyAny>>,
     is_async: bool,
+    /// Whether the function is generic, so its first argument, a record's
+    /// name, is passed as the record's class.
+    generic: bool,
     args: Vec<Value>,
     context: Option<fiber::Context>,
     reply: scheduler::Reply,
@@ -62,31 +73,34 @@ impl Drop for PyVirtualMachine {
     }
 }
 
-/// Trace lines waiting for the logger, at most; past it, workers wait.
-const TRACE_QUEUE: usize = 10_000;
+/// Lines waiting for the logger, at most; past it, workers wait.
+const LOG_QUEUE: usize = 10_000;
 
-/// Hands trace lines to a thread that logs them with `logger.debug`. Workers
-/// never take the GIL, so they can't log themselves.
-fn tracer(logger: Py<PyAny>, closing: Arc<AtomicBool>) -> PyResult<scheduler::Tracer> {
-    let (lines, received) = mpsc::sync_channel::<String>(TRACE_QUEUE);
+/// Sends a line to the logger at a level.
+type LogSender = Arc<dyn Fn(scheduler::Level, String) + Send + Sync>;
+
+/// Hands lines to a thread that logs them with `logger.debug`,
+/// `logger.info` and so on. Workers never take the GIL, so they can't log
+/// themselves.
+fn log_sender(logger: Py<PyAny>, closing: Arc<AtomicBool>) -> PyResult<LogSender> {
+    let (lines, received) = mpsc::sync_channel::<(scheduler::Level, String)>(LOG_QUEUE);
     thread::Builder::new()
-        .name("torva-trace".into())
+        .name("torva-log".into())
         .spawn(move || {
             while let Ok(first) = received.recv() {
                 Python::attach(|py| {
                     let logger = logger.bind(py);
-                    for line in std::iter::once(first).chain(received.try_iter()) {
-                        let _ = logger.call_method1("debug", ("%s", line));
+                    for (level, line) in std::iter::once(first).chain(received.try_iter()) {
+                        let _ = logger.call_method1(level.name(), ("%s", line));
                     }
                 });
             }
         })?;
-    Ok(Box::new(move |line: &str| {
-        let mut line = line.to_string();
+    Ok(Arc::new(move |level, mut line| {
         loop {
-            match lines.try_send(line) {
+            match lines.try_send((level, line)) {
                 Ok(()) => return,
-                Err(mpsc::TrySendError::Full(back)) if !closing.load(Ordering::Relaxed) => {
+                Err(mpsc::TrySendError::Full((_, back))) if !closing.load(Ordering::Relaxed) => {
                     line = back;
                     thread::sleep(Duration::from_micros(50));
                 }
@@ -99,18 +113,18 @@ fn tracer(logger: Py<PyAny>, closing: Arc<AtomicBool>) -> PyResult<scheduler::Tr
 #[pymethods]
 impl PyVirtualMachine {
     #[new]
-    /// Runs `module`. `functions` provides the Python functions it imports,
-    /// by name. `logger`, a `logging.Logger`, gets every instruction the VM
-    /// runs, at DEBUG level.
+    /// Runs modules. `functions` provides the Python functions they may
+    /// import, by name. `logger`, a `logging.Logger`, gets what programs log
+    /// with `log.info(...)` and the like; with `trace`, it also gets every
+    /// instruction the VM runs, at DEBUG level.
     #[pyo3(signature = (
-        module, workers = None, functions = None, *,
+        workers = None, functions = None, *,
         fuel = None, time = None, memory = None, tasks = None, cores = None,
-        host_time = None, host_times = None, logger = None,
+        host_time = None, host_times = None, logger = None, trace = false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
-        module: &Bound<'_, PyTorvaModule>,
         workers: Option<usize>,
         functions: Option<&Bound<'_, PyDict>>,
         fuel: Option<u64>,
@@ -121,7 +135,11 @@ impl PyVirtualMachine {
         host_time: Option<f64>,
         host_times: Option<HashMap<String, f64>>,
         logger: Option<Py<PyAny>>,
+        trace: bool,
     ) -> PyResult<PyVirtualMachine> {
+        if trace && logger.is_none() {
+            return Err(PyValueError::new_err("trace needs a logger to trace to"));
+        }
         let seconds = |s: Option<f64>| {
             s.map(Duration::try_from_secs_f64)
                 .transpose()
@@ -140,14 +158,10 @@ impl PyVirtualMachine {
                 .map(|(name, s)| Ok((name, seconds(Some(s))?.unwrap_or_default())))
                 .collect::<PyResult<_>>()?,
         };
-        let program = (*module.get().module).clone();
-        if let Some(name) = limits
-            .host_times
-            .keys()
-            .find(|name| !program.imports.iter().any(|i| &i.name == *name))
-        {
+        let given = |name: &String| functions.is_some_and(|f| f.contains(name).unwrap_or(false));
+        if let Some(name) = limits.host_times.keys().find(|name| !given(name)) {
             return Err(PyValueError::new_err(format!(
-                "host_times names {name}, which the program does not import"
+                "host_times names {name}, which is not a function given"
             )));
         }
         let workers =
@@ -157,30 +171,29 @@ impl PyVirtualMachine {
         }
         let (to_python, received) = mpsc::channel();
         let is_coroutine = py.import("inspect")?.getattr("iscoroutinefunction")?;
-        let mut hosts: Vec<scheduler::Host> = Vec::new();
-        for import in &program.imports {
-            let function = functions
-                .and_then(|f| f.get_item(&import.name).transpose())
-                .transpose()?
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "the program imports {}, but no Python function was given for it",
-                        import.name
-                    ))
-                })?;
+        let mut hosts: HashMap<String, scheduler::Host> = HashMap::new();
+        for (name, function) in functions.into_iter().flat_map(|f| f.iter()) {
+            let name: String = name.extract()?;
             let is_async = is_coroutine.call1((&function,))?.is_truthy()?;
+            let generic = function
+                .getattr("__type_params__")
+                .ok()
+                .and_then(|p| p.len().ok())
+                .is_some_and(|n| n > 0);
             let function = Arc::new(function.unbind());
             let to_python = to_python.clone();
-            hosts.push(Box::new(move |args, context, reply| {
+            let host: scheduler::Host = Box::new(move |args, context, reply| {
                 let call = HostCall {
                     function: function.clone(),
                     is_async,
+                    generic,
                     args,
                     context: context.cloned(),
                     reply,
                 };
                 let _ = to_python.send(ToPython::Call(call));
-            }));
+            });
+            hosts.insert(name, host);
         }
         let resolve = wrap_pyfunction!(resolve, py)?.into_any().unbind();
         let dispatch = wrap_pyfunction!(dispatch, py)?.into_any().unbind();
@@ -188,11 +201,19 @@ impl PyVirtualMachine {
             .name("torva-python".into())
             .spawn(move || serve(received, resolve, dispatch))?;
         let closing = Arc::new(AtomicBool::new(false));
-        let trace = logger
-            .map(|logger| tracer(logger, closing.clone()))
+        let send = logger
+            .map(|logger| log_sender(logger, closing.clone()))
             .transpose()?;
+        let tracer = send.clone().filter(|_| trace).map(|send| {
+            Box::new(move |line: &str| send(scheduler::Level::Debug, line.to_string()))
+                as scheduler::Tracer
+        });
+        let logger = send.map(|send| {
+            Box::new(move |level, message: &str| send(level, message.to_string()))
+                as scheduler::Logger
+        });
         Ok(PyVirtualMachine {
-            core: vm::VirtualMachine::with_hosts(program, hosts, limits, workers, trace),
+            core: vm::VirtualMachine::with_hosts(hosts, limits, workers, tracer, logger),
             to_python,
             closing,
         })
@@ -203,37 +224,65 @@ impl PyVirtualMachine {
         self.core.interrupt();
     }
 
-    /// The named function of the program, to call like a Python function:
-    /// `await vm.function("add")(2, 3)` is `await vm.run("add", 2, 3)`. With
-    /// `signature`, a Python function whose annotations the program's function
-    /// must match, as `Module.check` requires.
-    #[pyo3(signature = (name, signature = None))]
+    /// `module`'s function `name`, to call like a Python function:
+    /// `await vm.function(module, "add")(2, 3)` is `await vm.run(module, "add", 2, 3)`,
+    /// with the module loaded once. With `signature`, a Python function whose
+    /// annotations the program's function must match, as `Module.check` requires.
+    #[pyo3(signature = (module, name, signature = None))]
     fn function(
         slf: &Bound<'_, Self>,
+        module: &Bound<'_, PyTorvaModule>,
         name: String,
         signature: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyFunction> {
-        let module = slf.get().core.module();
-        if module.function(&name).is_none() {
+        let py = slf.py();
+        let program = slf.get().load(module)?;
+        if program.module().function(&name).is_none() {
             return Err(PyValueError::new_err(format!("no function {name}")));
         }
         if let Some(signature) = signature {
-            let exports = PyDict::new(slf.py());
+            let exports = PyDict::new(py);
             exports.set_item(&name, signature)?;
-            module
-                .check(&signatures(slf.py(), Some(&exports))?)
+            let mut records = HostRecords::default();
+            let exports = signatures(py, Some(&exports), &mut records)?;
+            program
+                .module()
+                .check(&exports, &records.defs)
                 .map_err(PyValueError::new_err)?;
         }
         Ok(PyFunction {
             vm: slf.clone().unbind(),
+            program,
+            classes: module.get().classes(py),
             name,
         })
     }
 
-    /// Runs the named function in a new fiber and returns a future for its result.
-    #[pyo3(signature = (function, *args))]
+    /// Runs `module`'s function `name` in a new fiber and returns a future for its result.
+    #[pyo3(signature = (module, function, *args))]
     fn run<'py>(
         slf: &Bound<'py, Self>,
+        module: &Bound<'py, PyTorvaModule>,
+        function: &str,
+        args: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let program = slf.get().load(module)?;
+        let classes = module.get().classes(slf.py());
+        PyVirtualMachine::start(slf, &program, classes, function, args)
+    }
+}
+
+impl PyVirtualMachine {
+    fn load(&self, module: &Bound<'_, PyTorvaModule>) -> PyResult<vm::Program> {
+        self.core
+            .load(&module.get().module)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn start<'py>(
+        slf: &Bound<'py, Self>,
+        program: &vm::Program,
+        classes: Classes,
         function: &str,
         args: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -244,16 +293,21 @@ impl PyVirtualMachine {
         let py = slf.py();
         let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
         let future = event_loop.call_method0("create_future")?;
-        let context: fiber::Context = Arc::new(event_loop.clone().unbind());
+        let context: fiber::Context = Arc::new(RunContext {
+            event_loop: event_loop.clone().unbind(),
+            classes: classes.clone(),
+        });
         let completion = Completion {
             _vm: slf.clone().unbind(),
             event_loop: event_loop.unbind(),
             future: future.clone().unbind(),
+            classes,
         };
         let vm = slf.get();
         let to_python = vm.to_python.clone();
         vm.core
             .start(
+                program,
                 function,
                 args,
                 Box::new(move |result| {
@@ -270,6 +324,8 @@ impl PyVirtualMachine {
 #[pyclass(frozen, name = "Function")]
 struct PyFunction {
     vm: Py<PyVirtualMachine>,
+    program: vm::Program,
+    classes: Classes,
     #[pyo3(get)]
     name: String,
 }
@@ -282,7 +338,13 @@ impl PyFunction {
         py: Python<'py>,
         args: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        PyVirtualMachine::run(self.vm.bind(py), &self.name, args)
+        PyVirtualMachine::start(
+            self.vm.bind(py),
+            &self.program,
+            self.classes.clone(),
+            &self.name,
+            args,
+        )
     }
 
     fn __repr__(&self) -> String {
@@ -308,7 +370,7 @@ fn serve(received: Receiver<ToPython>, resolve: Py<PyAny>, dispatch: Py<PyAny>) 
 }
 
 fn finish(py: Python<'_>, resolve: &Py<PyAny>, completion: Completion, result: fiber::Outcome) {
-    let (value, failed) = match result.map(|v| to_py(py, v)) {
+    let (value, failed) = match result.map(|v| to_py(py, v, &completion.classes)) {
         Ok(Ok(value)) => (value, false),
         Ok(Err(err)) => (err.into_value(py).into_any(), true),
         Err(error) => {
@@ -329,10 +391,13 @@ fn finish(py: Python<'_>, resolve: &Py<PyAny>, completion: Completion, result: f
 }
 
 fn start_call(py: Python<'_>, dispatch: &Py<PyAny>, call: HostCall) {
-    let Some(event_loop) = call
+    let Some(RunContext {
+        event_loop,
+        classes,
+    }) = call
         .context
         .as_ref()
-        .and_then(|c| c.downcast_ref::<Py<PyAny>>())
+        .and_then(|c| c.downcast_ref::<RunContext>())
     else {
         call.reply.send(Err("no event loop to run on".into()));
         return;
@@ -340,7 +405,14 @@ fn start_call(py: Python<'_>, dispatch: &Py<PyAny>, call: HostCall) {
     let args = call
         .args
         .into_iter()
-        .map(|v| to_py(py, v))
+        .enumerate()
+        .map(|(i, v)| match (i, &v) {
+            (0, Value::Str(record)) if call.generic => classes
+                .get(record.as_str())
+                .map(|class| class.clone_ref(py))
+                .ok_or_else(|| PyValueError::new_err(format!("no class for record {record}"))),
+            _ => to_py(py, v, classes),
+        })
         .collect::<PyResult<Vec<_>>>()
         .and_then(|args| PyTuple::new(py, args));
     let reply = Reply {
@@ -441,13 +513,35 @@ static RECORD: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new()
 
 const RECORD_SOURCE: &std::ffi::CStr = cr#"
 class Record(dict):
-    """A Torva record: its fields as a dict, and the record's name."""
+    """A Torva record: its fields as a dict, and the record's name.
+
+    A subclass declares a record type the host gives programs: its class name
+    is the record's name, and its annotations are the fields, in order. Its
+    instances take their fields as keywords: `Point(x=1.0, y=2.0)`."""
 
     __slots__ = ("name",)
 
-    def __init__(self, name, fields=(), /, **more):
-        super().__init__(fields, **more)
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if cls.__bases__ != (Record,):
+            raise TypeError(f"record {cls.__name__} must subclass Record alone")
+
+    def __init__(self, *args, **more):
+        if type(self) is Record:
+            if not args:
+                raise TypeError("Record() needs the record's name")
+            name, *args = args
+        else:
+            name = type(self).__name__
+        super().__init__(*args, **more)
         self.name = name
+
+    @classmethod
+    def _from_torva(cls, name, fields):
+        record = dict.__new__(cls)
+        dict.update(record, fields)
+        record.name = name
+        return record
 
     def __repr__(self):
         return f"{self.name}({dict.__repr__(self)})"
@@ -523,8 +617,12 @@ fn to_value_at(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
     }
 }
 
-/// Converts to Python: lists to lists, maps to dicts and records to `Record`s.
-fn to_py(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
+/// The Python classes of a program's records, by record name.
+type Classes = Arc<HashMap<String, Py<PyAny>>>;
+
+/// Converts to Python: lists to lists, maps to dicts and records to their
+/// `classes`, or to `Record`s.
+fn to_py(py: Python<'_>, value: Value, classes: &Classes) -> PyResult<Py<PyAny>> {
     match value {
         Value::Nil => Ok(py.None()),
         Value::Bool(b) => b.into_py_any(py),
@@ -536,23 +634,32 @@ fn to_py(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
         Value::List(items) => {
             let items = items
                 .iter()
-                .map(|item| to_py(py, item.clone()))
+                .map(|item| to_py(py, item.clone(), classes))
                 .collect::<PyResult<Vec<_>>>()?;
             PyList::new(py, items)?.into_py_any(py)
         }
         Value::Map(entries) => {
             let dict = PyDict::new(py);
             for (key, value) in entries.iter() {
-                dict.set_item(to_py(py, key.clone())?, to_py(py, value.clone())?)?;
+                dict.set_item(
+                    to_py(py, key.clone(), classes)?,
+                    to_py(py, value.clone(), classes)?,
+                )?;
             }
             dict.into_py_any(py)
         }
         Value::Record(record) => {
             let fields = PyDict::new(py);
             for (name, value) in &record.fields {
-                fields.set_item(name, to_py(py, value.clone())?)?;
+                fields.set_item(name, to_py(py, value.clone(), classes)?)?;
             }
-            Ok(record_class(py).call1((&record.name, fields))?.unbind())
+            let class = match classes.get(&record.name) {
+                Some(class) => class.bind(py),
+                None => record_class(py),
+            };
+            Ok(class
+                .call_method1("_from_torva", (&record.name, fields))?
+                .unbind())
         }
         Value::Ref(_) => Err(PyRuntimeError::new_err(
             "internal error: a heap reference left its fiber",
@@ -562,35 +669,279 @@ fn to_py(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
 
 /// Compiles Torva source. `host` maps the names of host functions to Python
 /// functions whose annotations give their types; `exports` does the same for
-/// the functions the program must define.
+/// the functions the program must define. The `Record` subclasses those
+/// annotations name, and any in `records`, are records the program can use
+/// without declaring them.
 #[pyfunction]
-#[pyo3(signature = (source, host = None, exports = None))]
+#[pyo3(signature = (
+    source, host = None, exports = None, records = None, resolve = None, checks = None,
+))]
+#[allow(clippy::too_many_arguments)]
 fn compile(
     py: Python<'_>,
     source: &str,
     host: Option<&Bound<'_, PyDict>>,
     exports: Option<&Bound<'_, PyDict>>,
+    records: Option<&Bound<'_, PyAny>>,
+    resolve: Option<&Bound<'_, PyAny>>,
+    checks: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyTorvaModule> {
-    let hosts = signatures(py, host)?;
-    let exports = signatures(py, exports)?;
+    let mut found = HostRecords::default();
+    found.add_all(records)?;
+    let hosts = signatures(py, host, &mut found)?;
+    let exports = signatures(py, exports, &mut found)?;
+    if let Some(resolve) = resolve {
+        let wanted =
+            crate::compiler::wanted_records(source).map_err(|e| CompileError::new_err(e.0))?;
+        for name in wanted {
+            if found.defs.iter().all(|d| d.name != name) {
+                found.resolve(resolve, &name)?;
+            }
+        }
+    }
+    let checks: HashMap<String, Py<PyAny>> = match checks {
+        Some(checks) => checks.extract()?,
+        None => HashMap::new(),
+    };
+    let classes = found.classes();
+    let no_classes: Classes = Arc::new(HashMap::new());
+    // Calls `checks[function](record?, *args)` for each host call, with an
+    // `Arg` for each argument.
+    let mut check = |call: &crate::compiler::HostCall| -> Result<(), String> {
+        let Some(checker) = checks.get(&call.function) else {
+            return Ok(());
+        };
+        Python::attach(|py| {
+            let mut args = Vec::new();
+            if let Some(record) = &call.record {
+                args.push(match classes.get(record) {
+                    Some(class) => class.clone_ref(py),
+                    None => record.into_py_any(py)?,
+                });
+            }
+            for arg in &call.args {
+                args.push(PyArg::new(py, arg, &no_classes)?.into_any());
+            }
+            checker.call1(py, PyTuple::new(py, args)?)?;
+            Ok::<(), PyErr>(())
+        })
+        .map_err(|error| Python::attach(|py| error.value(py).to_string()))
+    };
     let module = py
-        .detach(|| crate::compiler::compile_with(source, &hosts, &exports))
+        .detach(|| {
+            crate::compiler::compile_checked(source, &hosts, &exports, &found.defs, &mut check)
+        })
         .map_err(|e| CompileError::new_err(e.0))?;
     Ok(PyTorvaModule {
         module: Arc::new(module),
+        classes: Mutex::new(found.classes()),
     })
 }
 
-/// The signatures of Python functions, by name, from their annotations.
+/// An argument of a host call, for a `checks` function.
+#[pyclass(frozen, get_all, name = "Arg")]
+struct PyArg {
+    /// Its type in the source, like `str` or `list[any]`.
+    r#type: String,
+    /// Its value if it's a literal, otherwise None.
+    value: Py<PyAny>,
+    /// Whether it's a literal (a string, number, bool or nil).
+    literal: bool,
+    /// Its items if it's a list literal, otherwise None.
+    items: Option<Vec<Py<PyArg>>>,
+    /// Its keys and values if it's a map literal, otherwise None.
+    entries: Option<Vec<(Py<PyArg>, Py<PyArg>)>>,
+}
+
+impl PyArg {
+    fn new(py: Python<'_>, arg: &crate::compiler::Arg, classes: &Classes) -> PyResult<Py<PyArg>> {
+        let value = match &arg.value {
+            Some(value) => to_py(py, value.clone(), classes)?,
+            None => py.None(),
+        };
+        let items = match &arg.items {
+            Some(items) => Some(
+                items
+                    .iter()
+                    .map(|item| PyArg::new(py, item, classes))
+                    .collect::<PyResult<_>>()?,
+            ),
+            None => None,
+        };
+        let entries = match &arg.entries {
+            Some(entries) => Some(
+                entries
+                    .iter()
+                    .map(|(k, v)| Ok((PyArg::new(py, k, classes)?, PyArg::new(py, v, classes)?)))
+                    .collect::<PyResult<_>>()?,
+            ),
+            None => None,
+        };
+        Py::new(
+            py,
+            PyArg {
+                r#type: arg.ty.to_string(),
+                value,
+                literal: arg.value.is_some(),
+                items,
+                entries,
+            },
+        )
+    }
+}
+
+#[pymethods]
+impl PyArg {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let shown = if self.literal {
+            format!(", value={}", self.value.bind(py).repr()?)
+        } else if let Some(items) = &self.items {
+            let items: Vec<String> = items
+                .iter()
+                .map(|item| item.get().__repr__(py))
+                .collect::<PyResult<_>>()?;
+            format!(", items=[{}]", items.join(", "))
+        } else if let Some(entries) = &self.entries {
+            let entries: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| {
+                    Ok(format!(
+                        "{}: {}",
+                        k.get().__repr__(py)?,
+                        v.get().__repr__(py)?
+                    ))
+                })
+                .collect::<PyResult<_>>()?;
+            format!(", entries={{{}}}", entries.join(", "))
+        } else {
+            String::new()
+        };
+        Ok(format!("Arg(type={:?}{shown})", self.r#type))
+    }
+}
+
+/// The records a host declares: `Record` subclasses, in the order found.
+#[derive(Default)]
+struct HostRecords {
+    defs: Vec<RecordDef>,
+    classes: Vec<Py<PyAny>>,
+    /// The type parameter of the generic function whose annotations are
+    /// being read, if any.
+    type_param: Option<Py<PyAny>>,
+}
+
+impl HostRecords {
+    /// Asks `resolve` for record `name`, adding the class it returns; does
+    /// nothing if it returns None.
+    fn resolve(&mut self, resolve: &Bound<'_, PyAny>, name: &str) -> PyResult<bool> {
+        let class = resolve.call1((name,))?;
+        if class.is_none() {
+            return Ok(false);
+        }
+        let Some(Type::Record(_, found)) = self.record(&class, 0)? else {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "resolve({name:?}) must return a Record subclass or None, not {}",
+                class.repr()?
+            )));
+        };
+        if *found != *name {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "resolve({name:?}) returned record {found}"
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Adds each `Record` subclass in `records`, an iterable.
+    fn add_all(&mut self, records: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let Some(records) = records else {
+            return Ok(());
+        };
+        for class in records.try_iter()? {
+            let class = class?;
+            if self.record(&class, 0)?.is_none() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "records must be Record subclasses, not {}",
+                    class.repr()?
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The record type `class` declares, adding it and the records its fields
+    /// name; None unless `class` is a `Record` subclass.
+    fn record(&mut self, class: &Bound<'_, PyAny>, depth: usize) -> PyResult<Option<Type>> {
+        let py = class.py();
+        let base = record_class(py);
+        let Ok(class) = class.cast::<PyType>() else {
+            return Ok(None);
+        };
+        if class.is(base) || !class.is_subclass(base)? {
+            return Ok(None);
+        }
+        let name: String = class.getattr("__name__")?.extract()?;
+        if let Some(index) = self.classes.iter().position(|c| c.bind(py).is(class)) {
+            return Ok(Some(Type::Record(index as u32, name.into())));
+        }
+        if self.defs.iter().any(|d| d.name == name) {
+            return Err(CompileError::new_err(format!(
+                "two record classes are named {name}"
+            )));
+        }
+        let index = self.defs.len();
+        // Added before its fields, so a field can name this record.
+        self.defs.push(RecordDef {
+            name: name.clone(),
+            fields: Vec::new(),
+            host: true,
+        });
+        self.classes.push(class.clone().into_any().unbind());
+        let annotationlib = py.import("annotationlib")?;
+        let format = annotationlib.getattr("Format")?.getattr("VALUE")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("format", format)?;
+        let annotations = annotationlib
+            .call_method("get_annotations", (class,), Some(&kwargs))?
+            .cast_into::<PyDict>()?;
+        let mut fields = Vec::new();
+        for (field, annotation) in annotations.iter() {
+            let field: String = field.extract()?;
+            let ty = annotation_type(&annotation, depth + 1, self)?.ok_or_else(|| {
+                CompileError::new_err(format!("record {name} field {field} needs a Torva type"))
+            })?;
+            fields.push((field, ty));
+        }
+        self.defs[index].fields = fields;
+        Ok(Some(Type::Record(index as u32, name.into())))
+    }
+
+    fn classes(&self) -> HashMap<String, Py<PyAny>> {
+        Python::attach(|py| {
+            self.defs
+                .iter()
+                .zip(&self.classes)
+                .map(|(def, class)| (def.name.clone(), class.clone_ref(py)))
+                .collect()
+        })
+    }
+}
+
+/// The signatures of Python functions, by name, from their annotations,
+/// adding the records they name to `records`.
 fn signatures(
     py: Python<'_>,
     functions: Option<&Bound<'_, PyDict>>,
+    records: &mut HostRecords,
 ) -> PyResult<HashMap<String, crate::Signature>> {
     let inspect = py.import("inspect")?;
     let mut signatures = HashMap::new();
     for (name, function) in functions.into_iter().flat_map(|f| f.iter()) {
         let name: String = name.extract()?;
-        signatures.insert(name.clone(), signature(&inspect, &name, &function)?);
+        signatures.insert(
+            name.clone(),
+            signature(&inspect, &name, &function, records)?,
+        );
     }
     Ok(signatures)
 }
@@ -600,6 +951,7 @@ fn signature(
     inspect: &Bound<'_, PyModule>,
     name: &str,
     function: &Bound<'_, PyAny>,
+    records: &mut HostRecords,
 ) -> PyResult<crate::compiler::Signature> {
     let error =
         |message: String| CompileError::new_err(format!("python function {name} {message}"));
@@ -607,7 +959,69 @@ fn signature(
     kwargs.set_item("eval_str", true)?;
     let signature = inspect.call_method("signature", (function,), Some(&kwargs))?;
     let empty = inspect.getattr("Parameter")?.getattr("empty")?;
+    // A generic function, `def query[T: Record](record: type[T], ...)`, takes
+    // the record a use names: `query[Router](...)`.
+    let type_params: Vec<Bound<'_, PyAny>> = match function.getattr("__type_params__") {
+        Ok(params) => params.extract()?,
+        Err(_) => Vec::new(),
+    };
+    if type_params.len() > 1 {
+        return Err(error("may have one type parameter, a record".into()));
+    }
+    let generic = type_params.len() == 1;
+    let previous = records.type_param.take();
+    records.type_param = type_params.first().map(|p| p.clone().unbind());
+    let result = signature_types(inspect, &signature, &empty, generic, records, &error);
+    records.type_param = previous;
+    let (params, returns, defaults) = result?;
+    Ok(crate::compiler::Signature {
+        params,
+        returns,
+        generic,
+        defaults,
+    })
+}
+
+type SignatureTypes = (Vec<(String, Type)>, Type, Vec<Option<Value>>);
+
+/// A Python default as a Torva default: None, a bool, int, float or str, or
+/// an empty list or dict.
+fn literal(value: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
+    Ok(Some(if value.is_none() {
+        Value::Nil
+    } else if let Ok(b) = value.cast::<PyBool>() {
+        Value::Bool(b.is_true())
+    } else if value.is_instance_of::<pyo3::types::PyInt>() {
+        match value.extract() {
+            Ok(n) => Value::Int(n),
+            Err(_) => return Ok(None),
+        }
+    } else if value.is_instance_of::<PyFloat>() {
+        Value::Float(value.extract()?)
+    } else if value.is_instance_of::<PyString>() {
+        Value::from(value.extract::<String>()?.as_str())
+    } else if value.cast::<PyList>().is_ok_and(|l| l.is_empty()) {
+        Value::List(Arc::new(Vec::new()))
+    } else if value.cast::<PyDict>().is_ok_and(|d| d.is_empty()) {
+        Value::Map(Arc::new(Vec::new()))
+    } else {
+        return Ok(None);
+    }))
+}
+
+/// A Python signature's parameter and return types, and the parameters'
+/// defaults.
+fn signature_types(
+    inspect: &Bound<'_, PyModule>,
+    signature: &Bound<'_, PyAny>,
+    empty: &Bound<'_, PyAny>,
+    generic: bool,
+    records: &mut HostRecords,
+    error: &dyn Fn(String) -> PyErr,
+) -> PyResult<SignatureTypes> {
+    let py = inspect.py();
     let mut params = Vec::new();
+    let mut defaults = Vec::new();
     for param in signature
         .getattr("parameters")?
         .call_method0("values")?
@@ -622,33 +1036,71 @@ fn signature(
             )));
         }
         let annotation = param.getattr("annotation")?;
-        let ty = annotation_type(&annotation, 0)
-            .filter(|_| !annotation.is(&empty))
+        if generic && params.is_empty() {
+            let typing = py.import("typing")?;
+            let origin = typing.call_method1("get_origin", (&annotation,))?;
+            let args: Vec<Bound<'_, PyAny>> =
+                typing.call_method1("get_args", (&annotation,))?.extract()?;
+            let type_param = records.type_param.as_ref().map(|p| p.bind(py));
+            if !origin.is(py.get_type::<PyType>())
+                || args.len() != 1
+                || !type_param.is_some_and(|p| args[0].is(p))
+            {
+                return Err(error(format!(
+                    "is generic, so its first parameter must be annotated type[T], not {}",
+                    annotation.repr()?
+                )));
+            }
+            params.push((param_name, Type::Str));
+            defaults.push(None);
+            continue;
+        }
+        let ty = annotation_type(&annotation, 0, records)?
+            .filter(|_| !annotation.is(empty))
             .ok_or_else(|| {
                 error(format!(
                     "needs parameter {param_name} annotated with a Torva type"
                 ))
             })?;
+        let default = param.getattr("default")?;
+        defaults.push(if default.is(empty) {
+            None
+        } else {
+            Some(literal(&default)?.ok_or_else(|| {
+                error(format!(
+                    "has a default for {param_name} Torva cannot use: defaults are None, bool, int, float, str, [] or {{}}"
+                ))
+            })?)
+        });
         params.push((param_name, ty));
     }
+    if generic && params.is_empty() {
+        return Err(error(
+            "is generic, so its first parameter must be annotated type[T]".into(),
+        ));
+    }
     let returns = signature.getattr("return_annotation")?;
-    let returns = if returns.is_none() || returns.is(inspect.py().get_type::<pyo3::types::PyNone>())
-    {
+    let returns = if returns.is_none() || returns.is(py.get_type::<pyo3::types::PyNone>()) {
         Type::Nil
     } else {
-        annotation_type(&returns, 0)
-            .filter(|_| !returns.is(&empty))
+        annotation_type(&returns, 0, records)?
+            .filter(|_| !returns.is(empty))
             .ok_or_else(|| error("needs a return annotation of a Torva type or None".into()))?
     };
-    Ok(crate::compiler::Signature { params, returns })
+    Ok((params, returns, defaults))
 }
 
-/// The Torva type a Python annotation means: int, float, bool, str, and
-/// list[...] and dict[...] of those.
-fn annotation_type(annotation: &Bound<'_, PyAny>, depth: usize) -> Option<Type> {
+/// The Torva type a Python annotation means: int, float, bool, str, a
+/// `Record` subclass (added to `records`), and list[...] and dict[...] of
+/// those. None if it means none.
+fn annotation_type(
+    annotation: &Bound<'_, PyAny>,
+    depth: usize,
+    records: &mut HostRecords,
+) -> PyResult<Option<Type>> {
     let py = annotation.py();
     if depth == 16 {
-        return None;
+        return Ok(None);
     }
     for (python, torva) in [
         (py.get_type::<PyBool>(), Type::Bool),
@@ -657,33 +1109,63 @@ fn annotation_type(annotation: &Bound<'_, PyAny>, depth: usize) -> Option<Type> 
         (py.get_type::<PyString>(), Type::Str),
     ] {
         if annotation.is(&python) {
-            return Some(torva);
+            return Ok(Some(torva));
         }
     }
-    let typing = py.import("typing").ok()?;
-    let origin = typing.call_method1("get_origin", (annotation,)).ok()?;
-    let args: Vec<Bound<'_, PyAny>> = typing
-        .call_method1("get_args", (annotation,))
-        .ok()?
-        .extract()
-        .ok()?;
+    if records
+        .type_param
+        .as_ref()
+        .is_some_and(|p| annotation.is(p.bind(py)))
+    {
+        return Ok(Some(Type::Record(crate::TYPE_PARAM, "T".into())));
+    }
+    if let Some(record) = records.record(annotation, depth)? {
+        return Ok(Some(record));
+    }
+    let typing = py.import("typing")?;
+    if annotation.is(typing.getattr("Any")?) {
+        return Ok(Some(Type::Any));
+    }
+    let origin = typing.call_method1("get_origin", (annotation,))?;
+    let args: Vec<Bound<'_, PyAny>> = typing.call_method1("get_args", (annotation,))?.extract()?;
+    let mut nested = |arg: &Bound<'_, PyAny>| annotation_type(arg, depth + 1, records);
     if origin.is(py.get_type::<PyList>()) && args.len() == 1 {
-        return Some(Type::List(Box::new(annotation_type(&args[0], depth + 1)?)));
+        return Ok(nested(&args[0])?.map(|item| Type::List(Box::new(item))));
     }
     if origin.is(py.get_type::<PyDict>()) && args.len() == 2 {
-        let key = annotation_type(&args[0], depth + 1).filter(Type::is_key)?;
-        return Some(Type::Map(
-            Box::new(key),
-            Box::new(annotation_type(&args[1], depth + 1)?),
-        ));
+        let Some(key) = nested(&args[0])?.filter(Type::is_key) else {
+            return Ok(None);
+        };
+        return Ok(nested(&args[1])?.map(|value| Type::Map(Box::new(key), Box::new(value))));
     }
-    None
+    Ok(None)
 }
 
 /// A compiled and verified module, ready to run.
 #[pyclass(frozen, name = "Module")]
 struct PyTorvaModule {
     module: Arc<crate::program::Module>,
+    /// The Python classes of its records, from `compile` or `check`.
+    classes: Mutex<HashMap<String, Py<PyAny>>>,
+}
+
+impl PyTorvaModule {
+    fn new(module: crate::program::Module) -> PyTorvaModule {
+        PyTorvaModule {
+            module: Arc::new(module),
+            classes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn classes(&self, py: Python<'_>) -> Classes {
+        let classes = self.classes.lock().unwrap();
+        Arc::new(
+            classes
+                .iter()
+                .map(|(name, class)| (name.clone(), class.clone_ref(py)))
+                .collect(),
+        )
+    }
 }
 
 #[pymethods]
@@ -692,29 +1174,66 @@ impl PyTorvaModule {
     #[staticmethod]
     fn from_text(text: &str) -> PyResult<PyTorvaModule> {
         let module = crate::program::Module::from_text(text).map_err(PyValueError::new_err)?;
-        Ok(PyTorvaModule {
-            module: Arc::new(module),
-        })
+        Ok(PyTorvaModule::new(module))
     }
 
     /// Reads a module in the binary format.
     #[staticmethod]
     fn from_bytes(data: &[u8]) -> PyResult<PyTorvaModule> {
         let module = crate::program::Module::from_bytes(data).map_err(PyValueError::new_err)?;
-        Ok(PyTorvaModule {
-            module: Arc::new(module),
-        })
+        Ok(PyTorvaModule::new(module))
     }
 
     /// Raises ValueError unless the module defines each function in
-    /// `exports`, with the signature its Python function's annotations give.
-    fn check(&self, py: Python<'_>, exports: &Bound<'_, PyDict>) -> PyResult<()> {
-        let exports = signatures(py, Some(exports))?;
-        self.module.check(&exports).map_err(PyValueError::new_err)
+    /// `exports`, with the signature its Python function's annotations give,
+    /// and each `Record` subclass those annotations name or `records` lists,
+    /// with the same fields. Records then come back from the module's VMs as
+    /// those classes.
+    #[pyo3(signature = (exports, records = None, resolve = None))]
+    fn check(
+        &self,
+        py: Python<'_>,
+        exports: &Bound<'_, PyDict>,
+        records: Option<&Bound<'_, PyAny>>,
+        resolve: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let mut found = HostRecords::default();
+        found.add_all(records)?;
+        let exports = signatures(py, Some(exports), &mut found)?;
+        // Each record the module took from the host must still be one
+        // `resolve` allows.
+        if let Some(resolve) = resolve {
+            for record in self.module.records().iter().filter(|r| r.host) {
+                if found.defs.iter().all(|d| d.name != record.name)
+                    && !found.resolve(resolve, &record.name)?
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "record {} is not allowed",
+                        record.name
+                    )));
+                }
+            }
+        }
+        self.module
+            .check(&exports, &found.defs)
+            .map_err(PyValueError::new_err)?;
+        self.classes.lock().unwrap().extend(found.classes());
+        Ok(())
     }
 
     fn to_text(&self) -> String {
         self.module.to_text()
+    }
+
+    /// The names of the records the module took from the host.
+    #[getter]
+    fn host_records(&self) -> Vec<String> {
+        self.module
+            .records()
+            .iter()
+            .filter(|r| r.host)
+            .map(|r| r.name.clone())
+            .collect()
     }
 
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
@@ -729,7 +1248,7 @@ mod torva {
     #[pymodule_export]
     use super::{CompileError, Deadlock, LimitExceeded};
     #[pymodule_export]
-    use super::{PyFunction, PyTorvaModule, PyVirtualMachine};
+    use super::{PyArg, PyFunction, PyTorvaModule, PyVirtualMachine};
 
     #[pymodule_init]
     fn init(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {

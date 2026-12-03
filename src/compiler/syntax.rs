@@ -7,7 +7,7 @@ use crate::program::Type;
 
 pub const KEYWORDS: &[&str] = &[
     "fn", "if", "else", "while", "return", "true", "false", "nil", "from", "import", "try",
-    "catch", "finally", "throw", "record",
+    "catch", "finally", "throw", "record", "for", "in", "break", "continue",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,6 +29,34 @@ pub struct Token {
     /// Whether a newline comes before this token: a binary operator or call
     /// parenthesis there starts a new statement instead of continuing one.
     pub starts_line: bool,
+}
+
+/// The records `source` names but doesn't declare, which a host may provide:
+/// capitalized names used as types (`x: User`, `-> User`, `list[User]`,
+/// `map[str, User]`, `query[User]`) or in record literals (`User { ... }`).
+pub fn wanted_records(source: &str) -> Result<Vec<String>> {
+    let tokens = tokenize(source)?;
+    let declared: Vec<&str> = tokens
+        .windows(2)
+        .filter(|pair| pair[0].kind == Kind::Keyword && pair[0].text == "record")
+        .map(|pair| pair[1].text.as_str())
+        .collect();
+    let mut wanted: Vec<String> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let capitalized = token.text.starts_with(|c: char| c.is_ascii_uppercase());
+        if token.kind != Kind::Name || !capitalized || declared.contains(&token.text.as_str()) {
+            continue;
+        }
+        let before = i.checked_sub(1).map(|j| tokens[j].text.as_str());
+        let after = tokens.get(i + 1);
+        let typed = matches!(before, Some(":" | "->" | "["));
+        let literal = after.is_some_and(|t| t.text == "{" && !t.starts_line);
+        let closes = after.is_some_and(|t| t.text == "]");
+        if (typed || literal || closes) && !wanted.contains(&token.text) {
+            wanted.push(token.text.clone());
+        }
+    }
+    Ok(wanted)
 }
 
 pub fn tokenize(source: &str) -> Result<Vec<Token>> {
@@ -200,6 +228,14 @@ pub enum Stmt {
         body: Vec<Stmt>,
         line: usize,
     },
+    /// `for item in list { }`, or `for index, item in list { }`.
+    For {
+        index: Option<String>,
+        item: String,
+        list: Expr,
+        body: Vec<Stmt>,
+        line: usize,
+    },
     Return {
         value: Option<Expr>,
         line: usize,
@@ -216,6 +252,8 @@ pub enum Stmt {
         value: Expr,
         line: usize,
     },
+    Break(usize),
+    Continue(usize),
 }
 
 impl Stmt {
@@ -226,10 +264,13 @@ impl Stmt {
             | Stmt::SetField { line, .. }
             | Stmt::If { line, .. }
             | Stmt::While { line, .. }
+            | Stmt::For { line, .. }
             | Stmt::Return { line, .. }
             | Stmt::Expr(_, line)
             | Stmt::Try { line, .. }
-            | Stmt::Throw { line, .. } => *line,
+            | Stmt::Throw { line, .. }
+            | Stmt::Break(line)
+            | Stmt::Continue(line) => *line,
         }
     }
 }
@@ -246,6 +287,8 @@ pub struct Catch {
 pub struct Param {
     pub name: String,
     pub ty: Type,
+    /// A literal that calls leaving this parameter out pass instead.
+    pub default: Option<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -278,6 +321,9 @@ pub struct Source {
     pub records: Vec<RecordDecl>,
     pub imports: Vec<Import>,
     pub functions: Vec<Function>,
+    /// Generic host functions used with a record, as `query[Router](...)`:
+    /// the function, the record and the line.
+    pub instances: Vec<(String, String, usize)>,
 }
 
 const BINARY: &[&[&str]] = &[
@@ -294,21 +340,34 @@ pub struct Parser {
     /// Record names by declaration order, known before parsing so types and
     /// record literals can name records declared later in the file.
     records: HashMap<String, u32>,
+    instances: Vec<(String, String, usize)>,
 }
 
 impl Parser {
-    pub fn new(tokens: Vec<Token>) -> Result<Parser> {
-        let mut records = HashMap::new();
+    /// `host` names the records the host declares, which come first.
+    pub fn new(tokens: Vec<Token>, host: &[String]) -> Result<Parser> {
+        let mut records: HashMap<String, u32> = host
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.clone(), index as u32))
+            .collect();
         for pair in tokens.windows(2) {
             if pair[0].kind == Kind::Keyword
                 && pair[0].text == "record"
                 && pair[1].kind == Kind::Name
             {
-                let index = records.len() as u32;
-                if records.insert(pair[1].text.clone(), index).is_some() {
+                let name = &pair[1].text;
+                if host.contains(name) {
                     return Err(error(
                         pair[1].line,
-                        format!("record {} already defined", pair[1].text),
+                        format!("record {name} is defined by the host"),
+                    ));
+                }
+                let index = records.len() as u32;
+                if records.insert(name.clone(), index).is_some() {
+                    return Err(error(
+                        pair[1].line,
+                        format!("record {name} already defined"),
                     ));
                 }
             }
@@ -317,6 +376,7 @@ impl Parser {
             tokens,
             pos: 0,
             records,
+            instances: Vec::new(),
         })
     }
 
@@ -364,6 +424,7 @@ impl Parser {
             records: Vec::new(),
             imports: Vec::new(),
             functions: Vec::new(),
+            instances: Vec::new(),
         };
         while self.peek(0).kind != Kind::Eof {
             if self.at("from") {
@@ -374,6 +435,7 @@ impl Parser {
                 source.functions.push(self.function()?);
             }
         }
+        source.instances = std::mem::take(&mut self.instances);
         Ok(source)
     }
 
@@ -500,13 +562,27 @@ impl Parser {
         })
     }
 
+    /// `NAME: TYPE`, or `NAME: TYPE = LITERAL` with a default.
     fn param(&mut self) -> Result<Param> {
         let name = self.name()?.text;
         self.expect(":")?;
-        Ok(Param {
-            name,
-            ty: self.ty()?,
-        })
+        let ty = self.ty()?;
+        let mut default = None;
+        if self.at("=") {
+            self.advance();
+            let line = self.peek(0).line;
+            let value = self.expr(0)?;
+            if !is_literal(&value) {
+                return Err(error(
+                    line,
+                    format!(
+                        "the default of {name} must be a literal: nil, true, false, a number, a string, [] or {{}}"
+                    ),
+                ));
+            }
+            default = Some(value);
+        }
+        Ok(Param { name, ty, default })
     }
 
     fn listed<T>(&mut self, mut item: impl FnMut(&mut Parser) -> Result<T>) -> Result<Vec<T>> {
@@ -553,6 +629,33 @@ impl Parser {
                 body: self.block()?,
                 line,
             });
+        }
+        if self.at("for") {
+            self.advance();
+            let mut item = self.name()?.text;
+            let mut index = None;
+            if self.at(",") {
+                self.advance();
+                index = Some(item);
+                item = self.name()?.text;
+            }
+            self.expect("in")?;
+            let list = self.expr(0)?;
+            return Ok(Stmt::For {
+                index,
+                item,
+                list,
+                body: self.block()?,
+                line,
+            });
+        }
+        if self.at("break") {
+            self.advance();
+            return Ok(Stmt::Break(line));
+        }
+        if self.at("continue") {
+            self.advance();
+            return Ok(Stmt::Continue(line));
         }
         if self.at("try") {
             return self.try_statement();
@@ -754,6 +857,40 @@ impl Parser {
                 })?;
                 Expr::Record(name, fields, line)
             }
+            (Kind::Name, name)
+                if self.continues("[")
+                    && self.peek(1).kind == Kind::Name
+                    && self.records.contains_key(&self.peek(1).text)
+                    && self.peek(2).text == "]"
+                    && self.peek(3).text == "(" =>
+            {
+                // `query[Router](sql)` calls the host's generic query with
+                // Router: it becomes `query.Router("Router", sql)`.
+                let name = name.to_string();
+                self.advance();
+                let record = self.advance().text;
+                self.advance();
+                let mut args = vec![Expr::Str(record.clone())];
+                args.extend(self.listed(|p| p.expr(0))?);
+                self.instances.push((name.clone(), record.clone(), line));
+                Expr::Call(format!("{name}.{record}"), args, line)
+            }
+            (Kind::Name, name)
+                if self.continues("[")
+                    && self.peek(1).kind == Kind::Name
+                    && self
+                        .peek(1)
+                        .text
+                        .starts_with(|c: char| c.is_ascii_uppercase())
+                    && self.peek(2).text == "]"
+                    && self.peek(3).text == "(" =>
+            {
+                let record = &self.peek(1).text;
+                return Err(error(
+                    line,
+                    format!("{name}[{record}]: unknown record {record}"),
+                ));
+            }
             (Kind::Name, name) => {
                 let name = name.to_string();
                 if self.continues("(") {
@@ -825,4 +962,17 @@ fn unescape(text: &str, line: usize) -> Result<String> {
         });
     }
     Ok(out)
+}
+
+/// Whether `expr` can be a parameter's default.
+pub fn is_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Str(_) => true,
+        Expr::Unary(op, operand, _) => {
+            op == "-" && matches!(**operand, Expr::Int(_) | Expr::Float(_))
+        }
+        Expr::List(items, _) => items.is_empty(),
+        Expr::Map(entries, _) => entries.is_empty(),
+        _ => false,
+    }
 }
