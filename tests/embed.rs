@@ -350,3 +350,146 @@ fn programs_log_to_the_vm_logger() {
         .wait()
         .unwrap();
 }
+
+const TASKS: &str = r#"
+(import pass (params any) (returns task[int]))
+(import slow (params) (returns int))
+(import done (params int) (returns nil))
+
+(func text (params) (returns str) (registers 1)
+  (load_string r0 "x")
+  (ret r0))
+
+(func from_host (params) (returns int) (registers 2)
+  (async r0 text r0 0)
+  (call_host r1 pass r0 1)
+  (await r1 r1)
+  (ret r1))
+
+(func spawn (params) (returns task[str]) (registers 1)
+  (async r0 text r0 0)
+  (ret r0))
+
+(func take (params task[int]) (returns int) (registers 1)
+  (await r0 r0)
+  (ret r0))
+
+(func inner (params) (returns int) (registers 1)
+  (call_host r0 slow r0 0)
+  (ret r0))
+
+(func outer (params) (returns nil) (registers 2)
+  (async r0 inner r0 0)
+  (await r0 r0)
+  (call_host r1 done r0 1)
+  (ret r1))
+
+(func detach (params) (returns nil) (registers 1)
+  (async r0 outer r0 0)
+  (load_nil r0)
+  (ret r0))
+"#;
+
+fn task_vm(done: std::sync::mpsc::Sender<Value>) -> (VirtualMachine, Module) {
+    let vm = VirtualMachine::builder()
+        .function("pass", |args| Ok(args[0].clone()))
+        .function_async("slow", |_, reply| {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                reply.send(Ok(Value::Int(7)));
+            });
+        })
+        .function("done", move |args| {
+            done.send(args[0].clone()).unwrap();
+            Ok(Value::Nil)
+        })
+        .build()
+        .unwrap();
+    (vm, Module::from_text(TASKS).unwrap())
+}
+
+#[test]
+fn tasks_cannot_be_passed_in() {
+    let (vm, p) = task_vm(std::sync::mpsc::channel().0);
+    let error = vm.run(&p, "from_host", vec![]).unwrap().wait().unwrap_err();
+    assert_eq!(error.value, Value::Error(ErrorKind::TypeError));
+    assert_eq!(
+        error.message,
+        "from_host instruction 1: pass returned a task, which cannot be passed in"
+    );
+    let Ok(task @ Value::Task(_)) = vm.run(&p, "spawn", vec![]).unwrap().wait() else {
+        panic!("spawn returns its task");
+    };
+    assert_eq!(
+        vm.run(&p, "take", vec![task]).err().unwrap(),
+        "argument 0 of take is a task, which cannot be passed in"
+    );
+}
+
+#[test]
+fn tasks_outlive_the_run_that_started_them() {
+    let (sender, done) = std::sync::mpsc::channel();
+    let (vm, p) = task_vm(sender);
+    assert_eq!(vm.run(&p, "detach", vec![]).unwrap().wait(), Ok(Value::Nil));
+    assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(Value::Int(7)));
+}
+
+#[test]
+fn an_interrupted_host_call_is_dropped() {
+    let program = Module::from_text(
+        r#"
+(import slow (params) (returns str))
+(import quick (params) (returns int))
+(func main (params) (returns int) (registers 3)
+  (label start)
+  (call_host r0 slow r0 0)
+  (label end)
+  (load_int r1 0)
+  (ret r1)
+  (label handler)
+  (call_host r1 quick r0 0)
+  (add_int r1 r1 r1)
+  (ret r1)
+  (handler start end handler r2))
+"#,
+    )
+    .unwrap();
+    let vm = VirtualMachine::builder()
+        .function_async("slow", |_, reply| {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                reply.send(Ok(Value::from("late")));
+            });
+        })
+        .function("quick", |_| Ok(Value::Int(1)))
+        .build()
+        .unwrap();
+    let call = vm.run(&program, "main", vec![]).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    vm.interrupt();
+    assert_eq!(call.wait(), Ok(Value::Int(2)));
+}
+
+#[test]
+fn loading_is_bounded() {
+    // Many registers and few joins: kept small.
+    let mut text = String::from("(func f (params) (returns int) (registers 65535)\n");
+    text.push_str(&"  (load_int r0 1)\n".repeat(2000));
+    text.push_str("  (ret r0))\n");
+    let bytes = Module::from_text(&text).unwrap().to_bytes();
+    assert!(Module::from_bytes(&bytes).is_ok());
+    // A join at every instruction: refused.
+    let mut text = String::from("(func f (params) (returns int) (registers 65535)\n");
+    for i in 0..2000 {
+        text.push_str(&format!("  (jump L{i})\n  (label L{i})\n"));
+    }
+    text.push_str("  (load_int r0 1)\n  (ret r0))\n");
+    let error = Module::from_text(&text).err().unwrap();
+    assert!(error.contains("too large to verify"), "{error}");
+    // Deep nesting: refused, not a stack overflow.
+    let n = 1_000_000;
+    let error = Module::from_text(&format!("{}{}", "(".repeat(n), ")".repeat(n)))
+        .err()
+        .unwrap();
+    assert_eq!(error, "line 1: nested too deeply");
+}

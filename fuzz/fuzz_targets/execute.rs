@@ -12,10 +12,12 @@ use arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use torva::{ErrorKind, Limits, Module, Value, VirtualMachine};
 
-const TYPES: &[&str] = &["int", "float", "bool", "str", "any", "error", "nil"];
+const TYPES: &[&str] = &[
+    "int", "float", "bool", "str", "any", "error", "nil", "int?", "str?",
+];
 
 /// Instruction names and their operands: r register, i int, f float, b bool,
-/// s string, e error kind, l label; calls are generated separately.
+/// s string, e error kind, l label, t type; calls are generated separately.
 const OPS: &[(&str, &str)] = &[
     ("load_int", "ri"),
     ("load_float", "rf"),
@@ -60,6 +62,7 @@ const OPS: &[(&str, &str)] = &[
     ("rem_float", "rrr"),
     ("neg_float", "rr"),
     ("round_float", "rr"),
+    ("unwrap", "rrt"),
     ("lt_float", "rrr"),
     ("eq_float", "rrr"),
     ("ne_float", "rrr"),
@@ -131,6 +134,7 @@ fn program(u: &mut Unstructured) -> Result<(String, Vec<Signature>)> {
                     's' => write!(text, " {:?}", if u.arbitrary()? { "ab" } else { "" }),
                     'e' => write!(text, " {}", u.choose(&["Overflow", "ValueError"])?),
                     'l' => write!(text, " {}", label(u)?),
+                    't' => write!(text, " {}", u.choose(TYPES)?),
                     _ => unreachable!(),
                 };
             }
@@ -152,6 +156,9 @@ fn argument(u: &mut Unstructured, t: &str) -> Result<Value> {
         "float" => Value::Float(u.arbitrary()?),
         "bool" => Value::Bool(u.arbitrary()?),
         "str" => Value::from(if u.arbitrary()? { "ab" } else { "" }),
+        optional if optional.ends_with('?') && u.arbitrary()? => {
+            argument(u, optional.trim_end_matches('?'))?
+        }
         _ => Value::Nil,
     })
 }

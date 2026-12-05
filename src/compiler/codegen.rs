@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
-use super::syntax::{Catch, Expr, Function, Param, Stmt};
+use super::syntax::{Catch, Expr, Function, Param, Span, Stmt};
 use super::{CompileError, Result, error};
-use crate::program::Type;
+use crate::program::{MAX_TYPE_DEPTH, Type};
 use crate::text::{default_text, quote};
 use crate::value::{ErrorKind, Value};
 
@@ -29,8 +29,18 @@ struct ProtectedBlock {
     target: String,
     error: Reg,
     ranges: Vec<String>,
-    finally: Option<Rc<[Stmt]>>,
-    loop_depth: usize,
+    finally: Option<usize>,
+}
+
+enum Transfer {
+    Jump { depth: usize, target: String },
+    Return { value: Reg, ty: Type },
+}
+
+struct CleanupRoute {
+    entry: String,
+    assigned: Assigned,
+    transfer: Transfer,
 }
 
 /// Built-in functions of one argument: the instruction each compiles to and
@@ -52,6 +62,23 @@ fn numeric(t: &Type) -> bool {
 
 fn is_object(t: &Type) -> bool {
     matches!(t, Type::List(_) | Type::Map(..) | Type::Record(..))
+}
+
+/// Whether `a == b` compares an optional: with nil, or with a value or
+/// optional of the same type that isn't a list, map or record.
+fn optional_equality(a: &Type, b: &Type) -> bool {
+    let value = |t: &Type| match t {
+        Type::Optional(value) => Some((**value).clone()),
+        _ => None,
+    };
+    match (value(a), value(b)) {
+        (None, None) => false,
+        (Some(_), None) if *b == Type::Nil => true,
+        (None, Some(_)) if *a == Type::Nil => true,
+        (Some(v), None) => v == *b && !is_object(&v),
+        (None, Some(v)) => v == *a && !is_object(&v),
+        (Some(v), Some(w)) => v == w && !is_object(&v),
+    }
 }
 
 fn verb(op: &str) -> Option<&'static str> {
@@ -77,6 +104,25 @@ fn instruction(op: &str) -> &'static str {
     }
 }
 
+/// The value a set stores: `value`, or for a compound assignment like `+=`,
+/// `current op value`.
+fn compound_value<'a>(
+    op: Option<&str>,
+    current: impl FnOnce() -> Expr,
+    value: &'a Expr,
+    line: usize,
+) -> std::borrow::Cow<'a, Expr> {
+    match op {
+        Some(op) => std::borrow::Cow::Owned(Expr::Binary(
+            op.to_string(),
+            Box::new(current()),
+            Box::new(value.clone()),
+            Span::at(line),
+        )),
+        None => std::borrow::Cow::Borrowed(value),
+    }
+}
+
 fn binary_type(op: &str, a: &Type, b: &Type, line: usize) -> Result<Type> {
     if let Some(verb) = verb(op) {
         return match (a, b) {
@@ -87,6 +133,13 @@ fn binary_type(op: &str, a: &Type, b: &Type, line: usize) -> Result<Type> {
         };
     }
     let equality = (op == "==" || op == "!=") && a == b && !is_object(a);
+    let optional = |t: &Type| matches!(t, Type::Optional(_));
+    if optional(a) || optional(b) {
+        if (op == "==" || op == "!=") && optional_equality(a, b) {
+            return Ok(Type::Bool);
+        }
+        return Err(error(line, format!("cannot compare {a} and {b}")));
+    }
     if equality || (numeric(a) && numeric(b)) || (*a == Type::Str && *b == Type::Str) {
         return Ok(Type::Bool);
     }
@@ -143,9 +196,9 @@ fn constant_plan(op: &str, left: &Expr, right: &Expr) -> Option<(&'static str, b
 
 fn int_literal(expr: &Expr) -> Option<i64> {
     match expr {
-        Expr::Int(value) => Some(*value),
+        Expr::Int(value, _) => Some(*value),
         Expr::Unary(op, operand, _) if op == "-" => match **operand {
-            Expr::Int(value) => value.checked_neg(),
+            Expr::Int(value, _) => value.checked_neg(),
             _ => None,
         },
         _ => None,
@@ -156,6 +209,53 @@ fn int_literal(expr: &Expr) -> Option<i64> {
 pub struct Record {
     pub index: u32,
     pub fields: Vec<(String, Type)>,
+}
+
+/// What completion offers: after `value.`, a field, a method, or a
+/// library's function; in an import, a library or what it has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub name: String,
+    /// Its type, for a field, or its signature: `pop() -> int`.
+    pub detail: String,
+    /// "field", "method", "function" or, in an import, "module".
+    pub kind: String,
+}
+
+/// The members of the value before the dot where completion asked, and
+/// what that value is: its type, or the library.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Completion {
+    pub of: String,
+    pub members: Vec<Member>,
+}
+
+/// A library's functions, for completion after `log.` and the like.
+pub fn library_members(library: &str) -> Vec<Member> {
+    let functions: &[(&str, &str)] = match library {
+        "torva.task" => &[("start", "start(function, ...args) -> task[T]")],
+        "torva.math" => &[
+            ("abs", "abs(x)"),
+            ("min", "min(a, b)"),
+            ("max", "max(a, b)"),
+            ("round", "round(x: float) -> int"),
+        ],
+        "torva.log" => &[
+            ("debug", "debug(value)"),
+            ("info", "info(value)"),
+            ("warning", "warning(value)"),
+            ("error", "error(value)"),
+        ],
+        _ => &[],
+    };
+    functions
+        .iter()
+        .map(|(name, detail)| Member {
+            name: name.to_string(),
+            detail: detail.to_string(),
+            kind: "function".into(),
+        })
+        .collect()
 }
 
 /// Compiles functions on demand, so a call can learn the inferred return type
@@ -172,6 +272,19 @@ pub struct ProgramCompiler {
     compiling: HashSet<String>,
     /// Every call to a host function, for the host to check.
     pub host_calls: Vec<HostCall>,
+    /// For editors: instead of stopping at the first error, keep each in
+    /// `errors` and go on, and keep each expression's type in `types`.
+    pub analyzing: bool,
+    pub errors: Vec<CompileError>,
+    /// The type of each expression compiled, by its start and end offsets.
+    pub types: HashMap<(usize, usize), Type>,
+    /// Functions that had errors while analyzing.
+    failed: HashSet<String>,
+    /// Imports that had an error while analyzing, so errors from using them
+    /// would only repeat it.
+    pub poisoned: HashSet<String>,
+    /// Whether the last error came from using a poisoned name, so isn't kept.
+    silenced: bool,
 }
 
 impl ProgramCompiler {
@@ -198,6 +311,12 @@ impl ProgramCompiler {
             returns,
             output: HashMap::new(),
             compiling: HashSet::new(),
+            analyzing: false,
+            errors: Vec::new(),
+            types: HashMap::new(),
+            failed: HashSet::new(),
+            poisoned: HashSet::new(),
+            silenced: false,
         }
     }
 
@@ -207,13 +326,77 @@ impl ProgramCompiler {
         }
         self.compiling.insert(name.to_string());
         let function = self.functions[name].clone();
-        let mut compiler = FunctionCompiler::new(function, self)?;
-        let text = compiler.compile()?;
-        let returns = compiler.return_type.clone();
+        let errors = self.errors.len();
+        let span = function.span;
+        // An error about no expression or statement is about the function.
+        let compiled = FunctionCompiler::new(function, self)
+            .and_then(|mut compiler| Ok((compiler.compile()?, compiler.return_type.clone())))
+            .map_err(|e| e.at(span));
+        let (text, returns) = match compiled {
+            Ok(compiled) => compiled,
+            Err(e) if self.analyzing => {
+                self.keep(e);
+                (String::new(), Type::Nil)
+            }
+            Err(e) => return Err(e),
+        };
+        if self.errors.len() > errors {
+            self.failed.insert(name.to_string());
+        }
         self.output.insert(name.to_string(), text);
         self.returns.insert(name.to_string(), returns);
         self.compiling.remove(name);
         Ok(())
+    }
+
+    /// While analyzing, keeps `error` unless it came from a poisoned name.
+    fn keep(&mut self, error: CompileError) {
+        if !std::mem::take(&mut self.silenced) {
+            self.errors.push(error);
+        }
+    }
+
+    /// An error from using poisoned `name`, which isn't kept.
+    fn silenced(&mut self, line: usize, name: &str) -> CompileError {
+        self.silenced = true;
+        error(line, format!("{name} had an error"))
+    }
+
+    /// The fields or methods a value of type `t` has.
+    pub fn members(&self, t: &Type) -> Vec<Member> {
+        let method = |name: &str, detail: String| Member {
+            name: name.to_string(),
+            detail,
+            kind: "method".into(),
+        };
+        match t {
+            Type::Record(_, name) => self
+                .records
+                .get(&**name)
+                .map(|record| {
+                    record
+                        .fields
+                        .iter()
+                        .map(|(field, ty)| Member {
+                            name: field.clone(),
+                            detail: ty.to_string(),
+                            kind: "field".into(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Type::List(item) => vec![
+                method("append", format!("append(item: {item})")),
+                method("pop", format!("pop() -> {item}")),
+            ],
+            Type::Map(key, _) => vec![
+                method("has", format!("has(key: {key}) -> bool")),
+                method("keys", format!("keys() -> list[{key}]")),
+                method("remove", format!("remove(key: {key})")),
+            ],
+            Type::Task(result) => vec![method("wait", format!("wait() -> {result}"))],
+            _ => Vec::new(),
+        }
     }
 
     /// A Torva function that calls host function `host`, so a task can run it:
@@ -225,9 +408,9 @@ impl ProgramCompiler {
             let args = h
                 .params
                 .iter()
-                .map(|p| Expr::Name(p.name.clone(), h.line))
+                .map(|p| Expr::Name(p.name.clone(), Span::at(h.line)))
                 .collect();
-            let call = Expr::Call(host.to_string(), args, h.line);
+            let call = Expr::Call(host.to_string(), args, Span::at(h.line));
             let wrapper = Function {
                 name: name.clone(),
                 params: h.params.clone(),
@@ -237,6 +420,9 @@ impl ProgramCompiler {
                     line: h.line,
                 }],
                 line: h.line,
+                span: h.span,
+                named: false,
+                bindings: Vec::new(),
             };
             self.returns
                 .insert(name.clone(), h.ret.clone().unwrap_or(Type::Nil));
@@ -246,7 +432,14 @@ impl ProgramCompiler {
         name
     }
 
+    /// What function `name` returns, if it's annotated or has been inferred.
+    pub fn known_return(&self, name: &str) -> Option<&Type> {
+        let function = self.functions.get(name)?;
+        function.ret.as_ref().or_else(|| self.returns.get(name))
+    }
+
     fn return_type(&mut self, name: &str, line: usize) -> Result<Type> {
+        let annotated = self.functions.get(name).is_some_and(|f| f.ret.is_some());
         if !self.returns.contains_key(name) {
             if self.compiling.contains(name) {
                 return Err(error(
@@ -257,6 +450,10 @@ impl ProgramCompiler {
                 ));
             }
             self.compile(name)?;
+        }
+        if self.failed.contains(name) && !annotated {
+            // Its return type may be wrong.
+            return Err(self.silenced(line, name));
         }
         Ok(self.returns[name].clone())
     }
@@ -283,11 +480,17 @@ struct FunctionCompiler<'p> {
     handlers: Vec<String>,
     labels: usize,
     protected: Vec<ProtectedBlock>,
+    cleanup_routes: Vec<Vec<CleanupRoute>>,
     pc: usize,
     /// The loops enclosing the code being compiled, innermost last.
     loops: Vec<Loop>,
     inferred: Option<Type>,
     return_type: Type,
+    /// While analyzing, variables whose assignment had an error.
+    poisoned: HashSet<String>,
+    /// Whether a statement didn't parse, so whether the function can end
+    /// without returning isn't known.
+    incomplete: bool,
 }
 
 impl<'p> FunctionCompiler<'p> {
@@ -321,10 +524,13 @@ impl<'p> FunctionCompiler<'p> {
             handlers: Vec::new(),
             labels: 0,
             protected: Vec::new(),
+            cleanup_routes: Vec::new(),
             pc: 0,
             loops: Vec::new(),
             inferred: None,
             return_type: Type::Nil,
+            poisoned: HashSet::new(),
+            incomplete: false,
         })
     }
 
@@ -334,9 +540,25 @@ impl<'p> FunctionCompiler<'p> {
 
     fn compile(&mut self) -> Result<String> {
         let f = self.function.clone();
-        let terminates = self.block(&f.body)?;
+        let errors = self.program.errors.len();
+        let terminates = self.block(&f.body);
+        // Each variable has one type, known once the body is compiled.
+        if self.program.analyzing {
+            for (name, span) in &f.bindings {
+                if let Some(t) = self
+                    .types
+                    .get(name)
+                    .filter(|_| !self.poisoned.contains(name))
+                {
+                    self.program.types.insert((span.start, span.end), t.clone());
+                }
+            }
+        }
+        let terminates = terminates?;
         self.return_type = self.expected_return().unwrap_or(Type::Nil);
-        if !terminates {
+        // After an error, such as in a return, or a statement that didn't
+        // parse, whether it can end without returning isn't known.
+        if !terminates && self.program.errors.len() == errors && !self.incomplete {
             if self.return_type != Type::Nil {
                 return Err(error(
                     f.line,
@@ -424,6 +646,16 @@ impl<'p> FunctionCompiler<'p> {
             self.emit(format!("(to_float r{register} r{register})"));
             return Ok(());
         }
+        // A T or nil can go where a T? is wanted, as is.
+        if let Type::Optional(value) = wanted {
+            if *actual == Type::Nil || actual == &**value {
+                return Ok(());
+            }
+            if *actual == Type::Int && **value == Type::Float {
+                self.emit(format!("(to_float r{register} r{register})"));
+                return Ok(());
+            }
+        }
         // Every value carries its type, so any value can go where any is wanted.
         if *wanted == Type::Any {
             return Ok(());
@@ -452,7 +684,7 @@ impl<'p> FunctionCompiler<'p> {
         converted
     }
 
-    fn begin_protected(&mut self, target: &str, error: Reg, finally: Option<Rc<[Stmt]>>) {
+    fn begin_protected(&mut self, target: &str, error: Reg, finally: Option<usize>) {
         let start = self.label("protected");
         self.place(&start);
         self.protected.push(ProtectedBlock {
@@ -462,7 +694,6 @@ impl<'p> FunctionCompiler<'p> {
             error,
             ranges: Vec::new(),
             finally,
-            loop_depth: self.loops.len(),
         });
     }
 
@@ -479,22 +710,33 @@ impl<'p> FunctionCompiler<'p> {
         block
     }
 
-    // Close each exited handler before compiling its cleanup. Outer handlers
-    // can still catch cleanup errors until control leaves their own scopes.
-    fn exit_protected(&mut self, depth: usize, transfer: String) -> Result<()> {
+    // Route exits through the nearest cleanup outside its protected range.
+    // Cleanup dispatch handles any remaining enclosing scopes.
+    fn exit_protected(&mut self, transfer: Transfer) {
+        let depth = match &transfer {
+            Transfer::Jump { depth, .. } => *depth,
+            Transfer::Return { .. } => 0,
+        };
         let mut exited = Vec::new();
-        let mut terminates = false;
-        while self.protected.len() > depth && !terminates {
+        let mut cleanup = None;
+        while self.protected.len() > depth && cleanup.is_none() {
             let block = self.end_protected_range();
-            if let Some(finally) = &block.finally {
-                let inner_loops = self.loops.split_off(block.loop_depth);
-                terminates = self.block(finally)?;
-                self.loops.extend(inner_loops);
-            }
+            cleanup = block.finally;
             exited.push(block);
         }
-        if !terminates {
-            self.emit(transfer);
+        if let Some(cleanup) = cleanup {
+            let entry = self.label("leave_try");
+            self.emit(format!("(jump {entry})"));
+            self.cleanup_routes[cleanup].push(CleanupRoute {
+                entry,
+                assigned: self.assigned.clone(),
+                transfer,
+            });
+        } else {
+            match transfer {
+                Transfer::Jump { target, .. } => self.emit(format!("(jump {target})")),
+                Transfer::Return { value, .. } => self.emit(format!("(ret r{value})")),
+            }
         }
         // Subsequent code may be reached by a different branch inside the
         // original try. Resume its protection at the current instruction.
@@ -504,22 +746,48 @@ impl<'p> FunctionCompiler<'p> {
             self.place(&block.start);
             self.protected.push(block);
         }
-        Ok(())
     }
 
     /// Compiles statements; returns whether they always return or throw.
     fn block(&mut self, body: &[Stmt]) -> Result<bool> {
+        let mut terminated = false;
         for (index, stmt) in body.iter().enumerate() {
-            let terminates = self.statement(stmt)?;
+            let compiled = self.statement(stmt);
             self.free();
-            if terminates {
-                if let Some(next) = body.get(index + 1) {
-                    return Err(error(next.line(), "unreachable code"));
+            let terminates = match compiled {
+                Ok(terminates) => terminates,
+                Err(e) if self.program.analyzing => {
+                    // Keep going, past the error, and quietly past uses of
+                    // what the statement would have assigned.
+                    self.program.keep(e);
+                    self.poison(stmt);
+                    false
                 }
-                return Ok(true);
+                Err(e) => return Err(e),
+            };
+            if terminates && !terminated {
+                terminated = true;
+                if let Some(next) = body.get(index + 1) {
+                    let unreachable = error(next.line(), "unreachable code");
+                    if !self.program.analyzing {
+                        return Err(unreachable);
+                    }
+                    self.program.keep(unreachable);
+                }
             }
         }
-        Ok(false)
+        Ok(terminated)
+    }
+
+    /// Marks what `stmt`, which had an error, would have assigned.
+    fn poison(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Assign { name, .. } => {
+                self.poisoned.insert(name.clone());
+            }
+            Stmt::Partial { assigns, .. } => self.poisoned.extend(assigns.iter().cloned()),
+            _ => {}
+        }
     }
 
     /// Merges paths that rejoin: a variable stays assigned only if every path
@@ -537,6 +805,29 @@ impl<'p> FunctionCompiler<'p> {
     }
 
     fn statement(&mut self, stmt: &Stmt) -> Result<bool> {
+        // An error about the statement, like a value of the wrong type, is
+        // about its value.
+        let value = match stmt {
+            Stmt::Assign { value, .. }
+            | Stmt::SetIndex { value, .. }
+            | Stmt::SetField { value, .. }
+            | Stmt::Return {
+                value: Some(value), ..
+            }
+            | Stmt::Throw { value, .. }
+            | Stmt::Expr(value, _) => Some(value),
+            Stmt::If { cond, .. } | Stmt::While { cond, .. } => Some(cond),
+            Stmt::For { list, .. } => Some(list),
+            _ => None,
+        };
+        let compiled = self.statement_at(stmt);
+        match value {
+            Some(value) => compiled.map_err(|e| e.at(value.span())),
+            None => compiled,
+        }
+    }
+
+    fn statement_at(&mut self, stmt: &Stmt) -> Result<bool> {
         if stmt.line() != self.source_line {
             self.source_line = stmt.line();
             self.lines.push(format!("(line {})", self.source_line));
@@ -554,6 +845,7 @@ impl<'p> FunctionCompiler<'p> {
             Stmt::SetIndex {
                 object,
                 key,
+                op,
                 value,
                 line,
             } => {
@@ -564,19 +856,33 @@ impl<'p> FunctionCompiler<'p> {
                     other => return Err(error(*line, format!("cannot index {other}"))),
                 };
                 let key = self.converted(key, &key_type, *line, "the index")?;
-                let value = self.converted(value, &value_type, *line, "the value")?;
+                // `object[key] += value` reads the entry from the same object
+                // and key, evaluated once.
+                let current = || {
+                    let object = Expr::Evaluated(object, t.clone());
+                    let key = Expr::Evaluated(key, key_type.clone());
+                    Expr::Index(Box::new(object), Box::new(key), Span::at(*line))
+                };
+                let value = compound_value(op.as_deref(), current, value, *line);
+                let value = self.converted(&value, &value_type, *line, "the value")?;
                 self.emit(format!("(set r{object} r{key} r{value})"));
                 Ok(false)
             }
             Stmt::SetField {
                 object,
                 field,
+                op,
                 value,
                 line,
             } => {
                 let (object, t) = self.expr(object, None, None)?;
                 let (index, field_type) = self.field(&t, field, *line)?;
-                let value = self.converted(value, &field_type, *line, field)?;
+                let current = || {
+                    let object = Expr::Evaluated(object, t.clone());
+                    Expr::Field(Box::new(object), field.clone(), Span::at(*line))
+                };
+                let value = compound_value(op.as_deref(), current, value, *line);
+                let value = self.converted(&value, &field_type, *line, field)?;
                 self.emit(format!("(set_field r{object} {index} r{value})"));
                 Ok(false)
             }
@@ -602,11 +908,14 @@ impl<'p> FunctionCompiler<'p> {
             Stmt::For {
                 index,
                 item,
+                index_at,
+                item_at,
                 list,
                 body,
                 line,
             } => {
-                self.for_statement(index.as_deref(), item, list, body, *line)?;
+                let index = index.as_deref().zip(*index_at);
+                self.for_statement(index, (item, *item_at), list, body, *line)?;
                 Ok(false)
             }
             Stmt::Return { value, line } => {
@@ -620,13 +929,16 @@ impl<'p> FunctionCompiler<'p> {
                     return Err(error(*line, format!("{word} outside a loop")));
                 };
                 let target = if is_break { inner.end } else { inner.next };
-                self.exit_protected(inner.protected_depth, format!("(jump {target})"))?;
+                self.exit_protected(Transfer::Jump {
+                    depth: inner.protected_depth,
+                    target,
+                });
                 Ok(true)
             }
             Stmt::Expr(expr, _) => {
                 match expr {
                     Expr::Method(receiver, name, args, line) => {
-                        self.method(receiver, name, args, *line, None, false)?;
+                        self.method(receiver, name, args, line.line, None, false)?;
                     }
                     _ => {
                         self.expr(expr, None, None)?;
@@ -648,21 +960,35 @@ impl<'p> FunctionCompiler<'p> {
                 finally,
                 ..
             } => self.try_statement(body, catches, finally.as_ref()),
+            Stmt::Partial { exprs, .. } => {
+                // Only typed, for editors: its statement's error is kept.
+                for expr in exprs {
+                    let _ = self.type_of(expr, None);
+                    self.program.silenced = false;
+                }
+                self.poison(stmt);
+                self.incomplete = true;
+                Ok(false)
+            }
         }
     }
 
     /// Compiles `for index, item in list { body }` as the `while` loop it
     /// stands for. The list and its length are read once, so appending to it
-    /// in the body doesn't make the loop run longer.
+    /// in the body doesn't make the loop run longer. Its variables are its
+    /// own: there only in its body.
     fn for_statement(
         &mut self,
-        index: Option<&str>,
-        item: &str,
+        index: Option<(&str, Span)>,
+        (item, item_at): (&str, Span),
         list: &Expr,
         body: &[Stmt],
         line: usize,
     ) -> Result<()> {
-        if index == Some(item) {
+        for name in index.iter().map(|(name, _)| *name).chain([item]) {
+            self.check_scoped(name, line)?;
+        }
+        if index.map(|(name, _)| name) == Some(item) {
             return Err(error(
                 line,
                 format!("the index and the item are both {item}"),
@@ -692,11 +1018,8 @@ impl<'p> FunctionCompiler<'p> {
         self.free();
         self.emit(format!("(length r{length} r{items})"));
         self.emit(format!("(load_int r{position} 0)"));
-        let item_register = self.loop_variable(item, &item_type, line)?;
-        let index_register = match index {
-            Some(index) => Some(self.loop_variable(index, &Type::Int, line)?),
-            None => None,
-        };
+        let item_register = self.scoped(item, item_at, &item_type, None);
+        let index_register = index.map(|(index, at)| self.scoped(index, at, &Type::Int, None));
         let (start, end) = (self.label("for"), self.label("end"));
         self.place(&start);
         let more = self.temp();
@@ -710,18 +1033,17 @@ impl<'p> FunctionCompiler<'p> {
         // Like a while loop's body, it might not run, so what it assigns,
         // the loop variables included, isn't assigned after it.
         let before = self.assigned.clone();
-        self.assigned.insert(item.to_string());
-        if let Some(index) = index {
-            self.assigned.insert(index.to_string());
-        }
         let next = self.label("next");
-        self.loop_body(body, &next, &end)?;
+        let result = self.loop_body(body, &next, &end);
         self.place(&next);
         self.emit(format!("(add_int_const r{position} r{position} 1)"));
         self.emit(format!("(jump {start})"));
         self.place(&end);
         self.assigned = before;
-        Ok(())
+        for (name, _) in index.into_iter().chain([(item, item_at)]) {
+            self.unscope(name);
+        }
+        result
     }
 
     /// A loop's body, where `continue` jumps to `next` and `break` to `end`.
@@ -736,24 +1058,36 @@ impl<'p> FunctionCompiler<'p> {
         result.map(|_| ())
     }
 
-    /// The register of a loop variable, declaring it if it's new.
-    fn loop_variable(&mut self, name: &str, t: &Type, line: usize) -> Result<Reg> {
+    /// Refuses a loop or catch variable named like one already there, so a
+    /// block's own variable never hides another.
+    fn check_scoped(&self, name: &str, line: usize) -> Result<()> {
         if self.program.imports.contains_key(name) {
             return Err(error(line, format!("cannot assign to imported {name}")));
         }
-        match self.types.get(name) {
-            Some(existing) if existing != t => Err(error(
-                line,
-                format!("{name} is {existing}, so it cannot loop over {t} items"),
-            )),
-            Some(_) => Ok(self.locals[name]),
-            None => {
-                let register = self.local();
-                self.locals.insert(name.to_string(), register);
-                self.types.insert(name.to_string(), t.clone());
-                Ok(register)
-            }
+        if self.types.contains_key(name) {
+            return Err(error(line, format!("{name} is already a variable")));
         }
+        Ok(())
+    }
+
+    /// Declares a loop or catch variable, assigned, in `register` or a new
+    /// one, until `unscope` ends it.
+    fn scoped(&mut self, name: &str, at: Span, t: &Type, register: Option<Reg>) -> Reg {
+        let register = register.unwrap_or_else(|| self.local());
+        self.locals.insert(name.to_string(), register);
+        self.types.insert(name.to_string(), t.clone());
+        self.assigned.insert(name.to_string());
+        if self.program.analyzing {
+            self.program.types.insert((at.start, at.end), t.clone());
+        }
+        register
+    }
+
+    /// Ends a loop or catch variable at the end of its block.
+    fn unscope(&mut self, name: &str) {
+        self.locals.remove(name);
+        self.types.remove(name);
+        self.assigned.remove(name);
     }
 
     fn assign(
@@ -855,6 +1189,13 @@ impl<'p> FunctionCompiler<'p> {
                 self.emit(format!("(to_float r{converted} r{register})"));
                 register = converted;
             }
+            // A T or nil returns as a T?.
+            Some(Type::Optional(value)) if actual == Type::Nil || actual == *value => {}
+            Some(Type::Optional(value)) if *value == Type::Float && actual == Type::Int => {
+                let converted = target.unwrap_or_else(|| self.temp());
+                self.emit(format!("(to_float r{converted} r{register})"));
+                register = converted;
+            }
             Some(expected) if actual != expected => {
                 let name = &self.function.name;
                 if self.function.ret.is_none() {
@@ -872,17 +1213,15 @@ impl<'p> FunctionCompiler<'p> {
             }
             Some(_) => {}
         }
-        self.exit_protected(0, format!("(ret r{register})"))
+        self.exit_protected(Transfer::Return {
+            value: register,
+            ty: self.expected_return().unwrap_or(Type::Nil),
+        });
+        Ok(())
     }
 
-    /// Layout, where handlers cover the body and, with `finally`, the catches:
-    ///
-    /// ```text
-    /// try:     body              catch:   clauses, each ending `jump finish`
-    /// try_end: jump finish                no match: rethrow
-    ///                            cleanup: finally; rethrow   (with finally)
-    ///                            finish:  finally            (when reachable)
-    /// ```
+    /// Catches cover the try body. The cleanup handler covers unmatched
+    /// errors, and the same finally body also serves normal exits.
     fn try_statement(
         &mut self,
         body: &[Stmt],
@@ -892,13 +1231,16 @@ impl<'p> FunctionCompiler<'p> {
         let finish = self.label("finish");
         let before = self.assigned.clone();
         let mut paths = Vec::new();
-        let finally: Option<Rc<[Stmt]>> = finally.map(|body| Rc::from(body.as_slice()));
+        let cleanup_index = finally.map(|_| {
+            self.cleanup_routes.push(Vec::new());
+            self.cleanup_routes.len() - 1
+        });
         let cleanup = finally
             .as_ref()
             .map(|_| (self.label("cleanup"), self.local()));
         let catch = (!catches.is_empty()).then(|| (self.label("catch"), self.local()));
         let (target, reg) = catch.as_ref().or(cleanup.as_ref()).expect("try handler");
-        self.begin_protected(target, *reg, finally.clone());
+        self.begin_protected(target, *reg, cleanup_index);
         let terminates = self.block(body)?;
         let body_handler = self.end_protected_range();
         self.handlers.extend(body_handler.ranges);
@@ -909,7 +1251,7 @@ impl<'p> FunctionCompiler<'p> {
         if let Some((catch_start, caught)) = catch {
             self.place(&catch_start);
             if let Some((target, reg)) = &cleanup {
-                self.begin_protected(target, *reg, finally.clone());
+                self.begin_protected(target, *reg, cleanup_index);
             }
             for clause in catches {
                 self.assigned = before.clone();
@@ -921,10 +1263,16 @@ impl<'p> FunctionCompiler<'p> {
                     self.emit(format!("(jump_unless r{test} {next})"));
                     self.free();
                 }
-                if let Some(name) = &clause.name {
-                    self.bind_error(name, caught, clause.line)?;
+                let name = clause.name.as_deref().zip(clause.name_at);
+                if let Some((name, at)) = name {
+                    self.check_scoped(name, clause.line)?;
+                    self.scoped(name, at, &Type::Error, Some(caught));
                 }
-                let terminates = self.block(&clause.body)?;
+                let terminates = self.block(&clause.body);
+                if let Some((name, _)) = name {
+                    self.unscope(name);
+                }
+                let terminates = terminates?;
                 if !terminates {
                     self.emit(format!("(jump {finish})"));
                 }
@@ -938,41 +1286,137 @@ impl<'p> FunctionCompiler<'p> {
             }
         }
         self.assigned = before.clone();
-        let mut always_exits = self.branches(paths);
+        let always_exits = self.branches(paths);
         let after = self.assigned.clone();
-        if let (Some(finally), Some((cleanup, pending))) = (finally, cleanup) {
-            self.place(&cleanup);
-            self.assigned = before;
-            if !self.block(&finally)? {
-                self.emit(format!("(throw r{pending})"));
-            }
-            self.assigned = after;
+        let (Some(finally), Some((cleanup, pending))) = (finally, cleanup) else {
             if !always_exits {
                 self.place(&finish);
-                always_exits = self.block(&finally)?;
             }
-        } else if !always_exits {
+            return Ok(always_exits);
+        };
+        let routes = self.cleanup_routes.pop().expect("finally routes");
+        let mut conditional_locals: Vec<_> = after
+            .iter()
+            .chain(routes.iter().flat_map(|route| &route.assigned))
+            // Loop and catch variables a route left from are gone by now.
+            .filter(|name| !before.contains(*name) && self.locals.contains_key(*name))
+            .cloned()
+            .collect();
+        conditional_locals.sort_unstable_by_key(|name| self.locals[name]);
+        conditional_locals.dedup();
+
+        let shared = self.label("finally");
+        let reason = self.local();
+        let result = routes
+            .iter()
+            .any(|r| matches!(r.transfer, Transfer::Return { .. }))
+            .then(|| self.local());
+
+        self.place(&cleanup);
+        self.clear_cleanup_locals(&conditional_locals, &before);
+        if let Some(reg) = result {
+            self.emit(format!("(load_nil r{reg})"));
+        }
+        self.emit(format!("(load_int r{reason} 0)"));
+        self.emit(format!("(jump {shared})"));
+
+        for (i, route) in routes.iter().enumerate() {
+            self.place(&route.entry);
+            self.clear_cleanup_locals(&conditional_locals, &route.assigned);
+            if let Some(reg) = result {
+                match &route.transfer {
+                    Transfer::Return { value, .. } => self.emit(format!("(move r{reg} r{value})")),
+                    Transfer::Jump { .. } => self.emit(format!("(load_nil r{reg})")),
+                }
+            }
+            self.emit(format!("(load_error r{pending} TypeError)"));
+            self.emit(format!("(load_int r{reason} {})", i + 1));
+            self.emit(format!("(jump {shared})"));
+        }
+
+        if !always_exits {
             self.place(&finish);
+            self.clear_cleanup_locals(&conditional_locals, &after);
+            if let Some(reg) = result {
+                self.emit(format!("(load_nil r{reg})"));
+            }
+            self.emit(format!("(load_error r{pending} TypeError)"));
+            self.emit(format!("(load_int r{reason} {})", routes.len() + 1));
+        }
+
+        self.place(&shared);
+        self.assigned = before;
+        if self.block(finally)? {
+            return Ok(true);
+        }
+        let cleaned = self.assigned.clone();
+        let exceptional = self.label("rethrow");
+        let test = self.local();
+        self.emit(format!("(eq_int_const r{test} r{reason} 0)"));
+        self.emit(format!("(jump_if r{test} {exceptional})"));
+        for (i, route) in routes.into_iter().enumerate() {
+            let next = self.label("next_exit");
+            self.emit(format!("(eq_int_const r{test} r{reason} {})", i + 1));
+            self.emit(format!("(jump_unless r{test} {next})"));
+            self.assigned = cleaned.clone();
+            self.restore_cleanup_locals(&conditional_locals, &route.assigned);
+            let transfer = match route.transfer {
+                Transfer::Return { ty, .. } => {
+                    let value = result.expect("return payload");
+                    // Use a route-specific register so the test path keeps the
+                    // original payload type for other routes.
+                    let restored = self.local();
+                    self.emit(format!("(move r{restored} r{value})"));
+                    self.restore_cleanup_type(restored, &ty);
+                    Transfer::Return {
+                        value: restored,
+                        ty,
+                    }
+                }
+                jump => jump,
+            };
+            self.exit_protected(transfer);
+            self.place(&next);
+        }
+        self.assigned = cleaned;
+        if always_exits {
+            self.place(&exceptional);
+            self.emit(format!("(throw r{pending})"));
+        } else {
+            let done = self.label("finally_done");
+            self.emit(format!("(jump {done})"));
+            self.place(&exceptional);
+            self.emit(format!("(throw r{pending})"));
+            self.place(&done);
+            self.restore_cleanup_locals(&conditional_locals, &after);
         }
         Ok(always_exits)
     }
 
-    fn bind_error(&mut self, name: &str, caught: Reg, line: usize) -> Result<()> {
-        match self.types.get(name) {
-            Some(Type::Error) => self.emit(format!("(move r{} r{caught})", self.locals[name])),
-            Some(other) => {
-                return Err(error(
-                    line,
-                    format!("{name} is {other}, so it cannot hold an error"),
-                ));
-            }
-            None => {
-                self.locals.insert(name.to_string(), caught);
-                self.types.insert(name.to_string(), Type::Error);
+    // At the join, locals initialized only on some routes must be nil on
+    // the remaining ones (their registers may previously have held temps).
+    fn clear_cleanup_locals(&mut self, locals: &[String], assigned: &Assigned) {
+        for name in locals {
+            if !assigned.contains(name) {
+                self.emit(format!("(load_nil r{})", self.locals[name]));
             }
         }
-        self.assigned.insert(name.to_string());
-        Ok(())
+    }
+
+    fn restore_cleanup_locals(&mut self, locals: &[String], assigned: &Assigned) {
+        for name in locals {
+            if assigned.contains(name) && self.assigned.insert(name.clone()) {
+                let reg = self.locals[name];
+                let ty = self.types[name].clone();
+                self.restore_cleanup_type(reg, &ty);
+            }
+        }
+    }
+
+    fn restore_cleanup_type(&mut self, reg: Reg, ty: &Type) {
+        if !matches!(ty, Type::Optional(_) | Type::Any | Type::Nil) {
+            self.emit(format!("(unwrap r{reg} r{reg} {ty})"));
+        }
     }
 
     /// A record field's index and type.
@@ -999,50 +1443,73 @@ impl<'p> FunctionCompiler<'p> {
         target: Option<Reg>,
         expected: Option<&Type>,
     ) -> Result<(Reg, Type)> {
+        // An error in it is about the innermost expression it's in.
+        let (register, t) = self
+            .expr_at(expr, target, expected)
+            .map_err(|e| e.at(expr.span()))?;
+        if t.depth() > MAX_TYPE_DEPTH {
+            return Err(error(
+                self.source_line,
+                format!("a type nests more than {MAX_TYPE_DEPTH} deep"),
+            ));
+        }
+        let span = expr.span();
+        if self.program.analyzing && span.end > span.start {
+            self.program.types.insert((span.start, span.end), t.clone());
+        }
+        Ok((register, t))
+    }
+
+    fn expr_at(
+        &mut self,
+        expr: &Expr,
+        target: Option<Reg>,
+        expected: Option<&Type>,
+    ) -> Result<(Reg, Type)> {
         let dst = |this: &mut Self| target.unwrap_or_else(|| this.temp());
         Ok(match expr {
-            Expr::Int(value) => {
+            Expr::Int(value, _) => {
                 let register = dst(self);
                 self.emit(format!("(load_int r{register} {value})"));
                 (register, Type::Int)
             }
-            Expr::Unary(op, operand, _) if op == "-" && matches!(**operand, Expr::Int(_)) => {
+            Expr::Unary(op, operand, _) if op == "-" && matches!(**operand, Expr::Int(_, _)) => {
                 let Some(value) = int_literal(expr) else {
-                    let Expr::Int(n) = **operand else {
+                    let Expr::Int(n, _) = **operand else {
                         unreachable!()
                     };
-                    return Err(CompileError(format!("cannot negate {n}")));
+                    return Err(CompileError::new(format!("cannot negate {n}")));
                 };
                 let register = dst(self);
                 self.emit(format!("(load_int r{register} {value})"));
                 (register, Type::Int)
             }
-            Expr::Float(value) => {
+            Expr::Float(value, _) => {
                 let register = dst(self);
                 self.emit(format!("(load_float r{register} {value:?})"));
                 (register, Type::Float)
             }
-            Expr::Unary(op, operand, _) if op == "-" && matches!(**operand, Expr::Float(_)) => {
-                let Expr::Float(value) = **operand else {
+            Expr::Unary(op, operand, _) if op == "-" && matches!(**operand, Expr::Float(_, _)) => {
+                let Expr::Float(value, _) = **operand else {
                     unreachable!()
                 };
                 let register = dst(self);
                 self.emit(format!("(load_float r{register} {:?})", -value));
                 (register, Type::Float)
             }
-            Expr::Str(value) => {
+            Expr::Str(value, _) => {
                 let register = dst(self);
                 let mut literal = String::new();
                 quote(&mut literal, value);
                 self.emit(format!("(load_string r{register} {literal})"));
                 (register, Type::Str)
             }
-            Expr::Bool(value) => {
+            Expr::Bool(value, _) => {
                 let register = dst(self);
                 self.emit(format!("(load_bool r{register} {value})"));
                 (register, Type::Bool)
             }
-            Expr::Nil => {
+            Expr::Nil(_) => {
                 let register = dst(self);
                 self.emit(format!("(load_nil r{register})"));
                 (register, Type::Nil)
@@ -1054,7 +1521,20 @@ impl<'p> FunctionCompiler<'p> {
                 self.emit(format!("(load_error r{register} {name})"));
                 (register, Type::Error)
             }
-            Expr::Name(name, line) => self.variable(name, *line, target)?,
+            Expr::Name(name, line) => self.variable(name, line.line, target)?,
+            Expr::Named(name, _, at) => {
+                return Err(error(
+                    *at,
+                    format!("{name}: only a function takes arguments by name"),
+                ));
+            }
+            Expr::Evaluated(register, t) => match target {
+                Some(target) if target != *register => {
+                    self.emit(format!("(move r{target} r{register})"));
+                    (target, t.clone())
+                }
+                _ => (*register, t.clone()),
+            },
             Expr::Unary(op, operand, line) => {
                 let (value, t) = self.expr(operand, None, None)?;
                 if op == "-" && !numeric(&t) {
@@ -1070,6 +1550,9 @@ impl<'p> FunctionCompiler<'p> {
                     self.emit(format!("(not r{register} r{value})"));
                 }
                 (register, t)
+            }
+            Expr::Binary(op, left, right, line) if op == "??" => {
+                self.coalesce(left, right, line.line, target)?
             }
             Expr::Binary(op, left, right, line) if op == "&&" || op == "||" => {
                 // Both sides write the result, so it can't share a register with an operand.
@@ -1094,9 +1577,11 @@ impl<'p> FunctionCompiler<'p> {
                     None => (register, Type::Bool),
                 }
             }
-            Expr::Binary(op, left, right, line) => self.binary(op, left, right, *line, target)?,
+            Expr::Binary(op, left, right, line) => {
+                self.binary(op, left, right, line.line, target)?
+            }
             Expr::Method(receiver, name, args, line) => {
-                self.method(receiver, name, args, *line, target, true)?
+                self.method(receiver, name, args, line.line, target, true)?
             }
             Expr::Call(name, args, line) if builtin(name).is_some() => {
                 let &(_, instruction, ref result) = builtin(name).expect("checked by the guard");
@@ -1119,11 +1604,11 @@ impl<'p> FunctionCompiler<'p> {
                 self.emit(format!("({instruction} r{register} r{value})"));
                 (register, result.clone())
             }
-            Expr::Call(name, args, line) => self.call(name, args, *line, target, "call")?,
+            Expr::Call(name, args, at) => self.call(name, args, *at, target, "call")?,
             Expr::List(items, line) => {
                 let item = match (expected, items.first()) {
                     (Some(Type::List(item)), _) => (**item).clone(),
-                    (_, Some(first)) => self.static_type(first, *line)?,
+                    (_, Some(first)) => self.static_type(first, line.line)?,
                     (_, None) => {
                         return Err(error(
                             *line,
@@ -1134,7 +1619,7 @@ impl<'p> FunctionCompiler<'p> {
                 let first = self.block_of(items.len());
                 for (i, value) in items.iter().enumerate() {
                     let (_, actual) = self.expr(value, Some(first + i), Some(&item))?;
-                    self.convert(first + i, &actual, &item, *line, "a list item")?;
+                    self.convert(first + i, &actual, &item, line.line, "a list item")?;
                 }
                 let register = dst(self);
                 self.emit(format!(
@@ -1146,7 +1631,10 @@ impl<'p> FunctionCompiler<'p> {
             Expr::Map(entries, line) => {
                 let (key, value) = match (expected, entries.first()) {
                     (Some(Type::Map(k, v)), _) => ((**k).clone(), (**v).clone()),
-                    (_, Some((k, v))) => (self.static_type(k, *line)?, self.static_type(v, *line)?),
+                    (_, Some((k, v))) => (
+                        self.static_type(k, line.line)?,
+                        self.static_type(v, line.line)?,
+                    ),
                     (_, None) => {
                         return Err(error(
                             *line,
@@ -1160,9 +1648,9 @@ impl<'p> FunctionCompiler<'p> {
                 let first = self.block_of(2 * entries.len());
                 for (i, (k, v)) in entries.iter().enumerate() {
                     let (_, actual) = self.expr(k, Some(first + 2 * i), Some(&key))?;
-                    self.convert(first + 2 * i, &actual, &key, *line, "a map key")?;
+                    self.convert(first + 2 * i, &actual, &key, line.line, "a map key")?;
                     let (_, actual) = self.expr(v, Some(first + 2 * i + 1), Some(&value))?;
-                    self.convert(first + 2 * i + 1, &actual, &value, *line, "a map value")?;
+                    self.convert(first + 2 * i + 1, &actual, &value, line.line, "a map value")?;
                 }
                 let register = dst(self);
                 self.emit(format!(
@@ -1189,7 +1677,7 @@ impl<'p> FunctionCompiler<'p> {
                         ));
                     };
                     let (_, actual) = self.expr(value, Some(first + i), Some(t))?;
-                    self.convert(first + i, &actual, t, *line, field)?;
+                    self.convert(first + i, &actual, t, line.line, field)?;
                 }
                 let register = dst(self);
                 self.emit(format!("(new_record r{register} {name} r{first})"));
@@ -1202,14 +1690,14 @@ impl<'p> FunctionCompiler<'p> {
                     Type::Map(k, v) => ((**k).clone(), (**v).clone()),
                     other => return Err(error(*line, format!("cannot index {other}"))),
                 };
-                let key = self.converted(key, &key_type, *line, "the index")?;
+                let key = self.converted(key, &key_type, line.line, "the index")?;
                 let register = dst(self);
                 self.emit(format!("(get r{register} r{object} r{key})"));
                 (register, result)
             }
             Expr::Field(object, field, line) => {
                 let (object, t) = self.expr(object, None, None)?;
-                let (index, field_type) = self.field(&t, field, *line)?;
+                let (index, field_type) = self.field(&t, field, line.line)?;
                 let register = dst(self);
                 self.emit(format!("(field r{register} r{object} {index})"));
                 (register, field_type)
@@ -1238,12 +1726,13 @@ impl<'p> FunctionCompiler<'p> {
 
     /// The type of `expr`, without emitting its code.
     fn type_of(&mut self, expr: &Expr, expected: Option<&Type>) -> Result<Type> {
-        let (lines, labels, top) = (self.lines.len(), self.labels, self.top);
-        let (_, t) = self.expr(expr, None, expected)?;
+        let (lines, labels, top, pc) = (self.lines.len(), self.labels, self.top, self.pc);
+        let result = self.expr(expr, None, expected);
         self.lines.truncate(lines);
         self.labels = labels;
         self.top = top;
-        Ok(t)
+        self.pc = pc;
+        result.map(|(_, t)| t)
     }
 
     /// A call to host function `name` (`query.Router` for `query[Router]`),
@@ -1253,8 +1742,25 @@ impl<'p> FunctionCompiler<'p> {
         name: &str,
         args: &[Expr],
         params: &[Type],
-        line: usize,
+        at: Span,
+        named: bool,
     ) -> Result<HostCall> {
+        // Named arguments past its parameters, for the host to check apart.
+        let (args, params, named) = match (named, args.split_last(), params.split_last()) {
+            (true, Some((Expr::Map(entries, _), args)), Some((Type::Map(_, any), params))) => {
+                let named = entries
+                    .iter()
+                    .map(|(key, value)| {
+                        let Expr::Str(key, _) = key else {
+                            unreachable!("named arguments have names");
+                        };
+                        Ok((key.clone(), self.host_arg(value, any)?))
+                    })
+                    .collect::<Result<_>>()?;
+                (args, params, named)
+            }
+            _ => (args, params, Vec::new()),
+        };
         let (function, record, args, params) = match name.split_once('.') {
             // The first argument of a generic call is the record's name.
             Some((function, record)) => {
@@ -1271,18 +1777,20 @@ impl<'p> FunctionCompiler<'p> {
             function: function.to_string(),
             record,
             args,
-            line,
+            named,
+            line: at.line,
+            span: (at.end > 0).then_some((at.start, at.end)),
         })
     }
 
     /// `arg`, passed where a `param` is wanted.
     fn host_arg(&mut self, arg: &Expr, param: &Type) -> Result<Arg> {
         let value = match arg {
-            Expr::Str(s) => Some(Value::from(s.as_str())),
-            Expr::Int(n) => Some(Value::Int(*n)),
-            Expr::Float(x) => Some(Value::Float(*x)),
-            Expr::Bool(b) => Some(Value::Bool(*b)),
-            Expr::Nil => Some(Value::Nil),
+            Expr::Str(s, _) => Some(Value::from(s.as_str())),
+            Expr::Int(n, _) => Some(Value::Int(*n)),
+            Expr::Float(x, _) => Some(Value::Float(*x)),
+            Expr::Bool(b, _) => Some(Value::Bool(*b)),
+            Expr::Nil(_) => Some(Value::Nil),
             _ => None,
         };
         let items = match (arg, param) {
@@ -1308,6 +1816,53 @@ impl<'p> FunctionCompiler<'p> {
             value,
             items,
             entries,
+        })
+    }
+
+    /// `left ?? right`: `left`, a `T?`, as a T unless it's nil, otherwise
+    /// `right`, which is only evaluated then. A `T?` on the right makes the
+    /// result a `T?`, so `a ?? b ?? "none"` reads left to right.
+    fn coalesce(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        line: usize,
+        target: Option<Reg>,
+    ) -> Result<(Reg, Type)> {
+        let (value, t) = self.expr(left, None, None)?;
+        let Type::Optional(ref inner) = t else {
+            return Err(error(
+                line,
+                format!("?? needs an optional on its left, not {t}"),
+            ));
+        };
+        // Both sides write the result, so it can't share a register with an operand.
+        let register = self.temp();
+        let nil = self.temp();
+        self.emit(format!("(load_nil r{nil})"));
+        self.emit(format!("(eq r{nil} r{value} r{nil})"));
+        let (otherwise, end) = (self.label("nil"), self.label("coalesced"));
+        self.emit(format!("(jump_if r{nil} {otherwise})"));
+        self.emit(format!("(unwrap r{register} r{value} {inner})"));
+        self.emit(format!("(jump {end})"));
+        self.place(&otherwise);
+        let (_, actual) = self.expr(right, Some(register), Some(inner))?;
+        if actual == Type::Nil {
+            return Err(error(line, "?? needs a value on its right, not nil"));
+        }
+        let result = if actual == t {
+            t.clone()
+        } else {
+            self.convert(register, &actual, inner, line, "the right side of ??")?;
+            (**inner).clone()
+        };
+        self.place(&end);
+        Ok(match target {
+            Some(target) => {
+                self.emit(format!("(move r{target} r{register})"));
+                (target, result)
+            }
+            None => (register, result),
         })
     }
 
@@ -1404,7 +1959,7 @@ impl<'p> FunctionCompiler<'p> {
             } else {
                 return Err(error(line, "task.start takes a function name first"));
             };
-            let (register, result) = self.call(&function, rest, line, target, "async")?;
+            let (register, result) = self.call(&function, rest, Span::at(line), target, "async")?;
             return Ok((register, Type::Task(Box::new(result))));
         }
         if let Expr::Name(library, _) = receiver
@@ -1589,6 +2144,10 @@ impl<'p> FunctionCompiler<'p> {
     }
 
     fn variable(&mut self, name: &str, line: usize, target: Option<Reg>) -> Result<(Reg, Type)> {
+        let unset = !self.locals.contains_key(name) || !self.assigned.contains(name);
+        if unset && (self.poisoned.contains(name) || self.program.poisoned.contains(name)) {
+            return Err(self.program.silenced(line, name));
+        }
         if self.program.imports.contains_key(name) && !self.locals.contains_key(name) {
             return Err(error(line, format!("{name} is a library, not a value")));
         }
@@ -1612,21 +2171,33 @@ impl<'p> FunctionCompiler<'p> {
         &mut self,
         name: &str,
         args: &[Expr],
-        line: usize,
+        at: Span,
         target: Option<Reg>,
         op: &str,
     ) -> Result<(Reg, Type)> {
+        let line = at.line;
         let host = self.program.hosts.get(name).cloned();
         let Some(function) = self.program.functions.get(name).cloned().or(host.clone()) else {
+            if self.program.poisoned.contains(name) {
+                return Err(self.program.silenced(line, name));
+            }
             return Err(error(line, format!("undefined function {name}")));
         };
-        let all = function.params.len();
-        let required = function
-            .params
+        // A host function's named arguments past its parameters go in its
+        // last, which isn't given otherwise.
+        let params = if function.named {
+            &function.params[..function.params.len() - 1]
+        } else {
+            &function.params[..]
+        };
+        let given = args
             .iter()
-            .filter(|p| p.default.is_none())
+            .take_while(|a| !matches!(a, Expr::Named(..)))
             .count();
-        if args.len() < required || args.len() > all {
+        let (in_order, by_name) = args.split_at(given);
+        let all = params.len();
+        let required = params.iter().filter(|p| p.default.is_none()).count();
+        if given > all || (by_name.is_empty() && given < required) {
             let takes = if required == all {
                 all.to_string()
             } else {
@@ -1637,41 +2208,94 @@ impl<'p> FunctionCompiler<'p> {
                 format!("{name} takes {takes} arguments, got {}", args.len()),
             ));
         }
+        // Each parameter's argument, and the order they're written in.
+        let mut slots: Vec<Option<Expr>> = vec![None; all];
+        enum Argument {
+            Parameter(usize),
+            Keyword(usize),
+        }
+        let mut order: Vec<_> = (0..given).map(Argument::Parameter).collect();
+        for (i, arg) in in_order.iter().enumerate() {
+            slots[i] = Some(arg.clone());
+        }
+        let mut extra: Vec<(Expr, Expr)> = Vec::new();
+        for arg in by_name {
+            let Expr::Named(param, value, span) = arg else {
+                unreachable!("the parser puts arguments by name last");
+            };
+            match params.iter().position(|p| &p.name == param) {
+                Some(i) if slots[i].is_some() => {
+                    return Err(error(*span, format!("argument {param} is given twice")));
+                }
+                Some(i) => {
+                    slots[i] = Some((**value).clone());
+                    order.push(Argument::Parameter(i));
+                }
+                None if function.named => {
+                    order.push(Argument::Keyword(extra.len()));
+                    extra.push((Expr::Str(param.clone(), *span), (**value).clone()));
+                }
+                None => {
+                    return Err(error(*span, format!("{name} has no parameter {param}")));
+                }
+            }
+        }
         // Parameters the call leaves out get their defaults.
-        let args: Vec<Expr> = args
-            .iter()
-            .cloned()
-            .chain(
-                function.params[args.len()..]
-                    .iter()
-                    .filter_map(|p| p.default.clone()),
-            )
-            .collect();
+        let mut args: Vec<Expr> = Vec::with_capacity(all + 1);
+        for (i, (slot, param)) in slots.into_iter().zip(params).enumerate() {
+            if slot.is_none() {
+                order.push(Argument::Parameter(i));
+            }
+            match slot.or_else(|| param.default.clone()) {
+                Some(arg) => args.push(arg),
+                None => {
+                    return Err(error(line, format!("{name} needs argument {}", param.name)));
+                }
+            }
+        }
+        if function.named {
+            args.push(Expr::Map(extra, Span::at(line)));
+        }
         let args = args.as_slice();
         if host.is_some() {
             let params: Vec<Type> = function.params.iter().map(|p| p.ty.clone()).collect();
-            let call = self.host_call(name, args, &params, line)?;
+            let call = self.host_call(name, args, &params, at, function.named)?;
             self.program.host_calls.push(call);
         }
         let first = self.block_of(args.len());
-        for (
-            i,
-            (
-                arg,
-                Param {
-                    name: param, ty, ..
-                },
-            ),
-        ) in args.iter().zip(&function.params).enumerate()
-        {
-            let (_, actual) = self.expr(arg, Some(first + i), Some(ty))?;
-            self.convert(
-                first + i,
-                &actual,
-                ty,
-                line,
-                &format!("argument {param} of {name}"),
-            )?;
+        let keywords = match args.last() {
+            Some(Expr::Map(entries, _)) if function.named => entries.as_slice(),
+            _ => &[],
+        };
+        let keyword_first = self.block_of(2 * keywords.len());
+        for argument in order {
+            match argument {
+                Argument::Parameter(i) => {
+                    let Param {
+                        name: param, ty, ..
+                    } = &function.params[i];
+                    let (_, actual) = self.expr(&args[i], Some(first + i), Some(ty))?;
+                    self.convert(
+                        first + i,
+                        &actual,
+                        ty,
+                        line,
+                        &format!("argument {param} of {name}"),
+                    )?;
+                }
+                Argument::Keyword(i) => {
+                    let (key, value) = &keywords[i];
+                    self.expr(key, Some(keyword_first + 2 * i), Some(&Type::Str))?;
+                    self.expr(value, Some(keyword_first + 2 * i + 1), Some(&Type::Any))?;
+                }
+            }
+        }
+        if function.named {
+            let map = first + args.len() - 1;
+            self.emit(format!(
+                "(new_map r{map} str any r{keyword_first} {})",
+                keywords.len()
+            ));
         }
         let (op, result) = match host {
             Some(host) => ("call_host", host.ret.clone().unwrap_or(Type::Nil)),

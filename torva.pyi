@@ -1,12 +1,19 @@
 import asyncio
 import logging
 from collections.abc import Callable, Iterable, Mapping
-from typing import overload
+from typing import NotRequired, Protocol, Required, TypedDict, overload
 
 type Value = int | float | bool | str | None | list[Value] | dict[Value, Value] | Record
 
 class CompileError(Exception):
     """Raised for source code that does not compile."""
+
+    line: int | None
+    """The line it names, if any."""
+    start: int | None
+    """Where the source it's about starts and ends, in characters, if it's
+    about one place."""
+    end: int | None
 
 class LimitExceeded(RuntimeError):
     """Raised when a run exceeds one of the limits its VM was created with."""
@@ -69,6 +76,9 @@ class Module:
     def from_bytes(data: bytes) -> Module:
         """Reads a module in the binary format; raises ValueError if invalid."""
     @property
+    def functions(self) -> list[str]:
+        """The names of the functions the module defines."""
+    @property
     def host_records(self) -> list[str]:
         """The names of the records the module took from the host."""
     def check(
@@ -106,7 +116,9 @@ class VirtualMachine:
         """Runs modules, any number of them at once. `functions` provides the
         Python functions they may import, by name.
         `async def` functions run on the event loop of the `run` call that led
-        to them; plain functions run in that loop's default thread pool.
+        to them; plain functions run in that loop's default thread pool. Both
+        run in a copy of the `contextvars` the `run` call was made in, so a
+        host can tell its functions who a run is for.
 
         The limits apply to each `run` call together with the tasks it starts;
         exceeding one raises `LimitExceeded`, which the program cannot catch:
@@ -159,6 +171,159 @@ class Function[**P = ..., R = Value]:
     name: str
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> asyncio.Future[R]: ...
 
+class Member(TypedDict):
+    name: str
+    detail: str
+    """A field's type, a method's or function's signature, `pop() -> int`, or
+    what a library is."""
+    kind: str
+    """"field", "method", "function", or in an import, "module"; from a
+    string language, what it says."""
+
+class Completion(TypedDict):
+    of: str
+    """The type of the value before the dot, or the library: `torva.log`; in
+    an import, `libraries`, `torva` or `host`."""
+    members: list[Member]
+
+class Suggestion(TypedDict, total=False):
+    name: Required[str]
+    detail: str
+    kind: str
+    """What it is, for an editor's icon: `keyword`, `field` or `type`, say.
+    "text" if left out."""
+
+class CompletesStrings(Protocol):
+    def complete(
+        self,
+        text: str,
+        offset: int,
+        record: str | None,
+        index: int,
+        named: Mapping[str, str | None],
+    ) -> Iterable[Suggestion] | None:
+        """What can go `offset` characters into `text`."""
+
+class HighlightsStrings(Protocol):
+    def highlight(
+        self, text: str, record: str | None, index: int, named: Mapping[str, str | None]
+    ) -> Iterable[tuple[int, int, str] | tuple[int, int, str, str]] | None:
+        """The parts of `text` to color: (start, end, kind), counting
+        characters into it, or (start, end, kind, hover) with what an
+        editor shows hovering over it."""
+
+type StringLanguage = CompletesStrings | HighlightsStrings
+"""A language for the strings passed to a host function, like the query
+in `query[Account]("SELECT name FROM Account")`, for editors. Give an
+object with either or both methods; `text` is what's between the
+string's quotes, as written, `record` the record a generic call names,
+`index` which argument the string is, from 0, after the record, and
+`named` the arguments the call gives by name, in order, each with its
+value's type, or None if it has none: `{"id": "int"}` for
+`query[Account]("... = :id", id: 1)`."""
+
+def complete(
+    source: str,
+    offset: int,
+    host: Mapping[str, Callable[..., object]] | None = None,
+    exports: Mapping[str, Callable[..., object]] | None = None,
+    records: Iterable[type[Record]] | None = None,
+    resolve: Callable[[str], type[Record] | None] | None = None,
+    strings: Mapping[str, StringLanguage] | None = None,
+) -> Completion | None:
+    """What can follow the `.` before `offset`, a count of characters into
+    `source`, for an editor: after `account.` or `account.na`, the fields of
+    account's record; after a list, map or task, its methods; after `log.`,
+    `math.` or `task.`, the library's functions; in an import, the libraries
+    after `from`, and after `import` or a comma, what the library has that
+    isn't imported yet; in a string passed to host function `f`, what
+    `strings[f].complete` says. The source may be mid-edit: what doesn't
+    parse or compile is skipped. None if there's no `.` there, or the value
+    before it can't be typed. `host`, `exports`, `records` and `resolve` are
+    as for `compile`."""
+
+class Highlight(TypedDict):
+    start: int
+    """Where it starts and ends in the source, counting characters."""
+    end: int
+    kind: str
+    hover: NotRequired[str]
+    """What hovering over it shows, if the language says."""
+
+class Problem(TypedDict):
+    line: int | None
+    message: str
+    """The error, without its `line N: `."""
+    start: int | None
+    """Where the source it's about starts and ends, in characters, if it's
+    about one place."""
+    end: int | None
+
+class Typed(TypedDict):
+    start: int
+    """Where the expression starts and ends, in characters."""
+    end: int
+    type: str
+
+class Described(TypedDict):
+    start: int
+    """Where the name starts and ends, in characters."""
+    end: int
+    hover: str | None
+    """Its definition, as source: `record Point { x: int, y: int }` or
+    `fn length(p: Point) -> float`. None for a variable, whose type is in
+    `types`."""
+    definition: Span | None
+    """For a record, function, record field or variable the source defines,
+    where its name is in its definition, for go-to-definition: a variable's
+    is where its function first binds it."""
+
+class Span(TypedDict):
+    start: int
+    """Where it starts and ends, in characters."""
+    end: int
+
+class Analysis(TypedDict):
+    errors: list[Problem]
+    """By line. A use of something that had an error adds no error of its own."""
+    types: list[Typed]
+    """By where they start; an expression comes before those inside it."""
+    highlights: list[Highlight]
+    """Where to color the strings passed to functions `strings` has
+    languages for, as their `highlight` says, in order."""
+    hovers: list[Described]
+    """What the names of records, functions, fields and variables are, in
+    order."""
+
+def analyze(
+    source: str,
+    host: Mapping[str, Callable[..., object]] | None = None,
+    exports: Mapping[str, Callable[..., object]] | None = None,
+    records: Iterable[type[Record]] | None = None,
+    resolve: Callable[[str], type[Record] | None] | None = None,
+    checks: Mapping[str, Callable[..., object]] | None = None,
+    strings: Mapping[str, StringLanguage] | None = None,
+) -> Analysis:
+    """Everything wrong with `source`, which may be mid-edit, for an editor:
+    what doesn't lex, parse or compile, going on past each error, and the
+    type of each expression that compiles. `checks` run on the host calls in
+    the functions that compile; their errors are about the whole call.
+    `strings` gives the languages of strings passed to host functions, which
+    say where to color them. `host`, `exports`, `records`, `resolve` and
+    `checks` are as for `compile`."""
+
+def format(source: str) -> str:
+    """`source` in the standard layout: four-space indents, one space around
+    operators and after commas, `{ x: 1 }` and `f(x)`, at most one blank
+    line, and one between top-level functions and records. Line breaks end
+    statements, so it keeps the source's and adds none inside them. Raises
+    CompileError if `source` doesn't lex or parse."""
+
+def optional[F: Callable[..., object]](function: F) -> F:
+    """`function`, for `exports`, marked as a function the program may leave
+    out; if the program defines it, it must still have the signature
+    `function`'s annotations give. `function` itself stays required."""
+
 def compile(
     source: str,
     host: Mapping[str, Callable[..., object]] | None = None,
@@ -183,7 +348,11 @@ def compile(
 
     A generic host function, `def query[T: Record](record: type[T], sql: str)
     -> list[T]`, is called with a record: `query[User]("...")` returns
-    `list[User]`, and the Python function gets the `User` class.
+    `list[User]`, and the Python function gets the `User` class. For a
+    record the source declares, it gets a `Record` subclass torva makes,
+    whose annotations are the record's fields.
+
+    An annotation `T | None` (or `Optional[T]`) is Torva's optional `T?`.
 
     A host function's parameter annotated `typing.Any` (or `list[Any]`) takes
     a value of any type; a list literal like `[name, 1]` can be passed to a
@@ -195,4 +364,9 @@ def compile(
     each of the call's arguments: its type, its value if it's a literal, its
     items if it's a list literal, or its entries if it's a map literal. An
     exception it raises fails the compile with a CompileError naming the
-    call's line."""
+    call's line.
+
+    A host function with `**params` takes named arguments past its
+    parameters, which its check gets as keyword arguments, `Arg`s, and the
+    function gets as keyword arguments when it runs. It must have a check,
+    and only a host function may have `**`."""

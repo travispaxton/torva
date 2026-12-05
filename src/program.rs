@@ -234,6 +234,9 @@ ops! {
     // Hands string `message` to the VM's logger at `level`: 0 debug, 1 info,
     // 2 warning, 3 error. Does nothing without a logger.
     71 "log" Log { level: Count, message: Reg }
+    // `src` as type `result`, which it must be unless it's nil: `T?` to `T`.
+    // Throws a TypeError for nil.
+    72 "unwrap" Unwrap { dst: Reg, src: Reg, result: Type }
 }
 
 /// A register's static type. `Any` holds any value and is checked at runtime.
@@ -251,12 +254,23 @@ pub enum Type {
     Map(Box<Type>, Box<Type>),
     /// A record type: its index in the program's records, and its name.
     Record(u32, Arc<str>),
+    /// `T?`: a `T` or nil. `T` is never nil, any or itself optional.
+    Optional(Box<Type>),
 }
 
 /// Types nest at most this deep, so reading one can't exhaust the stack.
-const MAX_TYPE_DEPTH: usize = 32;
+pub(crate) const MAX_TYPE_DEPTH: usize = 32;
 
 impl Type {
+    /// How many levels the type nests: 1 for `int`, 2 for `list[int]`.
+    pub(crate) fn depth(&self) -> usize {
+        1 + match self {
+            Type::Task(t) | Type::List(t) | Type::Optional(t) => t.depth(),
+            Type::Map(k, v) => k.depth().max(v.depth()),
+            _ => 0,
+        }
+    }
+
     /// Reads a type such as `int`, `list[str]`, `map[str,int]` or `task[Point]`;
     /// `record` finds a record type by name.
     pub fn parse(text: &str, record: &dyn Fn(&str) -> Option<u32>) -> Option<Type> {
@@ -269,6 +283,9 @@ impl Type {
         }
         let inner = |prefix: &str| text.strip_prefix(prefix)?.strip_suffix(']');
         let nested = |text: &str| Type::parse_at(text, record, depth + 1).map(Box::new);
+        if let Some(value) = text.strip_suffix('?') {
+            return Type::optional(*nested(value)?);
+        }
         if let Some(result) = inner("task[") {
             return Some(Type::Task(nested(result)?));
         }
@@ -303,15 +320,30 @@ impl Type {
         })
     }
 
-    /// Whether a value of this type may go where `slot` is expected.
+    /// `T?` for a `T` that can be optional: not nil, any or already optional.
+    pub fn optional(value: Type) -> Option<Type> {
+        match value {
+            Type::Nil | Type::Any | Type::Optional(_) => None,
+            value => Some(Type::Optional(Box::new(value))),
+        }
+    }
+
+    /// Whether a value of this type may go where `slot` is expected: any
+    /// value where any is, and a `T` or nil where a `T?` is.
     pub fn fits(&self, slot: &Type) -> bool {
-        *slot == Type::Any || self == slot
+        match slot {
+            Type::Any => true,
+            Type::Optional(value) => self == slot || *self == Type::Nil || self == &**value,
+            _ => self == slot,
+        }
     }
 
     /// Whether `value` can be a default for a parameter of this type: a
     /// scalar of this type, or an empty list or map for a list or map type.
     pub fn takes_default(&self, value: &Value) -> bool {
         match (self, value) {
+            (Type::Optional(_), Value::Nil) => true,
+            (Type::Optional(inner), value) => inner.takes_default(value),
             (Type::List(_), Value::List(items)) => items.is_empty(),
             (Type::Map(..), Value::Map(entries)) => entries.is_empty(),
             (
@@ -351,15 +383,21 @@ impl Type {
         let mismatch = |value: &Value| Err(format!("{}, not {self}", value.type_name()));
         Ok(match (self, value) {
             (_, Value::Ref(_)) => return Err("heap references cannot be passed in".into()),
-            (Type::Any, value) => value,
+            // A task's result type isn't known here, and its id may be another run's.
+            (_, Value::Task(_)) => return Err("a task, which cannot be passed in".into()),
+            (Type::Any, value) => {
+                standalone(&value, depth)?;
+                value
+            }
+            (Type::Optional(_), Value::Nil) => Value::Nil,
+            (Type::Optional(inner), value) => inner.coerce_at(value, records, depth)?,
             (Type::Float, Value::Int(n)) => Value::Float(n as f64),
             (Type::Nil, v @ Value::Nil)
             | (Type::Bool, v @ Value::Bool(_))
             | (Type::Int, v @ Value::Int(_))
             | (Type::Float, v @ Value::Float(_))
             | (Type::Str, v @ Value::Str(_))
-            | (Type::Error, v @ Value::Error(_))
-            | (Type::Task(_), v @ Value::Task(_)) => v,
+            | (Type::Error, v @ Value::Error(_)) => v,
             (Type::List(item), Value::List(items)) => Value::List(Arc::new(
                 items
                     .iter()
@@ -418,11 +456,21 @@ impl Type {
         })
     }
 
+    /// A type for a register that holds `self` on one path and `other` on
+    /// another: `T?` for a `T` and nil (or `T?`), otherwise any.
     pub fn join(&self, other: &Type) -> Type {
         if self == other {
-            self.clone()
-        } else {
-            Type::Any
+            return self.clone();
+        }
+        let value = |t: &Type| match t {
+            Type::Optional(value) => Some((**value).clone()),
+            Type::Nil => None,
+            t => Some(t.clone()),
+        };
+        match (value(self), value(other)) {
+            (Some(a), Some(b)) if a == b => Type::optional(a).unwrap_or(Type::Any),
+            (Some(a), None) | (None, Some(a)) => Type::optional(a).unwrap_or(Type::Any),
+            _ => Type::Any,
         }
     }
 
@@ -432,6 +480,10 @@ impl Type {
             Type::Task(t) | Type::List(t) => t.valid(records),
             Type::Map(k, v) => k.is_key() && k.valid(records) && v.valid(records),
             Type::Record(index, _) => (*index as usize) < records,
+            Type::Optional(value) => {
+                !matches!(**value, Type::Nil | Type::Any | Type::Optional(_))
+                    && value.valid(records)
+            }
             _ => true,
         }
     }
@@ -439,6 +491,28 @@ impl Type {
 
 /// Host data nested deeper than this is refused.
 const MAX_DEPTH: usize = 1_000;
+
+/// Checks that a value passed in as `any` holds no task or heap reference,
+/// at any depth.
+fn standalone(value: &Value, depth: usize) -> Result<(), String> {
+    if depth == MAX_DEPTH {
+        return Err("data nested too deeply".into());
+    }
+    match value {
+        Value::Task(_) => Err("a task, which cannot be passed in".into()),
+        Value::Ref(_) => Err("heap references cannot be passed in".into()),
+        Value::List(items) => items.iter().try_for_each(|v| standalone(v, depth + 1)),
+        Value::Map(entries) => entries.iter().try_for_each(|(k, v)| {
+            standalone(k, depth + 1)?;
+            standalone(v, depth + 1)
+        }),
+        Value::Record(record) => record
+            .fields
+            .iter()
+            .try_for_each(|(_, v)| standalone(v, depth + 1)),
+        _ => Ok(()),
+    }
+}
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -454,6 +528,7 @@ impl fmt::Display for Type {
             Type::List(item) => write!(f, "list[{item}]"),
             Type::Map(key, value) => write!(f, "map[{key},{value}]"),
             Type::Record(_, name) => f.write_str(name),
+            Type::Optional(value) => write!(f, "{value}?"),
         }
     }
 }
@@ -645,6 +720,11 @@ impl Module {
     /// Its record types, the host's included.
     pub fn records(&self) -> &[RecordDef] {
         &self.records
+    }
+
+    /// The names of the functions the module defines.
+    pub fn function_names(&self) -> impl Iterator<Item = &str> {
+        self.functions.iter().map(|f| f.name.as_str())
     }
 
     pub(crate) fn record(&self, name: &str) -> Option<u32> {

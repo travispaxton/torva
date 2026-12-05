@@ -42,7 +42,7 @@ fn compiles_and_runs() {
 fn host_signatures_can_come_from_the_host() {
     let source = "from host import scale\nfn main() { return scale(2.5) }";
     assert_eq!(
-        compile(source).err().unwrap().0,
+        compile(source).err().unwrap().message,
         "line 1: host function scale needs a signature, like scale(x: int) -> int"
     );
     let signatures = HashMap::from([(
@@ -51,6 +51,8 @@ fn host_signatures_can_come_from_the_host() {
             params: vec![("x".into(), Type::Float)],
             returns: Type::Float,
             generic: false,
+            optional: false,
+            named: false,
             defaults: vec![],
         },
     )]);
@@ -77,13 +79,18 @@ fn checks_signatures_against_the_host() {
                 params: vec![("a".into(), Type::Int), ("b".into(), Type::Int)],
                 returns: Type::Int,
                 generic: false,
+                optional: false,
+                named: false,
                 defaults: vec![],
             },
         )])
     };
     let none = HashMap::new();
     let error = |source: &str, hosts: &HashMap<_, _>, exports: &HashMap<_, _>| {
-        compile_with(source, hosts, exports, &[]).err().unwrap().0
+        compile_with(source, hosts, exports, &[])
+            .err()
+            .unwrap()
+            .message
     };
     // A signature in the source must agree with the host's.
     let call = "fn main() { return add(1, 2) }";
@@ -149,6 +156,8 @@ fn records_can_come_from_the_host() {
             params: vec![("line".into(), Type::Record(1, "Line".into()))],
             returns: Type::Record(0, "Point".into()),
             generic: false,
+            optional: false,
+            named: false,
             defaults: vec![],
         },
     )]);
@@ -174,7 +183,7 @@ fn records_can_come_from_the_host() {
         compile_with(&redeclared, &HashMap::new(), &exports, &records)
             .err()
             .unwrap()
-            .0,
+            .message,
         "line 1: record Point is defined by the host"
     );
     // A loaded module must have the host's records, with the same fields.
@@ -216,6 +225,8 @@ fn generic_host_functions() {
             params: vec![("record".into(), Type::Str), ("sql".into(), Type::Str)],
             returns: Type::List(Box::new(param)),
             generic: true,
+            optional: false,
+            named: false,
             defaults: vec![],
         },
     )]);
@@ -254,13 +265,15 @@ fn host_calls_are_checked() {
             ],
             returns: Type::Nil,
             generic: false,
+            optional: false,
+            named: false,
             defaults: vec![],
         },
     )]);
     let source =
         "from host import log\nfn main(x: int, m: str) {\n log(\"hi\", [x, \"a\"])\n log(m, [])\n}";
     let mut calls = Vec::new();
-    compile_checked(source, &hosts, &HashMap::new(), &[], &mut |call| {
+    compile_checked(source, &hosts, &HashMap::new(), &[], &mut |call, _| {
         calls.push(call.clone());
         Ok(())
     })
@@ -299,14 +312,14 @@ fn host_calls_are_checked() {
         &hosts,
         &HashMap::new(),
         &[],
-        &mut |call| match &call.args[0].value {
+        &mut |call, _| match &call.args[0].value {
             None => Err("message must be a literal".into()),
             Some(_) => Ok(()),
         },
     )
     .err()
     .unwrap();
-    assert_eq!(error.0, "line 4: log: message must be a literal");
+    assert_eq!(error.message, "line 4: log: message must be a literal");
 }
 
 #[test]
@@ -317,12 +330,14 @@ fn host_defaults_fill_in_left_out_arguments() {
             params: vec![("message".into(), Type::Str), ("level".into(), Type::Int)],
             returns: Type::Nil,
             generic: false,
+            optional: false,
+            named: false,
             defaults: vec![None, Some(Value::Int(1))],
         },
     )]);
     let source = "from host import log\nfn main() {\n log(\"hi\")\n log(\"bye\", 2)\n}";
     let mut levels = Vec::new();
-    compile_checked(source, &hosts, &HashMap::new(), &[], &mut |call| {
+    compile_checked(source, &hosts, &HashMap::new(), &[], &mut |call, _| {
         levels.push(call.args[1].value.clone());
         Ok(())
     })
@@ -336,5 +351,43 @@ fn host_defaults_fill_in_left_out_arguments() {
     )
     .err()
     .unwrap();
-    assert_eq!(error.0, "line 2: log takes 1 to 2 arguments, got 0");
+    assert_eq!(error.message, "line 2: log takes 1 to 2 arguments, got 0");
+}
+
+#[test]
+fn deep_nesting_is_refused() {
+    let n = 100_000;
+    for source in [
+        format!(
+            "fn f() -> int {{ return {}1{} }}",
+            "(".repeat(n),
+            ")".repeat(n)
+        ),
+        format!("fn f() -> int {{ return {}1 }}", "-".repeat(n)),
+        format!("fn f() -> int {{ return 1{} }}", " + 1".repeat(n)),
+        format!(
+            "fn f(x: list[int]) -> int {{ return x{} }}",
+            "[0]".repeat(n)
+        ),
+        format!(
+            "fn f() {{ {} {} }}",
+            "while false { ".repeat(n),
+            "}".repeat(n)
+        ),
+        format!("fn f(x: {}int{}) {{ }}", "list[".repeat(n), "]".repeat(n)),
+    ] {
+        let error = compile(&source).err().unwrap();
+        assert!(error.to_string().ends_with("nested too deeply"), "{error}");
+    }
+    let deep = format!("fn f() {{ x = {}1{} }}", "[".repeat(40), "]".repeat(40));
+    assert_eq!(
+        compile(&deep).err().unwrap().to_string(),
+        "line 1: a type nests more than 32 deep"
+    );
+    let shallow = format!(
+        "fn f() -> int {{ return {}1{} }}",
+        "(".repeat(90),
+        ")".repeat(90)
+    );
+    assert!(compile(&shallow).is_ok());
 }

@@ -1,6 +1,6 @@
 version = 1
 revision = 5
-requires-python = ">=3.15"
+requires-python = ">=3.13"
 
 [[package]]
 name = "colorama"
@@ -131,7 +131,7 @@ wheels = [
 
 [[package]]
 name = "torva"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 
 [package.dev-dependencies]

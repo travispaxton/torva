@@ -32,10 +32,12 @@ struct Completion {
 }
 
 /// What a `run` call's fibers, and the tasks they start, carry for Python:
-/// the event loop the call was made on, and the classes of its module's records.
+/// the event loop the call was made on, the classes of its module's records,
+/// and the `contextvars` of the call, which host functions run in.
 struct RunContext {
     event_loop: Py<PyAny>,
     classes: Classes,
+    vars: Py<PyAny>,
 }
 
 /// A Torva call to a Python function, made on the event loop of the `run` that
@@ -46,6 +48,9 @@ struct HostCall {
     /// Whether the function is generic, so its first argument, a record's
     /// name, is passed as the record's class.
     generic: bool,
+    /// Whether it takes `**params`, so its last argument, a map, is passed
+    /// as keyword arguments.
+    named: bool,
     args: Vec<Value>,
     context: Option<fiber::Context>,
     reply: scheduler::Reply,
@@ -180,6 +185,7 @@ impl PyVirtualMachine {
                 .ok()
                 .and_then(|p| p.len().ok())
                 .is_some_and(|n| n > 0);
+            let named = takes_named(&function)?;
             let function = Arc::new(function.unbind());
             let to_python = to_python.clone();
             let host: scheduler::Host = Box::new(move |args, context, reply| {
@@ -187,6 +193,7 @@ impl PyVirtualMachine {
                     function: function.clone(),
                     is_async,
                     generic,
+                    named,
                     args,
                     context: context.cloned(),
                     reply,
@@ -253,7 +260,7 @@ impl PyVirtualMachine {
         Ok(PyFunction {
             vm: slf.clone().unbind(),
             program,
-            classes: module.get().classes(py),
+            classes: module.get().classes(py)?,
             name,
         })
     }
@@ -267,7 +274,7 @@ impl PyVirtualMachine {
         args: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let program = slf.get().load(module)?;
-        let classes = module.get().classes(slf.py());
+        let classes = module.get().classes(slf.py())?;
         PyVirtualMachine::start(slf, &program, classes, function, args)
     }
 }
@@ -293,9 +300,11 @@ impl PyVirtualMachine {
         let py = slf.py();
         let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
         let future = event_loop.call_method0("create_future")?;
+        let vars = py.import("contextvars")?.call_method0("copy_context")?;
         let context: fiber::Context = Arc::new(RunContext {
             event_loop: event_loop.clone().unbind(),
             classes: classes.clone(),
+            vars: vars.unbind(),
         });
         let completion = Completion {
             _vm: slf.clone().unbind(),
@@ -394,6 +403,7 @@ fn start_call(py: Python<'_>, dispatch: &Py<PyAny>, call: HostCall) {
     let Some(RunContext {
         event_loop,
         classes,
+        vars,
     }) = call
         .context
         .as_ref()
@@ -402,8 +412,32 @@ fn start_call(py: Python<'_>, dispatch: &Py<PyAny>, call: HostCall) {
         call.reply.send(Err("no event loop to run on".into()));
         return;
     };
-    let args = call
-        .args
+    let mut args = call.args;
+    // Named arguments, as keyword arguments, bound to the function.
+    let mut function = call.function.clone_ref(py);
+    if call.named
+        && let Some(Value::Map(entries)) = args.pop()
+    {
+        let bound = (|| {
+            let kwargs = PyDict::new(py);
+            for (key, value) in entries.iter() {
+                kwargs.set_item(
+                    to_py(py, key.clone(), classes)?,
+                    to_py(py, value.clone(), classes)?,
+                )?;
+            }
+            let partial = py.import("functools")?.getattr("partial")?;
+            PyResult::Ok(partial.call((&function,), Some(&kwargs))?.unbind())
+        })();
+        match bound {
+            Ok(bound) => function = bound,
+            Err(error) => {
+                call.reply.send(Err(error.to_string()));
+                return;
+            }
+        }
+    }
+    let args = args
         .into_iter()
         .enumerate()
         .map(|(i, v)| match (i, &v) {
@@ -423,7 +457,7 @@ fn start_call(py: Python<'_>, dispatch: &Py<PyAny>, call: HostCall) {
             event_loop.call_method1(
                 py,
                 "call_soon_threadsafe",
-                (dispatch, &*call.function, args, call.is_async, &reply),
+                (dispatch, &function, args, call.is_async, &reply, vars),
             )
         });
         if let Err(error) = &result {
@@ -437,6 +471,8 @@ fn start_call(py: Python<'_>, dispatch: &Py<PyAny>, call: HostCall) {
 
 /// Runs on the event loop: starts a Python function, awaiting it if it is
 /// `async def` and otherwise running it in the loop's default thread pool.
+/// It runs in a copy of `vars`, the `contextvars` of the `run` call that led
+/// to it; a copy, since calls of one run may be running at once.
 #[pyfunction]
 fn dispatch(
     py: Python<'_>,
@@ -444,16 +480,23 @@ fn dispatch(
     args: &Bound<'_, PyTuple>,
     is_async: bool,
     reply: &Bound<'_, Reply>,
+    vars: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
     let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
+    let vars = vars.call_method0("copy")?;
+    let mut call = vec![function.clone()];
+    call.extend(args.iter());
     let started = if is_async {
-        function
-            .call1(args)
-            .and_then(|coroutine| event_loop.call_method1("create_task", (coroutine,)))
+        vars.call_method1("run", PyTuple::new(py, call)?)
+            .and_then(|coroutine| {
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("context", &vars)?;
+                event_loop.call_method("create_task", (coroutine,), Some(&kwargs))
+            })
     } else {
-        let mut call = vec![py.None().into_bound(py), function.clone()];
-        call.extend(args.iter());
-        event_loop.call_method1("run_in_executor", PyTuple::new(py, call)?)
+        let mut run = vec![py.None().into_bound(py), vars.getattr("run")?];
+        run.extend(call);
+        event_loop.call_method1("run_in_executor", PyTuple::new(py, run)?)
     };
     match started {
         Ok(future) => {
@@ -488,6 +531,23 @@ impl Reply {
         };
         self.send(result);
     }
+}
+
+/// The attribute `optional` sets on an export's Python function.
+const OPTIONAL: &str = "__torva_optional__";
+
+/// `function`, an export, marked as one the program may leave out: if the
+/// program defines it, it must still have its signature. `function` itself
+/// is left as it was; the mark is on a `functools.partial` of it.
+#[pyfunction]
+fn optional<'py>(function: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let marked = function
+        .py()
+        .import("functools")?
+        .getattr("partial")?
+        .call1((function,))?;
+    marked.setattr(OPTIONAL, true)?;
+    Ok(marked)
 }
 
 #[pyfunction]
@@ -690,30 +750,75 @@ fn compile(
     found.add_all(records)?;
     let hosts = signatures(py, host, &mut found)?;
     let exports = signatures(py, exports, &mut found)?;
+    let checks: HashMap<String, Py<PyAny>> = match checks {
+        Some(checks) => checks.extract()?,
+        None => HashMap::new(),
+    };
+    named_are_checked(&hosts, &exports, &checks)?;
     if let Some(resolve) = resolve {
         let wanted =
-            crate::compiler::wanted_records(source).map_err(|e| CompileError::new_err(e.0))?;
+            crate::compiler::wanted_records(source).map_err(|e| compile_error(py, source, e))?;
         for name in wanted {
             if found.defs.iter().all(|d| d.name != name) {
                 found.resolve(resolve, &name)?;
             }
         }
     }
-    let checks: HashMap<String, Py<PyAny>> = match checks {
-        Some(checks) => checks.extract()?,
-        None => HashMap::new(),
-    };
-    let classes = found.classes();
+    let mut check = host_check(&checks, found.classes());
+    let module = py
+        .detach(|| {
+            crate::compiler::compile_checked(source, &hosts, &exports, &found.defs, &mut check)
+        })
+        .map_err(|e| compile_error(py, source, e))?;
+    Ok(PyTorvaModule {
+        module: Arc::new(module),
+        classes: Mutex::new(Arc::new(found.classes())),
+    })
+}
+
+/// Refuses `**params` but on a host function with a check, which is what
+/// sees the arguments it receives.
+fn named_are_checked(
+    hosts: &HashMap<String, crate::Signature>,
+    exports: &HashMap<String, crate::Signature>,
+    checks: &HashMap<String, Py<PyAny>>,
+) -> PyResult<()> {
+    if let Some(name) = exports.iter().find(|(_, s)| s.named).map(|(n, _)| n) {
+        return Err(CompileError::new_err(format!(
+            "python function {name} takes **, which only a host function may"
+        )));
+    }
+    let mut unchecked: Vec<&String> = hosts
+        .iter()
+        .filter(|(name, s)| s.named && !checks.contains_key(*name))
+        .map(|(name, _)| name)
+        .collect();
+    unchecked.sort();
+    match unchecked.first() {
+        Some(name) => Err(CompileError::new_err(format!(
+            "host function {name} takes **, so checks needs one for it, to check what it's given"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A check for `compile_checked` that calls `checks[function](record?,
+/// *args)` for each host call, with an `Arg` for each argument, and the
+/// record's class: one of `classes`, or one made for a record the source
+/// declares.
+fn host_check(
+    checks: &HashMap<String, Py<PyAny>>,
+    mut classes: HashMap<String, Py<PyAny>>,
+) -> impl FnMut(&crate::compiler::HostCall, &[RecordDef]) -> Result<(), String> + '_ {
     let no_classes: Classes = Arc::new(HashMap::new());
-    // Calls `checks[function](record?, *args)` for each host call, with an
-    // `Arg` for each argument.
-    let mut check = |call: &crate::compiler::HostCall| -> Result<(), String> {
+    move |call, defs| {
         let Some(checker) = checks.get(&call.function) else {
             return Ok(());
         };
         Python::attach(|py| {
             let mut args = Vec::new();
             if let Some(record) = &call.record {
+                declared_classes(py, defs, &mut classes)?;
                 args.push(match classes.get(record) {
                     Some(class) => class.clone_ref(py),
                     None => record.into_py_any(py)?,
@@ -722,20 +827,337 @@ fn compile(
             for arg in &call.args {
                 args.push(PyArg::new(py, arg, &no_classes)?.into_any());
             }
-            checker.call1(py, PyTuple::new(py, args)?)?;
+            let named = PyDict::new(py);
+            for (name, arg) in &call.named {
+                named.set_item(name, PyArg::new(py, arg, &no_classes)?)?;
+            }
+            checker.call(py, PyTuple::new(py, args)?, Some(&named))?;
             Ok::<(), PyErr>(())
         })
         .map_err(|error| Python::attach(|py| error.value(py).to_string()))
+    }
+}
+
+/// `source` in the standard layout; raises CompileError if it doesn't lex
+/// or parse.
+#[pyfunction]
+fn format(py: Python<'_>, source: &str) -> PyResult<String> {
+    py.detach(|| crate::compiler::format(source))
+        .map_err(|e| compile_error(py, source, e))
+}
+
+/// The count of characters before byte `offset` of `source`.
+fn chars_before(source: &str, offset: usize) -> usize {
+    source
+        .get(..offset)
+        .map_or(0, |before| before.chars().count())
+}
+
+/// A CompileError for `error` in `source`, with its `line`, and the `start`
+/// and `end` of the source it's about, in characters, if known.
+fn compile_error(py: Python<'_>, source: &str, error: crate::CompileError) -> PyErr {
+    let err = CompileError::new_err(error.message.clone());
+    let value = err.value(py);
+    let (start, end) = error
+        .span
+        .map(|(start, end)| (chars_before(source, start), chars_before(source, end)))
+        .unzip();
+    for (name, number) in [("line", error.line()), ("start", start), ("end", end)] {
+        if let Err(e) = value.setattr(name, number) {
+            return e;
+        }
+    }
+    err
+}
+
+/// The host's signatures and records, as for `compile`, for source being
+/// edited: a record `resolve` can't find is left out, not an error.
+fn for_editor<'py>(
+    py: Python<'py>,
+    source: &str,
+    host: Option<&Bound<'py, PyDict>>,
+    exports: Option<&Bound<'py, PyDict>>,
+    records: Option<&Bound<'py, PyAny>>,
+    resolve: Option<&Bound<'py, PyAny>>,
+) -> PyResult<(HashMap<String, crate::Signature>, HostRecords)> {
+    let mut found = HostRecords::default();
+    found.add_all(records)?;
+    let hosts = signatures(py, host, &mut found)?;
+    signatures(py, exports, &mut found)?;
+    if let Some(resolve) = resolve
+        && let Ok(wanted) = crate::compiler::wanted_records(source)
+    {
+        for name in wanted {
+            if found.defs.iter().all(|d| d.name != name) {
+                found.resolve(resolve, &name)?;
+            }
+        }
+    }
+    Ok((hosts, found))
+}
+
+/// Everything wrong with `source`, which may be mid-edit, the type of each
+/// expression, and where to color the strings passed to functions `strings`
+/// has languages for: {"errors": [{"line", "message", "start", "end"}],
+/// "types": [{"start", "end", "type"}], "highlights": [{"start", "end",
+/// "kind", "hover"?}], "hovers": [{"start", "end", "hover", "definition"}]},
+/// with offsets
+/// counted in characters. `host`,
+/// `exports`, `records`, `resolve` and `checks` are as for `compile`.
+#[pyfunction]
+#[pyo3(signature = (
+    source, host = None, exports = None, records = None, resolve = None, checks = None,
+    strings = None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn analyze<'py>(
+    py: Python<'py>,
+    source: &str,
+    host: Option<&Bound<'py, PyDict>>,
+    exports: Option<&Bound<'py, PyDict>>,
+    records: Option<&Bound<'py, PyAny>>,
+    resolve: Option<&Bound<'py, PyAny>>,
+    checks: Option<&Bound<'py, PyDict>>,
+    strings: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (hosts, found) = for_editor(py, source, host, exports, records, resolve)?;
+    let languages: HashMap<String, Py<PyAny>> = match strings {
+        Some(strings) => strings.extract()?,
+        None => HashMap::new(),
     };
-    let module = py
-        .detach(|| {
-            crate::compiler::compile_checked(source, &hosts, &exports, &found.defs, &mut check)
-        })
-        .map_err(|e| CompileError::new_err(e.0))?;
-    Ok(PyTorvaModule {
-        module: Arc::new(module),
-        classes: Mutex::new(found.classes()),
-    })
+    let checks: HashMap<String, Py<PyAny>> = match checks {
+        Some(checks) => checks.extract()?,
+        None => HashMap::new(),
+    };
+    let mut check = host_check(&checks, found.classes());
+    let analysis =
+        py.detach(|| crate::compiler::analyze(source, &hosts, &found.defs, Some(&mut check)));
+    // Byte offsets to character offsets.
+    let mut chars: Vec<usize> = vec![0; source.len() + 1];
+    let mut count = 0;
+    for (byte, _) in source.char_indices() {
+        chars[byte] = count;
+        count += 1;
+    }
+    chars[source.len()] = count;
+    let errors = PyList::empty(py);
+    for error in &analysis.errors {
+        let item = PyDict::new(py);
+        item.set_item("line", error.line())?;
+        item.set_item("message", error.text())?;
+        item.set_item("start", error.span.map(|(start, _)| chars[start]))?;
+        item.set_item("end", error.span.map(|(_, end)| chars[end]))?;
+        errors.append(item)?;
+    }
+    let mut spans: Vec<_> = analysis.types.into_iter().collect();
+    spans.sort_by_key(|((start, end), _)| (*start, std::cmp::Reverse(*end)));
+    let types = PyList::empty(py);
+    for ((start, end), t) in spans {
+        let item = PyDict::new(py);
+        item.set_item("start", chars[start])?;
+        item.set_item("end", chars[end])?;
+        item.set_item("type", t.to_string())?;
+        types.append(item)?;
+    }
+    let result = PyDict::new(py);
+    result.set_item("errors", errors)?;
+    result.set_item("types", types)?;
+    result.set_item(
+        "highlights",
+        highlights(py, &analysis.strings, &languages, &chars)?,
+    )?;
+    let hovers = PyList::empty(py);
+    for hover in &analysis.hovers {
+        let item = PyDict::new(py);
+        item.set_item("start", chars[hover.start])?;
+        item.set_item("end", chars[hover.end])?;
+        item.set_item("hover", hover.text.as_deref())?;
+        let definition = match hover.definition {
+            Some((start, end)) => {
+                let at = PyDict::new(py);
+                at.set_item("start", chars[start])?;
+                at.set_item("end", chars[end])?;
+                Some(at)
+            }
+            None => None,
+        };
+        item.set_item("definition", definition)?;
+        hovers.append(item)?;
+    }
+    result.set_item("hovers", hovers)?;
+    Ok(result)
+}
+
+/// What can follow the `.` before `offset`, a count of characters into
+/// `source`: {"of": TYPE, "members": [{"name", "detail", "kind"}]}, or None.
+/// `host`, `exports`, `records` and `resolve` are as for `compile`. In a
+/// string passed to function `f`, `strings[f].complete(text, offset, record,
+/// index)` says what can go there, if `strings[f]` has `complete`.
+#[pyfunction]
+#[pyo3(signature = (
+    source, offset, host = None, exports = None, records = None, resolve = None, strings = None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn complete<'py>(
+    py: Python<'py>,
+    source: &str,
+    offset: usize,
+    host: Option<&Bound<'py, PyDict>>,
+    exports: Option<&Bound<'py, PyDict>>,
+    records: Option<&Bound<'py, PyAny>>,
+    resolve: Option<&Bound<'py, PyAny>>,
+    strings: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let (hosts, found) = for_editor(py, source, host, exports, records, resolve)?;
+    let languages: HashMap<String, Py<PyAny>> = match strings {
+        Some(strings) => strings.extract()?,
+        None => HashMap::new(),
+    };
+    // The language's error, raised once completion is done.
+    let mut failed: Option<PyErr> = None;
+    let mut ask = |arg: &crate::StringArg, at: usize| -> Option<Vec<crate::Member>> {
+        let language = languages.get(&arg.function)?;
+        let offset = arg.text.get(..at)?.chars().count();
+        Python::attach(|py| string_members(language.bind(py), arg, offset)).unwrap_or_else(
+            |error| {
+                failed = Some(error);
+                None
+            },
+        )
+    };
+    let completion =
+        py.detach(|| crate::compiler::complete(source, offset, &hosts, &found.defs, &mut ask));
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    let Some(completion) = completion else {
+        return Ok(None);
+    };
+    let result = PyDict::new(py);
+    result.set_item("of", completion.of)?;
+    let members = PyList::empty(py);
+    for member in completion.members {
+        let item = PyDict::new(py);
+        item.set_item("name", member.name)?;
+        item.set_item("detail", member.detail)?;
+        item.set_item("kind", member.kind)?;
+        members.append(item)?;
+    }
+    result.set_item("members", members)?;
+    Ok(Some(result))
+}
+
+/// What `language.complete` says can go `offset` characters into string
+/// argument `arg`; None if it has no `complete` or says None.
+fn string_members(
+    language: &Bound<'_, PyAny>,
+    arg: &crate::StringArg,
+    offset: usize,
+) -> PyResult<Option<Vec<crate::Member>>> {
+    if !language.hasattr("complete")? {
+        return Ok(None);
+    }
+    let found = language.call_method1(
+        "complete",
+        (
+            &arg.text,
+            offset,
+            arg.record.clone(),
+            arg.index,
+            named_types(language.py(), arg)?,
+        ),
+    )?;
+    if found.is_none() {
+        return Ok(None);
+    }
+    let mut members = Vec::new();
+    for item in found.try_iter()? {
+        let item = item?;
+        let get = |key: &str, default: &str| -> PyResult<String> {
+            let value = item.call_method1("get", (key,))?;
+            Ok(if value.is_none() {
+                default.to_string()
+            } else {
+                value.extract()?
+            })
+        };
+        members.push(crate::Member {
+            name: item.get_item("name")?.extract()?,
+            detail: get("detail", "")?,
+            kind: get("kind", "text")?,
+        });
+    }
+    Ok(Some(members))
+}
+
+/// The named arguments of a string argument's call, for its language: a
+/// dict of each name to its value's type, or None if it has none.
+fn named_types<'py>(py: Python<'py>, arg: &crate::StringArg) -> PyResult<Bound<'py, PyDict>> {
+    let named = PyDict::new(py);
+    for argument in &arg.named {
+        named.set_item(&argument.name, argument.ty.clone())?;
+    }
+    Ok(named)
+}
+
+/// Where to color the strings `strings` passes to the functions `languages`
+/// has languages for: [{"start", "end", "kind", "hover"?}], with `chars`
+/// turning byte offsets into character offsets.
+fn highlights<'py>(
+    py: Python<'py>,
+    strings: &[crate::StringArg],
+    languages: &HashMap<String, Py<PyAny>>,
+    chars: &[usize],
+) -> PyResult<Bound<'py, PyList>> {
+    let result = PyList::empty(py);
+    for arg in strings {
+        let Some(language) = languages.get(&arg.function).map(|l| l.bind(py)) else {
+            continue;
+        };
+        if !language.hasattr("highlight")? {
+            continue;
+        }
+        let parts = language.call_method1(
+            "highlight",
+            (
+                &arg.text,
+                arg.record.clone(),
+                arg.index,
+                named_types(py, arg)?,
+            ),
+        )?;
+        if parts.is_none() {
+            continue;
+        }
+        let base = chars[arg.start];
+        let length = arg.text.chars().count();
+        for part in parts.try_iter()? {
+            // (start, end, kind), or with what hovering over it shows,
+            // (start, end, kind, hover).
+            let part = part?;
+            let (start, end, kind, hover): (usize, usize, String, Option<String>) =
+                match part.len()? {
+                    3 => {
+                        let (start, end, kind) = part.extract()?;
+                        (start, end, kind, None)
+                    }
+                    _ => part.extract()?,
+                };
+            // What's outside the string isn't its to color.
+            if start >= end || end > length {
+                continue;
+            }
+            let item = PyDict::new(py);
+            item.set_item("start", base + start)?;
+            item.set_item("end", base + end)?;
+            item.set_item("kind", kind)?;
+            if let Some(hover) = hover {
+                item.set_item("hover", hover)?;
+            }
+            result.append(item)?;
+        }
+    }
+    Ok(result)
 }
 
 /// An argument of a host call, for a `checks` function.
@@ -897,11 +1319,10 @@ impl HostRecords {
             host: true,
         });
         self.classes.push(class.clone().into_any().unbind());
-        let annotationlib = py.import("annotationlib")?;
-        let format = annotationlib.getattr("Format")?.getattr("VALUE")?;
         let kwargs = PyDict::new(py);
-        kwargs.set_item("format", format)?;
-        let annotations = annotationlib
+        kwargs.set_item("eval_str", true)?;
+        let annotations = py
+            .import("inspect")?
             .call_method("get_annotations", (class,), Some(&kwargs))?
             .cast_into::<PyDict>()?;
         let mut fields = Vec::new();
@@ -946,6 +1367,36 @@ fn signatures(
     Ok(signatures)
 }
 
+/// Whether a Python function takes `**params`. Its annotations aren't
+/// evaluated: they may name what only exists for type checkers.
+fn takes_named(function: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = function.py();
+    let kwargs = PyDict::new(py);
+    // Before 3.14, annotations were evaluated when the function was defined.
+    if py.version_info() >= (3, 14) {
+        let forward = py
+            .import("annotationlib")?
+            .getattr("Format")?
+            .getattr("FORWARDREF")?;
+        kwargs.set_item("annotation_format", forward)?;
+    }
+    let inspect = py.import("inspect")?;
+    let Ok(signature) = inspect.call_method("signature", (function,), Some(&kwargs)) else {
+        return Ok(false);
+    };
+    for param in signature
+        .getattr("parameters")?
+        .call_method0("values")?
+        .try_iter()?
+    {
+        let kind: String = param?.getattr("kind")?.getattr("name")?.extract()?;
+        if kind == "VAR_KEYWORD" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A Python function's signature, from its annotations.
 fn signature(
     inspect: &Bound<'_, PyModule>,
@@ -973,16 +1424,23 @@ fn signature(
     records.type_param = type_params.first().map(|p| p.clone().unbind());
     let result = signature_types(inspect, &signature, &empty, generic, records, &error);
     records.type_param = previous;
-    let (params, returns, defaults) = result?;
+    let (params, returns, defaults, named) = result?;
+    // `torva.optional(f)` marks an export the program may leave out.
+    let optional = match function.getattr(OPTIONAL) {
+        Ok(flag) => flag.is_truthy()?,
+        Err(_) => false,
+    };
     Ok(crate::compiler::Signature {
         params,
         returns,
         generic,
         defaults,
+        optional,
+        named,
     })
 }
 
-type SignatureTypes = (Vec<(String, Type)>, Type, Vec<Option<Value>>);
+type SignatureTypes = (Vec<(String, Type)>, Type, Vec<Option<Value>>, bool);
 
 /// A Python default as a Torva default: None, a bool, int, float or str, or
 /// an empty list or dict.
@@ -1022,6 +1480,7 @@ fn signature_types(
     let py = inspect.py();
     let mut params = Vec::new();
     let mut defaults = Vec::new();
+    let mut named = false;
     for param in signature
         .getattr("parameters")?
         .call_method0("values")?
@@ -1030,6 +1489,17 @@ fn signature_types(
         let param = param?;
         let kind: String = param.getattr("kind")?.getattr("name")?.extract()?;
         let param_name: String = param.getattr("name")?.extract()?;
+        // `**params`: named arguments past the others, in a map the host
+        // gets back as keyword arguments.
+        if kind == "VAR_KEYWORD" {
+            params.push((
+                param_name,
+                Type::Map(Box::new(Type::Str), Box::new(Type::Any)),
+            ));
+            defaults.push(Some(Value::Map(Arc::new(Vec::new()))));
+            named = true;
+            continue;
+        }
         if kind != "POSITIONAL_ONLY" && kind != "POSITIONAL_OR_KEYWORD" {
             return Err(error(format!(
                 "has a parameter Torva cannot pass: {param_name}"
@@ -1087,7 +1557,75 @@ fn signature_types(
             .filter(|_| !returns.is(empty))
             .ok_or_else(|| error("needs a return annotation of a Torva type or None".into()))?
     };
-    Ok((params, returns, defaults))
+    Ok((params, returns, defaults, named))
+}
+
+/// Adds a class to `classes` for each record in `records` the source
+/// declares: a `Record` subclass whose annotations are its fields' types.
+/// The host's records keep the classes the host gave, once it has.
+fn declared_classes(
+    py: Python<'_>,
+    records: &[RecordDef],
+    classes: &mut HashMap<String, Py<PyAny>>,
+) -> PyResult<()> {
+    let missing: Vec<&RecordDef> = records
+        .iter()
+        .filter(|r| !r.host && !classes.contains_key(&r.name))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let make = py.get_type::<PyType>();
+    for record in &missing {
+        let namespace = PyDict::new(py);
+        namespace.set_item("__module__", "torva")?;
+        let class = make.call1((&record.name, (record_class(py),), namespace))?;
+        classes.insert(record.name.clone(), class.unbind());
+    }
+    // Annotated once every class exists, so a field can name any record.
+    for record in &missing {
+        let annotations = PyDict::new(py);
+        for (field, t) in &record.fields {
+            annotations.set_item(field, python_type(py, t, classes)?)?;
+        }
+        classes[&record.name]
+            .bind(py)
+            .setattr("__annotations__", annotations)?;
+    }
+    Ok(())
+}
+
+/// The Python annotation for Torva type `t`: the reverse of
+/// `annotation_type`, with the type's name for those Python has none for.
+fn python_type<'py>(
+    py: Python<'py>,
+    t: &Type,
+    classes: &HashMap<String, Py<PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    Ok(match t {
+        Type::Any => py.import("typing")?.getattr("Any")?,
+        Type::Nil => py.None().into_bound(py),
+        Type::Bool => py.get_type::<PyBool>().into_any(),
+        Type::Int => py.get_type::<pyo3::types::PyInt>().into_any(),
+        Type::Float => py.get_type::<PyFloat>().into_any(),
+        Type::Str => py.get_type::<PyString>().into_any(),
+        Type::List(item) => py
+            .get_type::<PyList>()
+            .get_item(python_type(py, item, classes)?)?,
+        Type::Map(key, value) => py.get_type::<PyDict>().get_item((
+            python_type(py, key, classes)?,
+            python_type(py, value, classes)?,
+        ))?,
+        Type::Record(_, name) => match classes.get(&**name) {
+            Some(class) => class.bind(py).clone(),
+            None => PyString::new(py, name).into_any(),
+        },
+        Type::Error | Type::Task(_) => PyString::new(py, &t.to_string()).into_any(),
+        Type::Optional(value) => py
+            .import("typing")?
+            .getattr("Optional")?
+            .get_item(python_type(py, value, classes)?)?,
+    })
 }
 
 /// The Torva type a Python annotation means: int, float, bool, str, a
@@ -1129,6 +1667,16 @@ fn annotation_type(
     let origin = typing.call_method1("get_origin", (annotation,))?;
     let args: Vec<Bound<'_, PyAny>> = typing.call_method1("get_args", (annotation,))?.extract()?;
     let mut nested = |arg: &Bound<'_, PyAny>| annotation_type(arg, depth + 1, records);
+    // `T | None`, or `Optional[T]`: T?. Before 3.14, `|` made a
+    // `types.UnionType`, not a `typing.Union`.
+    if origin.is(typing.getattr("Union")?) || origin.is(py.import("types")?.getattr("UnionType")?) {
+        let none = py.None().into_bound(py).get_type();
+        let values: Vec<&Bound<'_, PyAny>> = args.iter().filter(|a| !a.is(&none)).collect();
+        if args.len() != 2 || values.len() != 1 {
+            return Ok(None);
+        }
+        return Ok(nested(values[0])?.and_then(Type::optional));
+    }
     if origin.is(py.get_type::<PyList>()) && args.len() == 1 {
         return Ok(nested(&args[0])?.map(|item| Type::List(Box::new(item))));
     }
@@ -1145,27 +1693,64 @@ fn annotation_type(
 #[pyclass(frozen, name = "Module")]
 struct PyTorvaModule {
     module: Arc<crate::program::Module>,
-    /// The Python classes of its records, from `compile` or `check`.
-    classes: Mutex<HashMap<String, Py<PyAny>>>,
+    /// The Python classes of its records, from `compile` or `check`. Each
+    /// `run` shares it, so a change replaces it.
+    classes: Mutex<Classes>,
 }
 
 impl PyTorvaModule {
     fn new(module: crate::program::Module) -> PyTorvaModule {
         PyTorvaModule {
             module: Arc::new(module),
-            classes: Mutex::new(HashMap::new()),
+            classes: Mutex::default(),
         }
     }
 
-    fn classes(&self, py: Python<'_>) -> Classes {
-        let classes = self.classes.lock().unwrap();
-        Arc::new(
-            classes
-                .iter()
-                .map(|(name, class)| (name.clone(), class.clone_ref(py)))
-                .collect(),
-        )
+    /// Its records' classes: the host's, and ones made for the records the
+    /// source declares.
+    fn classes(&self, py: Python<'_>) -> PyResult<Classes> {
+        let current = self.classes.lock().unwrap().clone();
+        let records = self.module.records();
+        if records
+            .iter()
+            .all(|r| r.host || current.contains_key(&r.name))
+        {
+            return Ok(current);
+        }
+        // Made unlocked: making a class runs Python, which can let in
+        // another thread that wants these classes.
+        let mut made = copied(py, &current);
+        declared_classes(py, records, &mut made)?;
+        // Another thread may have made them meanwhile: the first made stand.
+        Ok(self.update(py, |classes| {
+            for (name, class) in made {
+                classes.entry(name).or_insert(class);
+            }
+        }))
     }
+
+    /// Changes its records' classes with `change`.
+    fn update(
+        &self,
+        py: Python<'_>,
+        change: impl FnOnce(&mut HashMap<String, Py<PyAny>>),
+    ) -> Classes {
+        let mut current = self.classes.lock().unwrap();
+        let mut updated = copied(py, &current);
+        change(&mut updated);
+        let old = std::mem::replace(&mut *current, Arc::new(updated));
+        let classes = current.clone();
+        drop(current);
+        drop(old);
+        classes
+    }
+}
+
+fn copied(py: Python<'_>, classes: &HashMap<String, Py<PyAny>>) -> HashMap<String, Py<PyAny>> {
+    classes
+        .iter()
+        .map(|(name, class)| (name.clone(), class.clone_ref(py)))
+        .collect()
 }
 
 #[pymethods]
@@ -1217,12 +1802,19 @@ impl PyTorvaModule {
         self.module
             .check(&exports, &found.defs)
             .map_err(PyValueError::new_err)?;
-        self.classes.lock().unwrap().extend(found.classes());
+        let found = found.classes();
+        self.update(py, |classes| classes.extend(found));
         Ok(())
     }
 
     fn to_text(&self) -> String {
         self.module.to_text()
+    }
+
+    /// The names of the functions the module defines.
+    #[getter]
+    fn functions(&self) -> Vec<String> {
+        self.module.function_names().map(str::to_string).collect()
     }
 
     /// The names of the records the module took from the host.
@@ -1244,15 +1836,20 @@ impl PyTorvaModule {
 #[pymodule]
 mod torva {
     #[pymodule_export]
-    use super::compile;
-    #[pymodule_export]
     use super::{CompileError, Deadlock, LimitExceeded};
     #[pymodule_export]
     use super::{PyArg, PyFunction, PyTorvaModule, PyVirtualMachine};
+    #[pymodule_export]
+    use super::{analyze, compile, complete, format, optional};
 
     #[pymodule_init]
     fn init(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
-        use pyo3::types::PyModuleMethods;
+        use pyo3::types::{PyAnyMethods, PyModuleMethods};
+        // Where a CompileError is, unless it's about no one place.
+        let error = m.py().get_type::<super::CompileError>();
+        for name in ["line", "start", "end"] {
+            error.setattr(name, m.py().None())?;
+        }
         let record = super::RECORD.get_or_try_init(m.py(), || super::make_record_class(m.py()))?;
         m.add("Record", record.bind(m.py()))
     }

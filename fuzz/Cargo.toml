@@ -10,7 +10,8 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = "1"
 libfuzzer-sys = "0.4"
-# `checked` turns a verifier bug into an InternalError the targets detect.
+# `checked` turns a loader bug into an InternalError the targets detect, as
+# operand type checks do for a verifier bug.
 torva = { path = "..", features = ["checked"] }
 
 [[bin]]

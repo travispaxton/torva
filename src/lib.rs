@@ -38,8 +38,9 @@ mod vm;
 mod python;
 
 pub use compiler::{
-    Arg, Check, CompileError, HostCall, Signature, TYPE_PARAM, compile, compile_checked,
-    compile_to_text, compile_with, wanted_records,
+    Analysis, Arg, Check, CompileError, Completion, HostCall, Hover, Member, NamedArg, Signature,
+    StringArg, Strings, TYPE_PARAM, analyze, compile, compile_checked, compile_to_text,
+    compile_with, complete, cst, format, string_args, syntax_tree, wanted_records,
 };
 pub use limits::Limits;
 pub use program::{Module, RecordDef, Type};

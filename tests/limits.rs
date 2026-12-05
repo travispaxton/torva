@@ -204,6 +204,10 @@ fn tasks() {
 
 #[test]
 fn cores() {
+    // CI runners' vCPUs share physical cores, so the speedup isn't there to measure.
+    if std::env::var_os("CI").is_some() {
+        return;
+    }
     const N: i64 = 10_000_000;
     let elapsed = |cores| {
         let vm = vm(Limits {
@@ -335,4 +339,64 @@ fn handler_loops_are_limited() {
         let vm = loaded(vm, program());
         exceeded(run(&vm, "retry", vec![]), limit);
     }
+}
+
+const HEAP: &str = r#"
+(import big (params) (returns list[int]))
+
+; Leaves garbage near the memory limit, so storing the host's list collects.
+(func collect_on_import (params) (returns int) (registers 4)
+  (load_int r0 0)
+  (label top)
+  (new_list r1 int r0 1)
+  (add_int_const r0 r0 1)
+  (lt_int_const r2 r0 4000)
+  (jump_if r2 top)
+  (call_host r1 big r0 0)
+  (length r3 r1)
+  (ret r3))
+
+; A list of the previous list twice, `levels` times: tiny in the heap, but
+; 2^levels lists when copied out.
+(func doubled (params int) (returns any) (registers 4)
+  (load_int r1 0)
+  (new_list r1 any r1 1)
+  (label top)
+  (move r2 r1)
+  (new_list r1 any r1 2)
+  (sub_int_const r0 r0 1)
+  (gt_int_const r3 r0 0)
+  (jump_if r3 top)
+  (ret r1))
+"#;
+
+fn heap_vm() -> Loaded {
+    let vm = VirtualMachine::builder()
+        .function("big", |_| {
+            Ok(Value::List(std::sync::Arc::new(
+                (0..1000).map(Value::Int).collect(),
+            )))
+        })
+        .limits(Limits {
+            memory: Some(200_000),
+            ..Limits::default()
+        })
+        .build()
+        .unwrap();
+    loaded(vm, Module::from_text(HEAP).unwrap())
+}
+
+#[test]
+fn values_coming_in_survive_a_collection() {
+    let vm = heap_vm();
+    assert_eq!(run(&vm, "collect_on_import", vec![]), Ok(Value::Int(1000)));
+}
+
+#[test]
+fn copies_out_count_against_memory() {
+    let vm = heap_vm();
+    assert!(run(&vm, "doubled", vec![Value::Int(3)]).is_ok());
+    let start = Instant::now();
+    exceeded(run(&vm, "doubled", vec![Value::Int(40)]), "memory");
+    assert!(start.elapsed() < Duration::from_secs(1));
 }

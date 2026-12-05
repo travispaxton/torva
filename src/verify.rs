@@ -7,6 +7,14 @@ use crate::program::{Function, Op, Reg, Tables, Type};
 
 type State = Vec<Type>;
 
+/// The most register types the verifier keeps at once: one per register at
+/// each instruction where paths meet. Bounds the memory loading takes.
+const MAX_CELLS: usize = 1 << 22;
+
+/// The most register types the verifier may copy or join in all. Bounds the
+/// time loading takes.
+const MAX_WORK: usize = 1 << 28;
+
 pub fn verify(tables: &Tables, function: &Function) -> Result<(), String> {
     let Some(first) = function.params.len().checked_sub(function.defaults.len()) else {
         return Err("more defaults than parameters".into());
@@ -24,35 +32,110 @@ pub fn verify(tables: &Tables, function: &Function) -> Result<(), String> {
             ));
         }
     }
+    // States are kept only where paths meet: the entry, jump and handler
+    // targets, and after each jump, return or throw. Between those, each
+    // instruction has only its predecessor's state.
+    let code = &function.code;
+    let mut meets = vec![false; code.len()];
+    meets[0] = true;
+    for (pc, op) in code.iter().enumerate() {
+        match *op {
+            Op::Jump { target } | Op::JumpIf { target, .. } | Op::JumpUnless { target, .. } => {
+                meets[target as usize] = true;
+            }
+            _ => {}
+        }
+        if matches!(
+            op,
+            Op::Jump { .. }
+                | Op::JumpIf { .. }
+                | Op::JumpUnless { .. }
+                | Op::Ret { .. }
+                | Op::Throw { .. }
+        ) && pc + 1 < code.len()
+        {
+            meets[pc + 1] = true;
+        }
+    }
+    for handler in &function.handlers {
+        meets[handler.target as usize] = true;
+    }
+    let cells = meets.iter().filter(|&&m| m).count() * usize::from(function.registers);
+    if cells > MAX_CELLS {
+        return Err(format!(
+            "too large to verify: {cells} register types to track, at most {MAX_CELLS}"
+        ));
+    }
     let mut entry = vec![Type::Nil; usize::from(function.registers)];
     for (register, param) in entry.iter_mut().zip(&function.params) {
         *register = param.clone();
     }
-    let mut states: Vec<Option<State>> = vec![None; function.code.len()];
+    let registers = usize::from(function.registers).max(1);
+    let mut spent = 0;
+    let mut spend = |units| {
+        spent += units;
+        if spent > MAX_WORK {
+            Err(format!(
+                "too large to verify: over {MAX_WORK} register types to check"
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    // Start order and prefix maximum ends bound the candidate ranges.
+    // Charge even a rejected candidate when an earlier range overlaps it.
+    let mut handlers: Vec<_> = function.handlers.iter().collect();
+    handlers.sort_unstable_by_key(|handler| handler.start);
+    let mut max_end = 0;
+    let ends: Vec<_> = handlers
+        .iter()
+        .map(|handler| {
+            max_end = max_end.max(handler.end);
+            max_end
+        })
+        .collect();
+    let mut states: Vec<Option<State>> = vec![None; code.len()];
     let mut work = Vec::new();
     merge(&mut states, &mut work, 0, entry);
-    while let Some(pc) = work.pop() {
-        let state = states[pc]
+    while let Some(start) = work.pop() {
+        spend(registers)?;
+        let mut state = states[start]
             .clone()
             .expect("queued instructions have a state");
-        for handler in &function.handlers {
-            if handler.start as usize <= pc && pc < handler.end as usize {
-                let mut caught = state.clone();
-                caught[usize::from(handler.reg)] = Type::Error;
-                merge(&mut states, &mut work, handler.target as usize, caught);
+        let mut pc = start;
+        loop {
+            let first = ends.partition_point(|&end| end as usize <= pc);
+            let last = handlers.partition_point(|handler| handler.start as usize <= pc);
+            for handler in &handlers[first..last] {
+                spend(1)?;
+                if pc < handler.end as usize {
+                    spend(registers)?;
+                    let mut caught = state.clone();
+                    caught[usize::from(handler.reg)] = Type::Error;
+                    merge(&mut states, &mut work, handler.target as usize, caught);
+                }
             }
-        }
-        let op = function.code[pc];
-        let after = step(tables, function, &op, state)
-            .map_err(|e| format!("instruction {pc} ({}): {e}", op.name()))?;
-        match op {
-            Op::Ret { .. } | Op::Throw { .. } => {}
-            Op::Jump { target } => merge(&mut states, &mut work, target as usize, after),
-            Op::JumpIf { target, .. } | Op::JumpUnless { target, .. } => {
-                merge(&mut states, &mut work, target as usize, after.clone());
-                merge(&mut states, &mut work, pc + 1, after);
+            spend(registers)?;
+            let op = code[pc];
+            state = step(tables, function, &op, state)
+                .map_err(|e| format!("instruction {pc} ({}): {e}", op.name()))?;
+            match op {
+                Op::Ret { .. } | Op::Throw { .. } => break,
+                Op::Jump { target } => {
+                    merge(&mut states, &mut work, target as usize, state);
+                    break;
+                }
+                Op::JumpIf { target, .. } | Op::JumpUnless { target, .. } => {
+                    merge(&mut states, &mut work, target as usize, state.clone());
+                    merge(&mut states, &mut work, pc + 1, state);
+                    break;
+                }
+                _ if meets[pc + 1] => {
+                    merge(&mut states, &mut work, pc + 1, state);
+                    break;
+                }
+                _ => pc += 1,
             }
-            _ => merge(&mut states, &mut work, pc + 1, after),
         }
     }
     Ok(())
@@ -308,6 +391,19 @@ fn step(tables: &Tables, function: &Function, op: &Op, mut s: State) -> Result<S
                 other => return Err(format!("{other} is not a map")),
             }
             (dst, Type::Bool)
+        }
+        Op::Unwrap { dst, src, result } => {
+            let result = &tables.types[result as usize];
+            let actual = t(&s, src);
+            let fits = match &actual {
+                Type::Optional(value) => **value == *result,
+                Type::Nil => true,
+                actual => actual == result,
+            };
+            if !fits || Type::optional(result.clone()).is_none() {
+                return Err(format!("r{src} is {actual}, not {result} or nil"));
+            }
+            (dst, result.clone())
         }
         Op::Log { level, message } => {
             if usize::from(level) >= crate::scheduler::Level::ALL.len() {

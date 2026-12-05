@@ -138,6 +138,10 @@ fn write_type(out: &mut Vec<u8>, t: &Type) {
             out.push(10);
             uint(out, (*index).into());
         }
+        Type::Optional(value) => {
+            out.push(11);
+            write_type(out, value);
+        }
     }
 }
 
@@ -385,6 +389,8 @@ impl<'a> Reader<'a> {
                     .ok_or_else(|| format!("no record {index}"))?;
                 Type::Record(index, name.as_str().into())
             }
+            11 => Type::optional(self.type_at(records, depth + 1)?)
+                .ok_or("an optional type of nil, any or an optional")?,
             b => return Err(format!("unknown type {b}")),
         })
     }

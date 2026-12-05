@@ -3,6 +3,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,10 @@ def example(name: str) -> torva.Module:
 
 
 def run(
-    program: torva.Module, function: str, *args: torva.Value, workers: int | None = None
+    program: torva.Module,
+    function: str,
+    *args: "torva.Value",
+    workers: int | None = None,
 ) -> object:
     async def main() -> object:
         return await torva.VirtualMachine(workers=workers).run(program, function, *args)
@@ -980,12 +984,57 @@ def test_generic_host_function_errors() -> None:
             records=[Point],
         )
     with pytest.raises(
-        torva.CompileError, match="select\\[Local\\] needs a record the host declares"
+        torva.CompileError, match="select\\[Nope\\]: unknown record Nope"
     ):
         torva.compile(
-            'record Local { x: int }\nfrom host import select\nfn f() { return select[Local]("") }',
+            'from host import select\nfn f() { return select[Nope]("") }',
             host={"select": select},
         )
+
+
+LOCALS = """
+from host import fetch
+record Tag { label: str }
+record Local { x: int, tags: list[Tag], seen: map[str, bool] }
+fn main() -> int { return fetch[Local]("")[0].x }
+"""
+
+
+def test_generic_host_functions_with_declared_records() -> None:
+    def fetch[T: torva.Record](record: type[T], where: str) -> list[T]:
+        return [record(x=7, tags=[], seen={})]
+
+    checked: list[type[torva.Record]] = []
+
+    def check_fetch(record: type[torva.Record], where: torva.Arg) -> None:
+        checked.append(record)
+
+    program = torva.compile(
+        LOCALS, host={"fetch": fetch}, checks={"fetch": check_fetch}
+    )
+    # Checks get a class for a record the source declares, with its fields.
+    [local] = checked
+    assert issubclass(local, torva.Record) and local.__name__ == "Local"
+    annotations = local.__annotations__
+    assert list(annotations) == ["x", "tags", "seen"]
+    assert annotations["x"] is int and annotations["seen"] == dict[str, bool]
+    [tag] = annotations["tags"].__args__
+    assert tag.__name__ == "Tag" and tag.__annotations__ == {"label": str}
+    # So does the host function, also in a module read back from bytes.
+    seen: list[type[torva.Record]] = []
+
+    def recording[T: torva.Record](record: type[T], where: str) -> list[T]:
+        seen.append(record)
+        return fetch(record, where)
+
+    async def main(module: torva.Module) -> object:
+        vm = torva.VirtualMachine(functions={"fetch": recording})
+        return await vm.run(module, "main")
+
+    assert asyncio.run(main(program)) == 7
+    assert asyncio.run(main(torva.Module.from_bytes(program.to_bytes()))) == 7
+    assert [c.__name__ for c in seen] == ["Local", "Local"]
+    assert seen[1].__annotations__["x"] is int
 
 
 def test_checking_resolved_records() -> None:
@@ -1186,14 +1235,26 @@ def test_for_loops() -> None:
             "fn f(xs: list[int]) { for x, x in xs { } }",
             "line 1: the index and the item are both x",
         ),
-        # Like a while loop's body, it might not run.
+        # Its variables are its own, gone after it.
         (
             "fn f(xs: list[int]) -> int { for x in xs { } return x }",
-            "line 1: x might not be assigned yet",
+            "line 1: undefined variable x",
         ),
         (
             'fn f(xs: list[int]) { x = "a"\n for x in xs { } }',
-            "line 2: x is str, so it cannot loop over int items",
+            "line 2: x is already a variable",
+        ),
+        (
+            "fn f(xs: list[int]) { x = 1\n for x in xs { } }",
+            "line 2: x is already a variable",
+        ),
+        (
+            "fn f(xs: list[list[int]]) { for x in xs { for x in x { } } }",
+            "line 1: x is already a variable",
+        ),
+        (
+            "fn f(xs: list[int]) { for i, x in xs { } return i }",
+            "line 1: undefined variable i",
         ),
         ("fn f(xs: list[int]) { for x xs { } }", "line 1: expected 'in'"),
     ],
@@ -1201,6 +1262,52 @@ def test_for_loops() -> None:
 def test_for_loop_errors(source: str, message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
         torva.compile(source)
+
+
+SCOPES = """
+fn f(numbers: list[int], words: list[str]) -> str {
+    out = ""
+    for x in numbers { out += str(x) }
+    for x in words { out += x }
+    try { throw Overflow } catch e { out += str(e) }
+    try { throw DivisionByZero } catch e { out += str(e) }
+    x = "!"
+    return out + x
+}
+"""
+
+
+def test_loop_and_catch_variables_are_their_blocks_own() -> None:
+    module = torva.Module.from_bytes(torva.compile(SCOPES).to_bytes())
+    assert run(module, "f", [1, 2], ["c", "d"]) == "12cdOverflowDivisionByZero!"
+
+    def nth(name: str, n: int) -> int:
+        return [m.start() for m in re.finditer(rf"\b{name}\b", SCOPES)][n]
+
+    analysis = torva.analyze(SCOPES)
+    definitions = {
+        h["start"]: h["definition"]["start"]
+        for h in analysis["hovers"]
+        if h["hover"] is None and h["definition"] is not None
+    }
+    # Each loop's x and each catch's e is where that loop or catch names it.
+    for use, binding in [(1, 0), (3, 2), (4, 4), (5, 4)]:
+        assert definitions[nth("x", use)] == nth("x", binding)
+    assert definitions[nth("e", 1)] == nth("e", 0)
+    assert definitions[nth("e", 3)] == nth("e", 2)
+    types = {t["start"]: t["type"] for t in analysis["types"]}
+    assert types[nth("x", 0)] == "int"
+    assert types[nth("x", 2)] == "str"
+    assert types[nth("x", 4)] == "str"
+
+
+def test_catch_variables_never_hide_another() -> None:
+    source = "fn f() { e = 1\n try { throw Overflow } catch e { } }"
+    with pytest.raises(torva.CompileError, match="line 2: e is already a variable"):
+        torva.compile(source)
+    after = "fn f() { try { throw Overflow } catch e { }\n return e }"
+    with pytest.raises(torva.CompileError, match="line 2: undefined variable e"):
+        torva.compile(after)
 
 
 BREAK_CONTINUE = """
@@ -1398,7 +1505,7 @@ fn reuse(x: int) -> int {
         ("reuse", (3,), 5),
     ],
 )
-def test_math(function: str, args: tuple[torva.Value, ...], result: object) -> None:
+def test_math(function: str, args: "tuple[torva.Value, ...]", result: object) -> None:
     module = torva.Module.from_bytes(torva.compile(MATH).to_bytes())
     assert run(module, function, *args) == result
 
@@ -1555,3 +1662,1251 @@ def test_host_call_checks_see_map_literals() -> None:
     source = 'from host import put\nfn f(name: str) {\n put({"name": name, "n": 1})\n put({})\n}'
     torva.compile(source, host={"put": put}, checks={"put": check_put})
     assert seen == [[("name", "str", False, None), ("n", "int", True, 1)], []]
+
+
+COMPOUND = """
+record Acc { total: float, n: int }
+
+fn numbers() -> str {
+    x = 10
+    x += 5
+    x -= 3
+    x *= 2
+    y = x
+    y /= 5
+    z = x
+    z %= 5
+    f = 1.5
+    f += 1
+    s = "a"
+    s += "b" + "c"
+    return str(x) + " " + str(y) + " " + str(z) + " " + str(f) + " " + s
+}
+
+fn entries() -> str {
+    counts = {"a": 1}
+    counts["a"] += 2
+    xs = [1, 2, 3]
+    xs[1] *= 10
+    return str(counts["a"]) + " " + str(xs[1])
+}
+
+fn fields() -> float {
+    a = Acc { total: 1.0, n: 0 }
+    a.total += 2
+    a.n += 1
+    a.total *= 3
+    return a.total + float(a.n)
+}
+
+fn key(calls: list[int]) -> str {
+    calls.append(1)
+    return "a"
+}
+
+fn holder(calls: list[int], acc: Acc) -> Acc {
+    calls.append(1)
+    return acc
+}
+
+// The target's object and key are evaluated once.
+fn once() -> int {
+    calls: list[int] = []
+    m = {"a": 1}
+    m[key(calls)] += 5
+    acc = Acc { total: 0.0, n: 1 }
+    holder(calls, acc).n += 1
+    return len(calls) * 100 + m["a"] * 10 + acc.n
+}
+"""
+
+
+def test_compound_assignment() -> None:
+    module = torva.compile(COMPOUND)
+    assert run(module, "numbers") == "24 4 4 2.5 abc"
+    assert run(module, "entries") == "3 20"
+    assert run(module, "fields") == 10.0
+    assert run(module, "once") == 262
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ("fn f() { x += 1 }", "line 1: undefined variable x"),
+        ('fn f() { s = "a"\n s += 1 }', "line 2: cannot add str and int"),
+        ("fn f() { x = 1\n x += 1.5 }", "line 2: x must be int, not float"),
+        ("fn f() { 1 += 2 }", "line 1: cannot assign to this expression"),
+        (
+            'fn f(m: map[str, str]) { m["a"] -= 1 }',
+            "line 1: cannot subtract str and int",
+        ),
+    ],
+)
+def test_compound_assignment_errors(source: str, message: str) -> None:
+    with pytest.raises(torva.CompileError, match=re.escape(message)):
+        torva.compile(source)
+
+
+OPTIONALS = """
+record Contact { name: str, email: str?, score: float? }
+
+fn label(c: Contact) -> str { return c.name + " <" + (c.email ?? "none") + ">" }
+fn has_email(c: Contact) -> bool { return c.email != nil }
+fn same(c: Contact, email: str) -> bool { return c.email == email }
+fn chain(a: str?, b: str?) -> str { return a ?? b ?? "neither" }
+fn either(a: str?, b: str?) -> str? { return a ?? b }
+fn score(c: Contact) -> float { return c.score ?? 0 }
+fn make(email: str?) -> Contact { return Contact { name: "x", email: email, score: nil } }
+fn reassign() -> int {
+    x: int? = nil
+    y = x ?? 5
+    x = 3
+    return y + (x ?? 0)
+}
+fn fallback(x: int? = nil) -> int { return x ?? -1 }
+fn total() -> int {
+    xs: list[int?] = [1, nil, 3]
+    total = 0
+    for x in xs { total += x ?? 100 }
+    return total
+}
+fn calls(log: list[str]) -> str {
+    log.append("called")
+    return "right"
+}
+// The right side runs only for nil.
+fn lazy(x: str?) -> int {
+    log: list[str] = []
+    y = x ?? calls(log)
+    return len(log)
+}
+"""
+
+
+def test_optional_types() -> None:
+    compiled = torva.compile(OPTIONALS)
+    ann: torva.Value = {"name": "Ann", "email": None, "score": 2}
+    bo: torva.Value = {"name": "Bo", "email": "b@x", "score": None}
+    # Optionals survive both formats.
+    for module in (
+        compiled,
+        torva.Module.from_bytes(compiled.to_bytes()),
+        torva.Module.from_text(compiled.to_text()),
+    ):
+        assert run(module, "label", ann) == "Ann <none>"
+        assert run(module, "label", bo) == "Bo <b@x>"
+        assert (run(module, "has_email", ann), run(module, "has_email", bo)) == (
+            False,
+            True,
+        )
+        assert run(module, "same", bo, "b@x") is True
+        assert run(module, "chain", None, "b") == "b"
+        assert run(module, "chain", None, None) == "neither"
+        assert run(module, "either", None, None) is None
+        assert (run(module, "score", ann), run(module, "score", bo)) == (2.0, 0.0)
+        made = run(module, "make", None)
+        assert isinstance(made, torva.Record) and made["email"] is None
+        assert run(module, "reassign") == 8
+        assert (run(module, "fallback"), run(module, "fallback", 4)) == (-1, 4)
+        assert run(module, "total") == 104
+        assert (run(module, "lazy", "a"), run(module, "lazy", None)) == (0, 1)
+    assert "(email str?)" in compiled.to_text()
+    with pytest.raises(ValueError, match="argument 0 of label"):
+        run(compiled, "label", {"name": None, "email": None, "score": None})
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ("fn f(x: str?) -> str { return x }", "line 1: f must return str, not str?"),
+        ('fn f(x: str?) -> str { return x + "a" }', "line 1: cannot add str? and str"),
+        (
+            'fn f(x: str) -> str { return x ?? "a" }',
+            "line 1: ?? needs an optional on its left, not str",
+        ),
+        (
+            "fn f(x: str?) -> str { return x ?? 1 }",
+            "line 1: the right side of ?? must be str, not int",
+        ),
+        (
+            "fn f(x: str?) -> str { return x ?? nil }",
+            "line 1: ?? needs a value on its right, not nil",
+        ),
+        (
+            "fn f(x: int?) -> bool { return x < 1 }",
+            "line 1: cannot compare int? and int",
+        ),
+        (
+            "fn f(x: int?) -> bool { return x == 1.5 }",
+            "line 1: cannot compare int? and float",
+        ),
+        ("fn f(x: int??) { }", "line 1: int? cannot be optional"),
+        ("fn f(x: str?) -> int { return len(x) }", "line 1: len does not accept str?"),
+        (
+            "record A { n: int }\nfn f(a: A?) -> int { return a.n }",
+            "line 2: A? has no field n",
+        ),
+        (
+            "record A { n: int }\nfn f(a: A?, b: A?) -> bool { return a == b }",
+            "line 2: cannot compare A? and A?",
+        ),
+        ("fn f(m: map[str?, int]) { }", "line 1: str? cannot be a map key"),
+        ("fn f() { x = nil }", "line 1: cannot infer the type of x from nil"),
+    ],
+)
+def test_optional_type_errors(source: str, message: str) -> None:
+    with pytest.raises(torva.CompileError, match=re.escape(message)):
+        torva.compile(source)
+
+
+def test_records_compare_with_nil() -> None:
+    module = torva.compile(
+        "record A { n: int }\nfn f(a: A?) -> int { if a == nil { return 0 }\n return 1 }"
+    )
+    assert run(module, "f", None) == 0
+    assert run(module, "f", {"n": 1}) == 1
+
+
+def test_unwrap_is_verified() -> None:
+    text = "(func f (params str?) (returns int) (registers 2)\n  (unwrap r1 r0 int)\n  (ret r1))"
+    with pytest.raises(ValueError, match="r0 is str\\?, not int or nil"):
+        torva.Module.from_text(text)
+    text = "(func f (params str?) (returns str) (registers 2)\n  (unwrap r1 r0 str)\n  (ret r1))"
+    module = torva.Module.from_text(text)
+    assert run(module, "f", "a") == "a"
+    with pytest.raises(RuntimeError, match="the value is nil"):
+        run(module, "f", None)
+
+
+class Person(torva.Record):
+    name: str
+    email: str | None
+
+
+def test_optional_host_types() -> None:
+    def find(email: str | None = None) -> str | None:
+        return email
+
+    source = (
+        "from host import find\n"
+        'fn f(p: Person) -> str { return (p.email ?? "-") + (find() ?? "!") + (find("y") ?? "?") }'
+    )
+    module = torva.compile(source, host={"find": find}, records=[Person])
+    assert "(email str?)" in module.to_text()
+    assert "(import find (params str?) (returns str?))" in module.to_text()
+
+    async def main() -> object:
+        vm = torva.VirtualMachine(functions={"find": find})
+        return await vm.run(module, "f", Person(name="a", email=None))
+
+    assert asyncio.run(main()) == "-!y"
+    # Classes torva makes for declared records annotate optionals as T | None.
+    checked: list[type[torva.Record]] = []
+
+    def fetch[T: torva.Record](record: type[T]) -> list[T]: ...
+
+    torva.compile(
+        "from host import fetch\nrecord Row { a: str?, b: list[int?] }\nfn f() { rows = fetch[Row]() }",
+        host={"fetch": fetch},
+        checks={"fetch": checked.append},
+    )
+    assert checked[0].__annotations__ == {"a": str | None, "b": list[int | None]}
+
+
+COMPLETING = """
+from torva import log
+
+record Point { x: int, y: int }
+
+fn make() -> Point { return Point { x: 1, y: 2 } }
+
+fn f(points: list[Point], by: map[str, Point]) -> int {
+    for i, p in points {
+        p.@
+    }
+    q = make()
+    total = q.x@
+    log.@
+    by.@
+    by["a"].@
+    not even = = valid
+    if make().@
+    total.@
+    return 0
+}
+
+fn g(x: int) {
+    x.@
+"""
+
+
+def test_complete() -> None:
+    def at(n: int) -> "torva.Completion | None":
+        parts = COMPLETING.split("@")
+        text = "".join(parts[: n + 1]) + "".join(parts[n + 1 :])
+        return torva.complete(text, len("".join(parts[: n + 1])))
+
+    def names(n: int) -> tuple[str, list[str]] | None:
+        found = at(n)
+        if found is None:
+            return None
+        return found["of"], [m["name"] for m in found["members"]]
+
+    # A record's fields, even mid-edit, with statements around it that
+    # don't parse or compile.
+    assert names(0) == ("Point", ["x", "y"])
+    # The name being typed is replaced: `q.x` offers all of q's fields.
+    assert names(1) == ("Point", ["x", "y"])
+    assert names(2) == ("torva.log", ["debug", "info", "warning", "error"])
+    assert names(3) == ("map[str,Point]", ["has", "keys", "remove"])
+    assert names(4) == ("Point", ["x", "y"])
+    # In a statement that doesn't parse yet.
+    assert names(5) == ("Point", ["x", "y"])
+    assert names(6) == ("int", [])
+    # In a function that isn't closed yet.
+    assert names(7) == ("int", [])
+    first = at(0)
+    assert first is not None
+    assert first["members"][0] == {"name": "x", "detail": "int", "kind": "field"}
+    fourth = at(3)
+    assert fourth is not None
+    assert fourth["members"][1] == {
+        "name": "keys",
+        "detail": "keys() -> list[str]",
+        "kind": "method",
+    }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "fn f() { x = 1 }",  # no dot
+        'fn f() { x = "a.@" }',  # in a string
+        "fn f() { // a.@\n}",  # in a comment
+        "fn f() { y.@ }",  # undefined
+    ],
+)
+def test_complete_nothing(source: str) -> None:
+    offset = source.index("@") if "@" in source else len(source)
+    assert torva.complete(source.replace("@", ""), offset) is None
+
+
+def test_complete_host_records() -> None:
+    class Account(torva.Record):
+        id: int | None
+        email: str | None
+
+    def hook(new: list[Account]) -> None: ...
+
+    source = "fn hook(new: list[Account]) {\n    new[0].\n}"
+    found = torva.complete(source, source.index(".") + 1, exports={"hook": hook})
+    assert found is not None
+    assert [(m["name"], m["detail"]) for m in found["members"]] == [
+        ("id", "int?"),
+        ("email", "str?"),
+    ]
+
+
+def test_analyze_finds_every_error() -> None:
+    source = """from torva import nothing
+
+fn f() -> int {
+    x = 1 + )
+    y = "a" - 1
+    return x + y
+}
+
+fn g() {
+    z: int = "no"
+    log.info(z)
+    w = @
+    undefined()
+}
+"""
+    found = torva.analyze(source)
+    assert [(e["line"], e["message"]) for e in found["errors"]] == [
+        (1, "torva has no nothing"),
+        (4, "expected an expression, found ')'"),
+        (5, "cannot subtract str and int"),
+        (10, "z must be int, not str"),
+        (11, "undefined variable log"),
+        (12, "unexpected character '@'"),
+        (13, "undefined function undefined"),
+    ]
+
+
+def test_analyze_errors_match_compile() -> None:
+    source = "fn f() -> int {\n    return 1 + true\n}"
+    with pytest.raises(torva.CompileError) as raised:
+        torva.compile(source)
+    [error] = torva.analyze(source)["errors"]
+    assert f"line {error['line']}: {error['message']}" == str(raised.value)
+
+
+def test_analyze_types() -> None:
+    source = 'record P { x: int }\nfn f(p: P) -> str {\n    n = [2.5, p.x]\n    return "é" + str(n[0])\n}'
+    found = torva.analyze(source)
+    assert found["errors"] == []
+    typed = {source[t["start"] : t["end"]]: t["type"] for t in found["types"]}
+    assert typed["p"] == "P"
+    assert typed["p.x"] == "int"
+    assert typed["[2.5, p.x]"] == "list[float]"
+    assert typed["n[0]"] == "float"
+    # Offsets count characters, past the é.
+    assert typed['"é" + str(n[0])'] == "str"
+    assert typed["str(n[0])"] == "str"
+
+
+def test_format() -> None:
+    assert torva.format("fn f( x:int )->int{\n  return x*2 // twice\n}") == (
+        "fn f(x: int) -> int {\n    return x * 2 // twice\n}\n"
+    )
+    with pytest.raises(torva.CompileError, match="line 1: expected"):
+        torva.format("fn f( {")
+
+
+def test_errors_say_where() -> None:
+    source = """from torva import nothing
+
+fn f() {
+    x = 1 + )
+    y = "é" - 1
+    z: int = "no"
+    w = @
+    undefined(1)
+    if 3 { }
+}
+
+fn g() -> int { }
+"""
+    found = [
+        (e["line"], source[e["start"] : e["end"]])
+        for e in torva.analyze(source)["errors"]
+        if e["start"] is not None
+    ]
+    assert found == [
+        (1, "nothing"),
+        (4, ")"),
+        (5, '"é" - 1'),
+        (6, '"no"'),
+        (7, "@"),
+        (8, "undefined(1)"),
+        (9, "3"),
+        (12, "g"),
+    ]
+
+
+def test_compile_error_says_where() -> None:
+    source = "fn f() {\n    x: int = true\n}"
+    with pytest.raises(torva.CompileError) as raised:
+        torva.compile(source)
+    error = raised.value
+    assert (error.line, source[error.start : error.end]) == (2, "true")
+    assert torva.CompileError("made").start is None
+
+
+def test_complete_imports() -> None:
+    def add_error(index: int, message: str) -> None: ...
+
+    def query[T: torva.Record](record: type[T], sql: str) -> list[T]: ...
+
+    host = {"add_error": add_error, "query": query}
+
+    def names(source: str) -> tuple[str, list[tuple[str, str]]] | None:
+        found = torva.complete(source.replace("@", ""), source.index("@"), host=host)
+        return found and (
+            found["of"],
+            [(m["name"], m["detail"]) for m in found["members"]],
+        )
+
+    assert names("from @") == (
+        "libraries",
+        [("torva", "Torva's libraries"), ("host", "the host's functions")],
+    )
+    assert names("from torva import @") == (
+        "torva",
+        [("task", "torva.task"), ("math", "torva.math"), ("log", "torva.log")],
+    )
+    assert names("from host import @") == (
+        "host",
+        [
+            ("add_error", "add_error(index: int, message: str)"),
+            ("query", "query[T](sql: str) -> list[T]"),
+        ],
+    )
+    # What's imported already, here or in another import, isn't offered.
+    assert names("from torva import log\nfrom torva import math, @") == (
+        "torva",
+        [("task", "torva.task")],
+    )
+    assert names("from host import add_error(i: int, m: str), qu@") == (
+        "host",
+        [("query", "query[T](sql: str) -> list[T]")],
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from@",  # still the keyword
+        "from torva @",  # wants `import`
+        "from host import add_error(@",  # a parameter
+        "from nope import @",  # no such library
+        "from torva import log\n@",  # past the import
+    ],
+)
+def test_complete_imports_nothing(source: str) -> None:
+    assert torva.complete(source.replace("@", ""), source.index("@")) is None
+
+
+class Words:
+    """A string language for tests: its words, and the record's name."""
+
+    def complete(
+        self,
+        text: str,
+        offset: int,
+        record: str | None,
+        index: int,
+        named: Mapping[str, str | None],
+    ) -> "list[torva.Suggestion]":
+        word = text[:offset].split(" ")[-1]
+        names = ["alpha", "beta", record or "none", f"arg{index}", *named]
+        return [{"name": n, "kind": "keyword"} for n in names if n.startswith(word)]
+
+    def highlight(
+        self, text: str, record: str | None, index: int, named: Mapping[str, str | None]
+    ) -> list[tuple[int, int, str] | tuple[int, int, str, str]]:
+        parts: list[tuple[int, int, str] | tuple[int, int, str, str]] = []
+        start = 0
+        for word in text.split(" "):
+            if word == "alpha":
+                parts.append((start, start + len(word), "keyword"))
+            if word in named:
+                parts.append(
+                    (start, start + len(word), "field", f"{word}: {named[word]}")
+                )
+            start += len(word) + 1
+        # Outside the string: left out.
+        parts.append((0, len(text) + 5, "keyword"))
+        return parts
+
+
+def test_complete_strings() -> None:
+    def find(record: str, text: str, n: int) -> list[str]: ...
+
+    def names(source: str) -> tuple[str, list[str]] | None:
+        found = torva.complete(
+            source.replace("@", ""),
+            source.index("@"),
+            host={"find": find},
+            strings={"find": Words()},
+        )
+        return found and (found["of"], [m["name"] for m in found["members"]])
+
+    assert names('fn f() { find("al@") }') == ("find string", ["alpha"])
+    assert names('fn f() { find("é be@ta") }') == ("find string", ["beta"])
+    assert names('fn f() { x = 1\n    find(1, "@') == (
+        "find string",
+        ["alpha", "beta", "none", "arg1"],
+    )
+    found = torva.complete('find("a@")'.replace("@", ""), 7, strings={"find": Words()})
+    assert found is not None and found["members"][0] == {
+        "name": "alpha",
+        "detail": "",
+        "kind": "keyword",
+    }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'fn f() { other("al@") }',  # no language for it
+        'fn f() { find(["al@"]) }',  # in a list
+        'fn f() { x.find("al@") }',  # a method
+        'fn f() { find("a" + "al@") }',  # not the whole argument
+        'fn f() { find("al")@ }',  # past the string
+    ],
+)
+def test_complete_strings_nothing(source: str) -> None:
+    found = torva.complete(
+        source.replace("@", ""), source.index("@"), strings={"find": Words()}
+    )
+    assert found is None
+
+
+def test_highlight() -> None:
+    source = 'fn f() {\n    query[Account]("é alpha beta alpha")\n    other("alpha")\n}'
+    found = torva.analyze(source, strings={"query": Words()})["highlights"]
+    assert [(source[h["start"] : h["end"]], h["kind"]) for h in found] == [
+        ("alpha", "keyword"),
+        ("alpha", "keyword"),
+    ]
+
+
+def test_string_language_errors_are_raised() -> None:
+    class Broken:
+        def complete(
+            self,
+            text: str,
+            offset: int,
+            record: str | None,
+            index: int,
+            named: Mapping[str, str | None],
+        ) -> "list[torva.Suggestion]":
+            raise ValueError("broken")
+
+    with pytest.raises(ValueError, match="broken"):
+        torva.complete('find("a")', 7, strings={"find": Broken()})
+
+
+def test_analyze_runs_checks() -> None:
+    def find(text: str) -> int: ...
+
+    def check(text: torva.Arg) -> None:
+        if text.value != "ok":
+            raise ValueError("not ok")
+
+    source = 'from host import find\nfn f() -> int {\n    return find("no")\n}'
+    [error] = torva.analyze(source, host={"find": find}, checks={"find": check})[
+        "errors"
+    ]
+    assert (error["line"], error["message"]) == (3, "find: not ok")
+    assert source[error["start"] : error["end"]] == 'find("no")'
+
+
+def test_backtick_strings() -> None:
+    source = """fn query() -> str {
+    return `
+        SELECT name,
+            size
+
+        FROM Account
+    `
+}
+
+fn raw() -> str { return `a "quoted" \\n` }
+
+fn one() -> str { return `  kept  ` }
+
+fn after() -> str {
+    s = `two
+lines`
+    return s + 1
+}
+"""
+    errors = torva.analyze(source)["errors"]
+    # Lines after a string that spans them still count.
+    assert [(e["line"], source[e["start"] : e["end"]]) for e in errors] == [
+        (17, "s + 1")
+    ]
+    program = torva.compile(source.replace("s + 1", "s"))
+    # The lines the backticks are on, and the indentation in common, go.
+    assert run(program, "query") == "SELECT name,\n    size\n\nFROM Account"
+    # No escapes.
+    assert run(program, "raw") == 'a "quoted" \\n'
+    assert run(program, "one") == "  kept  "
+    assert run(program, "after") == "two\nlines"
+    # The formatter leaves what's inside alone.
+    assert torva.format(source) == source
+
+
+def test_backtick_strings_unterminated() -> None:
+    source = "fn f() -> str {\n    return `open\n}\n"
+    errors = torva.analyze(source)["errors"]
+    assert (2, "unterminated string") in [(e["line"], e["message"]) for e in errors]
+    # Not that the `}` it runs past is missing.
+    assert all("found 'end of file'" not in e["message"] for e in errors)
+
+
+def test_complete_backtick_strings() -> None:
+    def find(record: str, text: str, n: int) -> list[str]: ...
+
+    def names(source: str) -> list[str] | None:
+        found = torva.complete(
+            source.replace("@", ""),
+            source.index("@"),
+            host={"find": find},
+            strings={"find": Words()},
+        )
+        return found and [m["name"] for m in found["members"]]
+
+    assert names("fn f() {\n    find(`\n        al@\n    `)\n}") == ["alpha"]
+    # Not closed yet, to the end of the source.
+    assert names("fn f() {\n    find(`\n        be@") == ["beta"]
+    source = "fn f() {\n    find(`\n  é alpha beta\n`)\n}"
+    found = torva.analyze(source, strings={"find": Words()})["highlights"]
+    assert [source[h["start"] : h["end"]] for h in found] == ["alpha"]
+
+
+def test_interpolation() -> None:
+    source = """record Point { x: int, y: int }
+
+fn plain(name: str, n: int) -> str { return "hi ${name}, ${n + 1}!" }
+
+fn values(p: Point, f: float, b: bool, o: str?) -> str {
+    return "${p.x},${p.y} ${f} ${b} ${o ?? "none"} ${[1, 2]}"
+}
+
+fn nested(name: str) -> str { return "a ${"b ${name} c"} d" }
+
+fn escaped() -> str { return "costs \\${1} or $5 {}" }
+
+fn raw(rows: list[str]) -> str {
+    return `
+        total: ${len(rows)}
+        ${rows[0]}
+    `
+}
+
+fn braces() -> str { return "${{"a": 1}["a"]}" }
+"""
+    program = torva.compile(source)
+    assert run(program, "plain", "ann", 2) == "hi ann, 3!"
+    assert run(program, "nested", "x") == "a b x c d"
+    assert run(program, "escaped") == "costs ${1} or $5 {}"
+    assert run(program, "raw", ["first"]) == "total: 1\nfirst"
+    assert run(program, "braces") == "1"
+    # The formatter leaves strings alone, code in them too.
+    assert torva.format(source) == source
+    # Each piece of code has its type, for hover.
+    types = {
+        source[t["start"] : t["end"]]: t["type"] for t in torva.analyze(source)["types"]
+    }
+    assert types["name"] == "str"
+    assert types["n + 1"] == "int"
+    assert types["${n + 1}"] == "str"
+    assert types['"hi ${name}, ${n + 1}!"'] == "str"
+
+
+@pytest.mark.parametrize(
+    ("code", "line", "found"),
+    [
+        ('fn f() -> str { return "a ${nope} b" }', 1, "nope"),
+        ('fn f() -> str {\n    return `\n        ${1 + "x"}\n    `\n}', 3, '1 + "x"'),
+        ('fn f() -> str { return "a ${1 2} b" }', 1, "2"),
+        ('fn f() -> str { return "a ${} b" }', 1, ""),
+        ('fn f() -> str { return "a ${1 @ 2} b" }', 1, "@"),
+    ],
+)
+def test_interpolation_errors(code: str, line: int, found: str) -> None:
+    [error] = torva.analyze(code)["errors"]
+    assert (error["line"], code[error["start"] : error["end"]]) == (line, found)
+
+
+def test_interpolation_unterminated() -> None:
+    for code in [
+        'fn f() -> str { return "a ${b" }',
+        'fn f() -> str { return "a ${"b}" }',
+    ]:
+        errors = [e["message"] for e in torva.analyze(code)["errors"]]
+        assert "unterminated string" in errors
+
+
+def test_interpolated_strings_have_no_language() -> None:
+    def find(record: str, text: str, n: int) -> list[str]: ...
+
+    source = 'fn f(x: int) { find("alpha ${x} alpha") }'
+    assert torva.analyze(source, strings={"find": Words()})["highlights"] == []
+    offset = source.index("alpha") + 2
+    assert (
+        torva.complete(source, offset, host={"find": find}, strings={"find": Words()})
+        is None
+    )
+
+
+def test_types_of_bound_names() -> None:
+    source = """fn f(new: list[str], old: map[int, bool]) -> int {
+    total = 0
+    for i, name in new {
+        total += len(name)
+    }
+    for n, key in old.keys() { }
+    try { throw "x" } catch problem { }
+    return total
+}
+"""
+    types = torva.analyze(source)["types"]
+    found: dict[tuple[str, int], str] = {
+        (source[t["start"] : t["end"]], t["start"]): t["type"] for t in types
+    }
+
+    def type_of(name: str, nth: int = 0) -> str:
+        start = [m.start() for m in re.finditer(rf"\b{name}\b", source)][nth]
+        return found[(name, start)]
+
+    assert type_of("new") == "list[str]"
+    assert type_of("old") == "map[int,bool]"
+    assert type_of("total") == "int"
+    assert type_of("i") == "int"
+    assert type_of("name", 0) == "str"
+    assert type_of("n") == "int"
+    assert type_of("key") == "int"
+    assert type_of("problem") == "error"
+
+
+def test_named_arguments() -> None:
+    source = """
+fn greet(name: str, greeting: str = "hello", punctuation: str = "!") -> str {
+    return "${greeting} ${name}${punctuation}"
+}
+
+fn all() -> list[str] {
+    return [
+        greet("ann"),
+        greet(name: "bob"),
+        greet("cy", punctuation: "?"),
+        greet(punctuation: ".", name: "di", greeting: "hey"),
+    ]
+}
+"""
+    program = torva.compile(source)
+    assert run(program, "all") == ["hello ann!", "hello bob!", "hello cy?", "hey di."]
+
+
+def test_named_arguments_are_evaluated_in_order() -> None:
+    def noted(x: int) -> int:
+        seen.append(x)
+        return x
+
+    seen: list[int] = []
+    source = """
+from host import noted
+
+fn pair(a: int, b: int) -> int { return a * 10 + b }
+
+fn f() -> int { return pair(b: noted(1), a: noted(2)) }
+"""
+    program = torva.compile(source, host={"noted": noted})
+
+    async def main() -> object:
+        return await torva.VirtualMachine(functions={"noted": noted}).run(program, "f")
+
+    assert asyncio.run(main()) == 21
+    assert seen == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("call", "message"),
+    [
+        ('greet(nme: "x")', "greet has no parameter nme"),
+        ('greet("x", name: "y")', "argument name is given twice"),
+        ('greet(name: "x", name: "y")', "argument name is given twice"),
+        ('greet(greeting: "x")', "greet needs argument name"),
+        (
+            'greet(name: "x", "y")',
+            "an argument given in order can't follow one given by name",
+        ),
+        ("greet(name: 1)", "argument name of greet must be str, not int"),
+        ('len(x: "a")', "x: only a function takes arguments by name"),
+        ("[1].append(item: 2)", "item: only a function takes arguments by name"),
+    ],
+)
+def test_named_argument_errors(call: str, message: str) -> None:
+    source = f"""
+fn greet(name: str, greeting: str = "hello") -> str {{ return greeting + name }}
+
+fn f() {{
+    x = {call}
+}}
+"""
+    errors = [e["message"] for e in torva.analyze(source)["errors"]]
+    assert message in errors, errors
+
+
+def test_host_named_arguments() -> None:
+    def find[T: torva.Record](
+        record: type[T], text: str, **params: Any
+    ) -> list[str]: ...
+
+    # Its annotations may name what only type checkers know.
+    async def find_now[T: torva.Record](
+        record: type[T], text: str, **params: "torva.Value"
+    ) -> list[str]:
+        return [text, *(f"{k}={v!r}" for k, v in params.items())]
+
+    class Row(torva.Record):
+        name: str
+
+    checked: list[object] = []
+
+    def check(record: type[torva.Record], text: torva.Arg, **params: torva.Arg) -> None:
+        checked.append(
+            (record.__name__, text.value, {k: v.type for k, v in params.items()})
+        )
+        if "bad" in params:
+            raise ValueError("no bad")
+
+    source = """
+from host import find
+
+fn f(ids: list[int]) -> list[str] {
+    found = find[Row]("x", least: 1, ids: ids, name: nil)
+    found.append(find[Row](text: "y")[0])
+    return found
+}
+"""
+    program = torva.compile(
+        source, host={"find": find}, records=[Row], checks={"find": check}
+    )
+    assert checked == [
+        ("Row", "x", {"least": "int", "ids": "list[int]", "name": "nil"}),
+        ("Row", "y", {}),
+    ]
+
+    async def main() -> object:
+        vm = torva.VirtualMachine(functions={"find": find_now})
+        return await vm.run(program, "f", [1, 2])
+
+    assert asyncio.run(main()) == ["x", "least=1", "ids=[1, 2]", "name=None", "y"]
+    # The check's errors are the call's.
+    bad = source.replace("name: nil", "bad: 1")
+    with pytest.raises(torva.CompileError, match="find\\[Row\\]: no bad"):
+        torva.compile(bad, host={"find": find}, records=[Row], checks={"find": check})
+    # Only with a check, and only for a host function.
+    with pytest.raises(torva.CompileError, match="so checks needs one for it"):
+        torva.compile(source, host={"find": find}, records=[Row])
+
+    def export(x: int, **params: Any) -> int: ...
+
+    with pytest.raises(torva.CompileError, match="which only a host function may"):
+        torva.compile(
+            "fn export(x: int) -> int { return x }", exports={"export": export}
+        )
+    # Completion shows it.
+    found = torva.complete("from host import ", 17, host={"find": find})
+    assert found is not None
+    assert [m["detail"] for m in found["members"]] == [
+        "find[T](text: str, **params) -> list[str]"
+    ]
+
+
+def test_complete_strings_sees_named_arguments() -> None:
+    def find(text: str, **params: Any) -> list[str]: ...
+
+    def names(source: str) -> list[str] | None:
+        found = torva.complete(
+            source.replace("@", ""),
+            source.index("@"),
+            host={"find": find},
+            strings={"find": Words()},
+        )
+        return found and [m["name"] for m in found["members"]]
+
+    assert names('fn f() { find("@", id: 1, other: [x[0]], z: {"k": 1}) }') == [
+        "alpha",
+        "beta",
+        "none",
+        "arg0",
+        "id",
+        "other",
+        "z",
+    ]
+    # Not closed yet: to the end of its block, across lines.
+    assert names('fn f() {\n    find("i@",\n        id: 1,\n') == ["id"]
+    # Only the call's own.
+    assert names(
+        'fn f() { find("i@", g(inner: 1), id: 2) }\nfn g() { x: int = 1 }'
+    ) == ["id"]
+
+
+def test_highlight_hover() -> None:
+    def find(text: str, **params: Any) -> list[str]: ...
+
+    source = 'from host import find\nfn f(ids: list[int]) { find("alpha id ids", id: 1 + 2, ids: ids, broken: nope) }'
+    found = torva.analyze(source, host={"find": find}, strings={"find": Words()})[
+        "highlights"
+    ]
+    # Each named argument's type, None where it has none.
+    assert [(source[h["start"] : h["end"]], h.get("hover")) for h in found] == [
+        ("alpha", None),
+        ("id", "id: int"),
+        ("ids", "ids: list[int]"),
+    ]
+
+
+def test_complete_strings_gets_named_types() -> None:
+    def find(text: str, **params: Any) -> list[str]: ...
+
+    class Types:
+        def complete(
+            self,
+            text: str,
+            offset: int,
+            record: str | None,
+            index: int,
+            named: Mapping[str, str | None],
+        ) -> "list[torva.Suggestion]":
+            return [{"name": f"{name}={t}"} for name, t in named.items()]
+
+    source = 'from host import find\nfn f() {\n    find(":@", id: 1, xs: [1.5], bad: nope)\n}'
+    found = torva.complete(
+        source.replace("@", ""),
+        source.index("@"),
+        host={"find": find},
+        strings={"find": Types()},
+    )
+    assert found is not None
+    assert [m["name"] for m in found["members"]] == [
+        "id=int",
+        "xs=list[float]",
+        "bad=None",
+    ]
+
+
+def test_nested_finally_shares_all_cleanup_paths() -> None:
+    seen: list[int] = []
+
+    def note(value: int) -> None:
+        seen.append(value)
+
+    checked: list[object] = []
+    body = "note(42)"
+    for i in range(18):
+        body = (
+            f"try {{ if stop == {i} {{ return {i} }}; x{i} = {i} }}"
+            f" finally {{ {body} }}; note(x{i})"
+        )
+    source = "from host import note\nfn f(stop: int) -> int { " + body + "; return 99 }"
+    host = {"note": note}
+    program = torva.compile(source, host=host, checks={"note": checked.append})
+    assert len(program.to_bytes()) < 5_000
+    assert len(checked) == 19
+
+    async def main() -> None:
+        vm = torva.VirtualMachine(1, host)
+        assert await vm.run(program, "f", -1) == 99
+        assert seen == [42, *range(18)]
+        seen.clear()
+        assert await vm.run(program, "f", 2) == 2
+        assert seen == [42, 0, 1]
+
+    asyncio.run(main())
+
+
+def test_host_checks_run_once_even_during_type_inference() -> None:
+    def note(value: int) -> int:
+        return value
+
+    checked: list[object] = []
+
+    def check(value: torva.Arg) -> None:
+        checked.append(value.value)
+
+    source = "from host import note\nfn f() { xs = [note(1), note(2)] }"
+    torva.compile(source, host={"note": note}, checks={"note": check})
+    assert checked == [1, 2]
+
+
+def test_host_keywords_interleave_with_declared_arguments() -> None:
+    seen: list[int] = []
+
+    def note(value: int) -> int:
+        seen.append(value)
+        return value
+
+    def sink(a: int, **extra: Any) -> int:
+        return a + extra["first"]
+
+    host = {"note": note, "sink": sink}
+    source = """
+from host import note, sink
+fn f() -> int { return sink(first: note(1), a: note(2)) }
+"""
+    program = torva.compile(source, host=host, checks={"sink": lambda *a, **kw: None})
+
+    async def main() -> object:
+        return await torva.VirtualMachine(1, host).run(program, "f")
+
+    assert asyncio.run(main()) == 3
+    assert seen == [1, 2]
+
+
+def test_embedded_completion_requires_whole_argument() -> None:
+    def complete_at(source: str) -> "torva.Completion | None":
+        return torva.complete(
+            source.replace("@", ""), source.index("@"), strings={"find": Words()}
+        )
+
+    assert complete_at('find("a@" + "b")') is None
+    found = complete_at('find({"a": 1}, "a@")')
+    assert found is not None
+    assert [member["name"] for member in found["members"]] == ["alpha", "arg1"]
+
+
+def test_hovers() -> None:
+    class Account(torva.Record):
+        id: int | None
+        name: str
+
+    def query[T: torva.Record](
+        record: type[T], text: str, **params: Any
+    ) -> list[T]: ...
+
+    def check(
+        record: type[torva.Record], text: torva.Arg, **params: torva.Arg
+    ) -> None: ...
+
+    source = """from host import query
+record Row { name: str }
+
+fn helper(x: int, label: str = "a", n: float = -1.5) {
+    return Row { name: label }
+}
+
+fn f(accounts: list[Account]) -> Row {
+    rows = query[Account]("x", id: 1)
+    return helper(1)
+}
+
+fn broken() { x = nope }
+"""
+    found = torva.analyze(
+        source, host={"query": query}, records=[Account], checks={"query": check}
+    )["hovers"]
+    hovers = [(source[h["start"] : h["end"]], h["hover"]) for h in found if h["hover"]]
+    host_query = "query[T](text: str, **params) -> list[T]"
+    account = "record Account { id: int?, name: str }"
+    row = "record Row { name: str }"
+    helper = 'fn helper(x: int, label: str = "a", n: float = -1.5) -> Row'
+    assert hovers == [
+        ("query", host_query),
+        ("Row", row),
+        ("name", "Row.name: str"),
+        ("helper", helper),
+        ("Row", row),
+        ("name", "Row.name: str"),
+        ("f", "fn f(accounts: list[Account]) -> Row"),
+        ("Account", account),
+        ("Row", row),
+        ("query", host_query),
+        ("Account", account),
+        ("helper", helper),
+        ("broken", "fn broken()"),
+    ]
+
+
+def test_hovers_after_dots() -> None:
+    class Account(torva.Record):
+        id: int | None
+        name: str
+
+    source = """from torva import log
+record Row { label: str, n: int }
+
+fn f(accounts: list[Account], counts: map[str, int]) {
+    for i, account in accounts {
+        x = account.name
+        row = Row { label: (account).name, n: account.id ?? 0 }
+        y = row.label
+        accounts.append(account)
+        counts.keys()
+        log.info(row.n)
+    }
+}
+"""
+    found = torva.analyze(source, records=[Account])["hovers"]
+    hovers = [
+        (source[h["start"] : h["end"]], h["hover"])
+        for h in found
+        if h["hover"] and not h["hover"].startswith(("record", "fn"))
+    ]
+    assert hovers == [
+        ("label", "Row.label: str"),
+        ("n", "Row.n: int"),
+        ("name", "Account.name: str"),
+        ("label", "Row.label: str"),
+        ("name", "Account.name: str"),
+        ("n", "Row.n: int"),
+        ("id", "Account.id: int?"),
+        ("label", "Row.label: str"),
+        ("append", "append(item: Account)"),
+        ("keys", "keys() -> list[str]"),
+        ("info", "torva.log.info(value)"),
+        ("n", "Row.n: int"),
+    ]
+
+
+def test_definitions() -> None:
+    class Account(torva.Record):
+        name: str
+
+    source = """record Row { name: str }
+
+fn make(account: Account) -> Row {
+    return Row { name: account.name }
+}
+
+fn f(account: Account) -> str {
+    return make(account).name
+}
+"""
+    found = torva.analyze(source, records=[Account])["hovers"]
+    definitions = [
+        (
+            source[h["start"] : h["end"]],
+            h["start"],
+            h["definition"] and h["definition"]["start"],
+        )
+        for h in found
+        if h["hover"]
+    ]
+    row, make, field = source.index("Row"), source.index("make"), source.index("name")
+    assert definitions == [
+        ("Row", row, row),
+        ("name", field, field),
+        ("make", make, make),
+        ("Account", source.index("Account"), None),  # from the host
+        ("Row", source.index("Row", row + 1), row),
+        ("Row", source.index("Row { name: account"), row),
+        ("name", source.index("name: account"), field),
+        ("name", source.index(".name") + 1, None),  # the host's record's
+        ("f", source.index("fn f") + 3, source.index("fn f") + 3),
+        ("Account", source.rindex("Account"), None),
+        ("make", source.rindex("make"), make),
+        ("name", source.rindex("name"), field),
+    ]
+
+
+def test_variable_definitions() -> None:
+    source = """fn f(xs: list[int], limit: int) -> int {
+    total = 0
+    for i, x in xs {
+        if x > limit { total += x }
+        seen = i
+    }
+    try { throw "x" } catch problem { log(problem) }
+    return total + seen
+}
+
+fn g() -> int {
+    total = 1
+    return total
+}
+"""
+
+    def nth(name: str, n: int) -> int:
+        return [m.start() for m in re.finditer(rf"\b{name}\b", source)][n]
+
+    found = torva.analyze(source)["hovers"]
+    definitions: dict[tuple[str, int], int] = {
+        (source[h["start"] : h["end"]], h["start"]): h["definition"]["start"]
+        for h in found
+        if h["hover"] is None and h["definition"] is not None
+    }
+    # Each use, and each binding after the first, is where it's first bound.
+    for name, uses, first in [
+        ("xs", [0, 1], 0),
+        ("limit", [0, 1], 0),
+        ("total", [0, 1, 2], 0),
+        ("i", [0, 1], 0),
+        ("x", [0, 1, 2], 0),
+        ("seen", [0, 1], 0),
+        ("problem", [0, 1], 0),
+    ]:
+        for use in uses:
+            assert definitions[(name, nth(name, use))] == nth(name, first), (name, use)
+    # Each function's own: g's total is g's.
+    assert definitions[("total", nth("total", 4))] == nth("total", 3)
+    # Not function or record names, which have their own.
+    assert ("f", 3) not in definitions

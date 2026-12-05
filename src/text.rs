@@ -240,6 +240,10 @@ fn import(form: &Sexp, names: &Names) -> Result<Import, String> {
     })
 }
 
+/// How deeply lists may nest. Modules nest a few levels; this keeps deep
+/// input from overflowing the stack when its lists are dropped.
+const MAX_NESTING: usize = 64;
+
 fn read(text: &str) -> Result<Vec<Sexp>, String> {
     let mut stack: Vec<(Vec<Sexp>, usize)> = vec![(Vec::new(), 0)];
     let mut line = 1;
@@ -248,6 +252,9 @@ fn read(text: &str) -> Result<Vec<Sexp>, String> {
         match c {
             '\n' => line += 1,
             ';' => while chars.next_if(|&(_, c)| c != '\n').is_some() {},
+            '(' if stack.len() > MAX_NESTING => {
+                return Err(format!("line {line}: nested too deeply"));
+            }
             '(' => stack.push((Vec::new(), line)),
             ')' => {
                 let (items, opened) = stack.pop().expect("the root list is never popped");

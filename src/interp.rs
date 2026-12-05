@@ -4,9 +4,9 @@ use std::mem;
 use std::sync::Arc;
 
 use crate::fiber::{Fiber, Frame, Task};
-use crate::heap::{Key, Object};
+use crate::heap::{Key, Object, Unexportable};
 use crate::limits::{REGISTER, Slice};
-use crate::program::{Arg, Function, Op};
+use crate::program::{Arg, Function, Op, RecordDef};
 use crate::scheduler::{Awaited, Ctx};
 use crate::value::{ErrorKind, Exception, Value};
 use indexmap::IndexMap;
@@ -129,14 +129,11 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
     /// catches.
     macro_rules! limit {
         ($at:expr) => {{
-            let location = location!($at);
-            leave!(Exit::Error(match &fiber.budget {
-                Some(b) => b.failure(&location),
-                None => Exception {
-                    value: Value::Error(ErrorKind::LimitExceeded),
-                    message: format!("{location}: fuel limit exceeded"),
-                },
-            }))
+            leave!(Exit::Error(limit_error(
+                fiber,
+                &functions[frame.func as usize],
+                $at
+            )))
         }};
     }
     macro_rules! allocate {
@@ -199,12 +196,32 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             }
         };
     }
+    /// What a copy leaving this fiber may take: what is left of the memory limit.
+    macro_rules! room {
+        () => {
+            fiber.budget.as_ref().and_then(|b| b.room())
+        };
+    }
+    /// Raises the failure to copy a value out of this fiber.
+    macro_rules! unexportable {
+        ($error:expr) => {
+            match $error {
+                Unexportable::TooLarge(bytes) => {
+                    if let Some(b) = &fiber.budget {
+                        b.exceed_memory(bytes);
+                    }
+                    limit!(frame.pc - 1)
+                }
+                Unexportable::Invalid(error) => fail!(ValueError, "{error}"),
+            }
+        };
+    }
     /// A standalone copy of register `$r`, to leave this fiber.
     macro_rules! export {
         ($value:expr) => {
-            match fiber.heap.export($value, &module.records) {
+            match fiber.heap.export($value, &module.records, room!()) {
                 Ok(value) => value,
-                Err(error) => fail!(ValueError, "{error}"),
+                Err(error) => unexportable!(error),
             }
         };
     }
@@ -212,24 +229,27 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
     macro_rules! export_all {
         ($start:expr, $count:expr) => {{
             let records = &module.records;
-            let exported: Result<Vec<Value>, String> = fiber.regs
+            let room = room!();
+            let exported: Result<Vec<Value>, Unexportable> = fiber.regs
                 [$start..$start + usize::from($count)]
                 .iter()
-                .map(|value| fiber.heap.export(value, records))
+                .map(|value| fiber.heap.export(value, records, room))
                 .collect();
             match exported {
                 Ok(values) => values,
-                Err(error) => fail!(ValueError, "{error}"),
+                Err(error) => unexportable!(error),
             }
         }};
     }
-    /// Copies a standalone value into this fiber's heap.
+    /// Copies a standalone value into this fiber's heap, in register `$dst`.
+    /// Stored before it is charged: charging can collect, and only what
+    /// registers hold survives a collection.
     macro_rules! import {
-        ($value:expr) => {{
+        ($dst:expr, $value:expr) => {{
             match fiber.heap.import(&$value, &|name| module.record(name)) {
                 Ok((value, bytes)) => {
+                    reg!($dst) = value;
                     charge!(bytes);
-                    value
                 }
                 Err(error) => fail!(TypeError, "{error}"),
             }
@@ -310,23 +330,13 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
         };
     }
     // The verifier proved these registers hold the named type before every
-    // typed instruction that reads them. The `checked` feature checks anyway,
-    // so a verifier bug raises an error instead of being undefined behavior.
+    // typed instruction that reads them. Checked anyway, so a verifier bug
+    // fails the fiber with an InternalError instead of misreading a value.
     macro_rules! typed {
         ($r:expr, $variant:ident, $name:literal) => {
             match reg!($r) {
                 Value::$variant(x) => x,
-                #[cfg(feature = "checked")]
-                ref v => fail!(
-                    InternalError,
-                    "verifier error: r{} is {}, not {}",
-                    $r,
-                    v.type_name(),
-                    $name
-                ),
-                // SAFETY: see above.
-                #[cfg(not(feature = "checked"))]
-                _ => unsafe { std::hint::unreachable_unchecked() },
+                ref v => wrong_type($r, v.type_name(), $name),
             }
         };
     }
@@ -348,9 +358,8 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             let value = $value;
             let slot = &mut reg!($r);
             if slot.is_scalar() {
-                // SAFETY: a scalar owns nothing, so overwriting it without
-                // dropping it leaks nothing.
-                unsafe { std::ptr::write(slot, value) }
+                // A scalar owns nothing, so forgetting it leaks nothing.
+                mem::forget(mem::replace(slot, value))
             } else {
                 *slot = value
             }
@@ -407,6 +416,10 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             value: Value::Error(kind),
             message: format!("{}: {what}", location!(frame.pc)),
         };
+        // The interrupted call's reply, when it comes, is for no one.
+        if let Some((id, _)) = fiber.host_call.take() {
+            ctx.forget(id);
+        }
         match unwind(fiber, functions, frame, frame.pc, exception) {
             Ok(handler) => {
                 frame = handler;
@@ -631,6 +644,13 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                     _ => fail!(KeyError, "no key {}", reg!(key)),
                 }
             }
+            // The verifier proved `src` is `result` or nil.
+            Op::Unwrap { dst, src, .. } => {
+                if matches!(reg!(src), Value::Nil) {
+                    fail!(TypeError, "the value is nil");
+                }
+                reg!(dst) = reg!(src).clone();
+            }
             Op::Log { level, message } => {
                 if let Some(logger) = &ctx.shared.logger {
                     let level = crate::scheduler::Level::ALL[usize::from(level)];
@@ -756,17 +776,13 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 fiber.frames.pop();
                 shrink(fiber, frame.base as usize);
                 match fiber.frames.last() {
-                    None => {
-                        // The result leaves the fiber, so it can't stay in its heap.
-                        let result = match fiber.heap.export(&value, &module.records) {
-                            Ok(result) => result,
-                            Err(error) => leave!(Exit::Error(Exception {
-                                value: Value::Error(ErrorKind::ValueError),
-                                message: format!("{}: {error}", location!(frame.pc - 1)),
-                            })),
-                        };
-                        leave!(Exit::Done(result))
-                    }
+                    None => leave!(ended(
+                        fiber,
+                        &module.records,
+                        &functions[frame.func as usize],
+                        frame.pc - 1,
+                        &value
+                    )),
                     Some(caller) => frame = *caller,
                 }
                 sync!();
@@ -786,6 +802,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                     &args,
                     fiber.context.clone(),
                     fiber.budget.clone(),
+                    &fiber.run,
                 ) else {
                     // Every task slot is in use: wait for one, then try again.
                     frame.pc -= 1;
@@ -801,10 +818,10 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                     Value::Task(id) => *id,
                     v => fail!(TypeError, "expected task, found {}", v.type_name()),
                 };
-                match ctx.poll(id) {
+                match ctx.poll(&fiber.run, id) {
                     Awaited::Ready(Ok(value)) => {
                         collect_if_due!();
-                        reg!(dst) = import!(value);
+                        import!(dst, value);
                     }
                     Awaited::Ready(Err(error)) => throw!(
                         frame.pc - 1,
@@ -847,7 +864,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                     Some(Ok(value)) => {
                         ctx.forget(id);
                         collect_if_due!();
-                        reg!(dst) = import!(value);
+                        import!(dst, value);
                         if let Value::Str(s) = &reg!(dst) {
                             allocate!(s.len());
                         }
@@ -892,6 +909,56 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             }
         }
     }
+}
+
+/// The error a fiber ends with on exceeding a limit at instruction `at` of
+/// `function`. Out of line, like `fault`, to keep the interpreter loop small.
+#[cold]
+#[inline(never)]
+fn limit_error(fiber: &Fiber, function: &Function, at: u32) -> Exception {
+    let location = function.location(at);
+    match &fiber.budget {
+        Some(b) => b.failure(&location),
+        None => Exception {
+            value: Value::Error(ErrorKind::LimitExceeded),
+            message: format!("{location}: fuel limit exceeded"),
+        },
+    }
+}
+
+/// How a fiber ends when its first frame returns `value` from instruction
+/// `at` of `function`: the result leaves the fiber, so it can't stay in its
+/// heap. Out of line: it runs once per fiber.
+#[inline(never)]
+fn ended(
+    fiber: &Fiber,
+    records: &[RecordDef],
+    function: &Function,
+    at: u32,
+    value: &Value,
+) -> Exit {
+    let room = fiber.budget.as_ref().and_then(|b| b.room());
+    match fiber.heap.export(value, records, room) {
+        Ok(result) => Exit::Done(result),
+        Err(Unexportable::TooLarge(bytes)) => {
+            if let Some(b) = &fiber.budget {
+                b.exceed_memory(bytes);
+            }
+            Exit::Error(limit_error(fiber, function, at))
+        }
+        Err(Unexportable::Invalid(error)) => Exit::Error(Exception {
+            value: Value::Error(ErrorKind::ValueError),
+            message: format!("{}: {error}", function.location(at)),
+        }),
+    }
+}
+
+/// A typed instruction found a register of another type: a verifier bug.
+/// The worker turns the panic into an InternalError for this fiber.
+#[cold]
+#[inline(never)]
+fn wrong_type(r: u16, actual: &str, wanted: &str) -> ! {
+    panic!("verifier error: r{r} is {actual}, not {wanted}")
 }
 
 /// The exception for a fault in the instruction just run. Out of line, like
@@ -943,7 +1010,7 @@ fn trace(ctx: &Ctx, fiber: &Fiber, frame: Frame, op: &Op) {
         let value = match value {
             Value::Ref(_) => fiber
                 .heap
-                .export(value, &program.records)
+                .export(value, &program.records, Some(TRACED))
                 .unwrap_or(value.clone()),
             _ => value.clone(),
         };
@@ -957,6 +1024,9 @@ fn trace(ctx: &Ctx, fiber: &Fiber, frame: Frame, op: &Op) {
         trace(&line);
     }
 }
+
+/// The most a traced register's value is copied to show it.
+const TRACED: usize = 4096;
 
 /// `text`, cut to 60 characters so one register can't flood a trace line.
 fn clip(text: &str) -> String {

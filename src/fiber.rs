@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use crate::heap::Heap;
 use crate::limits::{Budget, REGISTER};
 use crate::program::Reg;
-use crate::scheduler::Loaded;
+use crate::scheduler::{Loaded, Run};
 use crate::value::{Exception, TaskId, Value};
 
 pub type Outcome = Result<Value, Exception>;
@@ -69,6 +69,8 @@ pub struct Fiber {
     pub rerun: bool,
     /// The limits of the `run` call this fiber belongs to.
     pub budget: Option<Arc<Budget>>,
+    /// The `run` call this fiber belongs to.
+    pub run: Arc<Run>,
     /// This fiber's lists, maps and records.
     pub heap: Heap,
 }
@@ -86,6 +88,7 @@ impl Fiber {
         signaled: bool,
         context: Option<Context>,
         budget: Option<Arc<Budget>>,
+        run: Arc<Run>,
     ) -> Box<Fiber> {
         let module = &program.module;
         let function = &module.functions[func as usize];
@@ -120,6 +123,7 @@ impl Fiber {
             rerun: false,
             id,
             budget,
+            run,
             heap,
         })
     }

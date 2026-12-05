@@ -103,7 +103,7 @@ def load(program: str | bytes | torva.Module) -> torva.Module:
 def run(
     program: str | bytes | torva.Module,
     function: str,
-    *args: torva.Value,
+    *args: "torva.Value",
     workers: int | None = None,
 ) -> object:
     async def main() -> object:
@@ -118,7 +118,7 @@ def test_loop() -> None:
 
 
 def test_function() -> None:
-    async def main() -> list[torva.Value]:
+    async def main() -> "list[torva.Value]":
         vm = torva.VirtualMachine()
         count = vm.function(load(PROGRAM), "count")
         assert count.name == "count" and repr(count) == "<torva function count>"
@@ -233,8 +233,47 @@ def test_log_errors(source: str, message: str) -> None:
         torva.compile(source)
 
 
+def test_host_functions_run_in_the_callers_contextvars() -> None:
+    import contextvars
+
+    user = contextvars.ContextVar[str]("user")
+
+    def whoami() -> str:
+        return user.get()
+
+    async def whoami_async() -> str:
+        await asyncio.sleep(0)
+        return user.get()
+
+    program = torva.compile(
+        """
+from host import whoami, whoami_async
+from torva import task
+
+fn both() -> str {
+    t = task.start(whoami)
+    return whoami() + " " + whoami_async() + " " + t.wait()
+}
+""",
+        host={"whoami": whoami, "whoami_async": whoami_async},
+    )
+
+    async def as_user(vm: torva.VirtualMachine, name: str) -> object:
+        user.set(name)
+        return await vm.run(program, "both")
+
+    async def main() -> list[object]:
+        vm = torva.VirtualMachine(2, {"whoami": whoami, "whoami_async": whoami_async})
+        # Each run, and the tasks it starts, sees the context it was called in.
+        return await asyncio.gather(
+            *(as_user(vm, name) for name in ["ann", "bob", "cy"])
+        )
+
+    assert asyncio.run(main()) == ["ann ann ann", "bob bob bob", "cy cy cy"]
+
+
 def test_tasks() -> None:
-    async def main() -> list[torva.Value]:
+    async def main() -> "list[torva.Value]":
         vm = torva.VirtualMachine()
         program = load(PROGRAM)
         return await asyncio.gather(*(vm.run(program, "pair", n) for n in range(1000)))
@@ -312,7 +351,7 @@ def test_host_arguments() -> None:
                 "(func f (params bool) (returns int) (registers 2)"
                 " (jump_unless r0 join) (load_int r1 1) (label join) (add_int r1 r1 r1) (ret r1))"
             ),
-            r"f: instruction 2 \(add_int\): r1 is any, not int",
+            r"f: instruction 2 \(add_int\): r1 is int\?, not int",
         ),
         (
             "(func f (params) (returns nil) (registers 1) (load_int r0 1) (throw r0))",
@@ -400,6 +439,7 @@ def test_event_loop_runs_while_vm_works() -> None:
 
 
 @pytest.mark.skipif((os.cpu_count() or 1) < 4, reason="needs 4 cores")
+@pytest.mark.skipif("CI" in os.environ, reason="CI vCPUs share physical cores")
 def test_fibers_run_in_parallel() -> None:
     n = 20_000_000
     fibers = 4
@@ -474,7 +514,7 @@ def test_one_vm_runs_many_modules() -> None:
         {"scale": scale},
     )
 
-    async def main() -> list[torva.Value]:
+    async def main() -> "list[torva.Value]":
         vm = torva.VirtualMachine(functions={"scale": scale})
         both = vm.function(second, "main")
         return await asyncio.gather(
@@ -482,3 +522,60 @@ def test_one_vm_runs_many_modules() -> None:
         )
 
     assert asyncio.run(main()) == [1, 2, 3, 0, 10, 20]
+
+
+def test_optional_exports() -> None:
+    def hook(n: int) -> int: ...
+
+    exports = {"hook": torva.optional(hook)}
+    # Left out: fine, and the host can tell.
+    module = torva.compile("fn other() { }", exports=exports)
+    assert module.functions == ["other"]
+    module.check(exports)
+    # Defined: it must have the signature.
+    assert (
+        "hook"
+        in torva.compile(
+            "fn hook(n: int) -> int { return n }", exports=exports
+        ).functions
+    )
+    with pytest.raises(torva.CompileError, match="hook must be"):
+        torva.compile("fn hook(n: str) -> int { return 1 }", exports=exports)
+    # Without optional, it's required.
+    with pytest.raises(torva.CompileError, match="the host requires a function hook"):
+        torva.compile("fn other() { }", exports={"hook": hook})
+
+
+def test_memory_failure_wakes_fiber_parked_on_host() -> None:
+    async def main() -> None:
+        parked = asyncio.Event()
+
+        async def park() -> None:
+            parked.set()
+            await asyncio.Future()
+
+        async def gate() -> None:
+            await parked.wait()
+            # Let the VM park the calling fiber before growing the heap.
+            await asyncio.sleep(0.02)
+
+        host = {"park": park, "gate": gate}
+        source = """
+from host import park, gate
+from torva import task
+fn grow() {
+    gate()
+    xs: list[int] = []
+    while true { xs.append(1) }
+}
+fn main() {
+    t = task.start(grow)
+    park()
+}
+"""
+        program = torva.compile(source, host=host)
+        vm = torva.VirtualMachine(2, host, memory=30_000)
+        with pytest.raises(torva.LimitExceeded, match="memory limit exceeded"):
+            await asyncio.wait_for(vm.run(program, "main"), timeout=2)
+
+    asyncio.run(main())

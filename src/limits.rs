@@ -2,7 +2,7 @@
 //! that the fibers of the call and every task they start draw on together.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,7 @@ pub(crate) struct Budget {
     /// used of it then.
     exceeded: OnceLock<(&'static str, i128)>,
     cores: Option<(usize, Mutex<Cores>)>,
+    limit_woken: AtomicBool,
 }
 
 struct Fuel {
@@ -139,6 +140,7 @@ impl Budget {
             task_limit: limits.tasks,
             run: Mutex::default(),
             exceeded: OnceLock::new(),
+            limit_woken: AtomicBool::new(false),
             cores: limits.cores.map(|n| (n.max(1), Mutex::default())),
         }
     }
@@ -172,6 +174,10 @@ impl Budget {
     /// Which limit was exceeded, if any.
     pub fn exceeded(&self) -> Option<&'static str> {
         self.exceeded.get().map(|(limit, _)| *limit)
+    }
+
+    pub fn claim_limit_wake(&self) -> bool {
+        self.exceeded().is_some() && !self.limit_woken.swap(true, Ordering::Relaxed)
     }
 
     /// Describes how the run failed, such as `fuel limit exceeded`; `None`
@@ -294,6 +300,18 @@ impl Budget {
         }
     }
 
+    /// Records that `bytes` more, which don't fit, exceed the memory limit.
+    pub fn exceed_memory(&self, bytes: usize) {
+        let total = self.memory.load(Ordering::Relaxed).saturating_add(bytes);
+        self.exceed_using("memory", Some(total));
+    }
+
+    /// Bytes left under the memory limit, if there is one.
+    pub fn room(&self) -> Option<usize> {
+        self.memory_limit
+            .map(|limit| limit.saturating_sub(self.memory.load(Ordering::Relaxed)))
+    }
+
     /// Whether `bytes` more would stay within the memory limit.
     pub fn fits(&self, bytes: usize) -> bool {
         self.memory_limit
@@ -354,7 +372,7 @@ impl Budget {
     /// Parks `fiber` until a task slot frees, unless one is free already.
     pub fn wait_for_slot(&self, fiber: Box<Fiber>) -> Wait {
         let mut run = self.run.lock().unwrap();
-        if self.task_limit.is_none_or(|limit| run.tasks < limit) {
+        if self.exceeded().is_some() || self.task_limit.is_none_or(|limit| run.tasks < limit) {
             return Wait::Ready(fiber);
         }
         run.slot_waiters.push(fiber);

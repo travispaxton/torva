@@ -164,32 +164,51 @@ impl Heap {
         freed
     }
 
-    /// A standalone copy of `value` that can leave this fiber. Fails on cyclic
-    /// or too deeply nested data.
-    pub fn export(&self, value: &Value, records: &[RecordDef]) -> Result<Value, String> {
-        let mut path = Vec::new();
-        self.export_at(value, records, &mut path)
+    /// A standalone copy of `value` that can leave this fiber, of at most
+    /// `room` bytes as `standalone_size` counts them. An object reached twice
+    /// is copied twice, so the copy can be far larger than the heap.
+    pub fn export(
+        &self,
+        value: &Value,
+        records: &[RecordDef],
+        room: Option<usize>,
+    ) -> Result<Value, Unexportable> {
+        let mut copy = Copy {
+            path: Vec::new(),
+            room: room.unwrap_or(usize::MAX),
+            spent: 0,
+        };
+        self.export_at(value, records, &mut copy)
     }
 
     fn export_at(
         &self,
         value: &Value,
         records: &[RecordDef],
-        path: &mut Vec<u32>,
-    ) -> Result<Value, String> {
+        copy: &mut Copy,
+    ) -> Result<Value, Unexportable> {
         let Value::Ref(handle) = *value else {
+            copy.spend(standalone_size(value))?;
             return Ok(value.clone());
         };
+        copy.spend(HEADER)?;
+        let path = &mut copy.path;
         if path.contains(&handle) {
-            return Err("cannot copy data that contains itself".into());
-        }
-        if path.len() == MAX_DEPTH {
-            return Err(format!(
-                "cannot copy data nested more than {MAX_DEPTH} deep"
+            return Err(Unexportable::Invalid(
+                "cannot copy data that contains itself".into(),
             ));
         }
+        if path.len() == MAX_DEPTH {
+            return Err(Unexportable::Invalid(format!(
+                "cannot copy data nested more than {MAX_DEPTH} deep"
+            )));
+        }
         path.push(handle);
-        let copy = match self.get(handle).ok_or("dangling heap reference")? {
+        let object = self
+            .get(handle)
+            .ok_or_else(|| Unexportable::Invalid("dangling heap reference".into()))?;
+        let path = copy;
+        let copy = match object {
             Object::List(items) => Value::List(Arc::new(
                 items
                     .iter()
@@ -199,8 +218,12 @@ impl Heap {
             Object::Map(entries) => Value::Map(Arc::new(
                 entries
                     .iter()
-                    .map(|(key, value)| Ok((key.value(), self.export_at(value, records, path)?)))
-                    .collect::<Result<_, String>>()?,
+                    .map(|(key, value)| {
+                        let key = key.value();
+                        path.spend(8 + standalone_size(&key))?;
+                        Ok((key, self.export_at(value, records, path)?))
+                    })
+                    .collect::<Result<_, Unexportable>>()?,
             )),
             Object::Record(record, fields) => {
                 let def = &records[*record as usize];
@@ -213,11 +236,11 @@ impl Heap {
                         .map(|((name, _), value)| {
                             Ok((name.clone(), self.export_at(value, records, path)?))
                         })
-                        .collect::<Result<_, String>>()?,
+                        .collect::<Result<_, Unexportable>>()?,
                 }))
             }
         };
-        path.pop();
+        path.path.pop();
         Ok(copy)
     }
 
@@ -283,11 +306,39 @@ impl Heap {
     }
 }
 
+/// Why a value couldn't be copied out of its fiber.
+pub enum Unexportable {
+    /// It contains itself, is nested too deeply, or is broken.
+    Invalid(String),
+    /// The copy would be larger than the room it was given: it had reached
+    /// this many bytes, more than the room, when it stopped.
+    TooLarge(usize),
+}
+
+/// An export in progress: the objects being copied, outermost first, the
+/// bytes it may take, and the bytes it has.
+struct Copy {
+    path: Vec<u32>,
+    room: usize,
+    spent: usize,
+}
+
+impl Copy {
+    fn spend(&mut self, bytes: usize) -> Result<(), Unexportable> {
+        self.spent = self.spent.saturating_add(bytes);
+        if self.spent > self.room {
+            return Err(Unexportable::TooLarge(self.spent));
+        }
+        Ok(())
+    }
+}
+
+const HEADER: usize = 32;
+const SLOT: usize = 16;
+
 /// Bytes a standalone value is charged while a task's result waits to be
 /// taken, estimated like the heap objects it was copied from.
 pub fn standalone_size(value: &Value) -> usize {
-    const HEADER: usize = 32;
-    const SLOT: usize = 16;
     match value {
         Value::Str(s) => SLOT + s.len(),
         Value::List(items) => HEADER + items.iter().map(standalone_size).sum::<usize>(),

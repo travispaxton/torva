@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::iter;
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
@@ -29,6 +29,32 @@ pub struct Loaded {
     hosts: Vec<Arc<Host>>,
     /// How long each host function may take to reply, by import.
     host_times: Vec<Option<Duration>>,
+}
+
+/// A `run` call: the tasks its fibers started and haven't awaited. Only its
+/// own fibers can await them, and when the last of those ends, nothing can,
+/// so the VM forgets them.
+pub struct Run {
+    shared: Weak<Shared>,
+    tasks: Mutex<HashSet<TaskId>>,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let tasks = self.tasks.get_mut().unwrap_or_else(|e| e.into_inner());
+        if tasks.is_empty() {
+            return;
+        }
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let forgotten: Vec<_> = {
+            let mut table = shared.tasks.write().unwrap();
+            tasks.drain().filter_map(|id| table.remove(&id)).collect()
+        };
+        // Dropped once the table is unlocked: a task can hold fibers.
+        drop(forgotten);
+    }
 }
 
 pub struct Shared {
@@ -149,6 +175,7 @@ impl Shared {
         finish: Finish,
         context: Option<Context>,
         budget: Option<Arc<Budget>>,
+        run: Arc<Run>,
     ) -> Box<Fiber> {
         Fiber::new(
             program,
@@ -159,12 +186,13 @@ impl Shared {
             self.interrupted(),
             context,
             budget,
+            run,
         )
     }
 
     /// Starts a fiber from outside the workers, with a fresh budget under the VM's limits.
     pub fn submit(
-        &self,
+        self: &Arc<Self>,
         program: &Arc<Loaded>,
         func: u32,
         args: &[Value],
@@ -193,6 +221,10 @@ impl Shared {
             Finish::Host(on_exit),
             context,
             budget,
+            Arc::new(Run {
+                shared: Arc::downgrade(self),
+                tasks: Mutex::default(),
+            }),
         );
         self.injector.push(fiber);
         self.wake();
@@ -263,6 +295,35 @@ impl Shared {
         self.wakeup.notify_all();
     }
 
+    /// Wakes only fibers of the failed run. Each park checks the limit
+    /// under the lock used here so it cannot race past the notification.
+    fn wake_failed_run(&self, budget: &Arc<Budget>) {
+        if !budget.claim_limit_wake() {
+            return;
+        }
+        for task in self.tasks.read().unwrap().values() {
+            let mut slot = task.lock().unwrap();
+            let mut i = 0;
+            while i < slot.waiters.len() {
+                if slot.waiters[i]
+                    .budget
+                    .as_ref()
+                    .is_some_and(|b| Arc::ptr_eq(b, budget))
+                {
+                    let waiter = slot.waiters.swap_remove(i);
+                    unblock(&waiter);
+                    self.injector.push(waiter);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for waiter in budget.take_slot_waiters() {
+            self.injector.push(waiter);
+        }
+        self.wake();
+    }
+
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         {
@@ -275,7 +336,8 @@ impl Shared {
 
     /// Drops fibers still waiting on tasks once the workers have stopped.
     pub fn release_waiters(&self) {
-        for (_, task) in self.tasks.write().unwrap().drain() {
+        let tasks: Vec<_> = self.tasks.write().unwrap().drain().collect();
+        for (_, task) in tasks {
             task.lock().unwrap().waiters.clear();
         }
     }
@@ -313,8 +375,9 @@ impl Shared {
     fn ring(&self, alarm: Alarm) {
         match alarm {
             Alarm::Run(budget) => {
-                if budget.upgrade().is_some_and(|b| b.exceed("time")) {
-                    self.wake_waiters();
+                if let Some(budget) = budget.upgrade() {
+                    budget.exceed("time");
+                    self.wake_failed_run(&budget);
                 }
             }
             Alarm::HostCall(task, name, time) => {
@@ -422,14 +485,23 @@ impl Ctx<'_> {
         args: &[Value],
         context: Option<Context>,
         budget: Option<Arc<Budget>>,
+        run: &Arc<Run>,
     ) -> Option<TaskId> {
         if budget.as_ref().is_some_and(|b| !b.start_task()) {
             return None;
         }
         let (id, task) = self.shared.new_task();
-        let fiber = self
-            .shared
-            .fiber(program, id, func, args, Finish::Task(task), context, budget);
+        run.tasks.lock().unwrap().insert(id);
+        let fiber = self.shared.fiber(
+            program,
+            id,
+            func,
+            args,
+            Finish::Task(task),
+            context,
+            budget,
+            run.clone(),
+        );
         self.local.push(fiber);
         self.shared.wake();
         Some(id)
@@ -466,17 +538,24 @@ impl Ctx<'_> {
         self.shared.tasks.write().unwrap().remove(&id);
     }
 
-    /// Takes a finished task's result. A task's result can be taken once.
-    pub fn poll(&self, id: TaskId) -> Awaited {
+    /// Takes a finished task of `run`'s result. A task's result can be taken once.
+    pub fn poll(&self, run: &Run, id: TaskId) -> Awaited {
+        if !run.tasks.lock().unwrap().contains(&id) {
+            return Awaited::Gone;
+        }
         let Some(task) = self.shared.tasks.read().unwrap().get(&id).cloned() else {
             return Awaited::Gone;
         };
         let mut slot = task.lock().unwrap();
         if let Some(result) = slot.result.take() {
-            if let Some((budget, bytes)) = slot.charge.take() {
+            let charge = slot.charge.take();
+            // Unlocked first: `wake_waiters` locks the table, then each task.
+            drop(slot);
+            if let Some((budget, bytes)) = charge {
                 budget.release(bytes);
             }
             self.shared.tasks.write().unwrap().remove(&id);
+            run.tasks.lock().unwrap().remove(&id);
             Awaited::Ready(result)
         } else if slot.done {
             Awaited::Gone
@@ -529,6 +608,9 @@ impl Ctx<'_> {
                     message: format!("internal error: {detail}"),
                 })
             });
+        if let Some(budget) = &fiber.budget {
+            self.shared.wake_failed_run(budget);
+        }
         match exit {
             Exit::Yield => self.local.push(fiber),
             Exit::Await(task) => {
@@ -549,9 +631,10 @@ impl Ctx<'_> {
                 // on a host call doesn't, since the host can still answer.
                 let budget = fiber.budget.clone().filter(|_| fiber.host_call.is_none());
                 slot.waiters.push(fiber);
+                let wait = budget.as_ref().map(|b| b.blocked_on_task());
                 drop(slot);
-                if let Some(budget) = budget {
-                    self.after_wait(budget.blocked_on_task());
+                if let Some(wait) = wait {
+                    self.after_wait(wait);
                 }
             }
             Exit::TaskSlot => {
@@ -575,8 +658,12 @@ impl Ctx<'_> {
         }
     }
 
-    fn finish(&self, fiber: Fiber, result: Outcome) {
+    fn finish(&self, mut fiber: Fiber, result: Outcome) {
         fiber.release();
+        // A fiber can end waiting on a host call, as when a limit stops it.
+        if let Some((id, _)) = fiber.host_call.take() {
+            self.forget(id);
+        }
         if let Some((reply, outcome)) = fiber.budget.as_ref().and_then(|b| b.fiber_ended()) {
             reply(outcome);
         }
@@ -607,6 +694,7 @@ impl Ctx<'_> {
                             charge = Some((budget.clone(), bytes));
                         } else {
                             budget.release(bytes);
+                            self.shared.wake_failed_run(budget);
                             result = Err(Exception {
                                 value: Value::Error(ErrorKind::LimitExceeded),
                                 message: budget.reason().expect("memory limit exceeded"),
