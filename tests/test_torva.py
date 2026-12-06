@@ -9,6 +9,7 @@ import pytest
 import torva
 
 PROGRAM = r"""
+(version 1)
 ; count(n): loops n times, returns n
 (func count (params int) (returns int) (registers 4)
   (load_int r1 0)
@@ -127,6 +128,23 @@ def test_function() -> None:
         return [await count(10), await count(20)]
 
     assert asyncio.run(main()) == [10, 20]
+
+
+def test_fuel_mode() -> None:
+    async def main() -> None:
+        module = load(PROGRAM)
+        vm = torva.VirtualMachine(workers=1, fuel=3, fuel_mode="control_flow")
+        count = vm.function(module, "count")
+        assert await count(2) == 2
+        with pytest.raises(torva.LimitExceeded, match="fuel limit exceeded"):
+            await count(3)
+        assert await count(2) == 2
+
+        default = torva.VirtualMachine(workers=1, fuel=3)
+        with pytest.raises(torva.LimitExceeded, match="fuel limit exceeded"):
+            await default.run(module, "count", 2)
+
+    asyncio.run(main())
 
 
 def test_trace() -> None:
@@ -317,13 +335,13 @@ def test_strings_and_floats() -> None:
 
 
 def test_text_format_strings() -> None:
-    source = r"""(func f (params) (returns str) (registers 1) (load_string r0 "a \"b\" \\ \n\t\u{7}é") (ret r0))"""
+    source = r"""(version 1) (func f (params) (returns str) (registers 1) (load_string r0 "a \"b\" \\ \n\t\u{7}é") (ret r0))"""
     assert run(source, "f") == 'a "b" \\ \n\t\x07é'
     text = torva.Module.from_bytes(load(source).to_bytes()).to_text()
     assert r'"a \"b\" \\ \n\t\u{7}é"' in text
     with pytest.raises(ValueError, match="line 1: unterminated string"):
         torva.Module.from_text(
-            '(func f (params) (returns str) (registers 1) (load_string r0 "oops))'
+            '(version 1) (func f (params) (returns str) (registers 1) (load_string r0 "oops))'
         )
 
 
@@ -338,40 +356,43 @@ def test_host_arguments() -> None:
     ("source", "error"),
     [
         (
-            "(func f (params any) (returns int) (registers 2) (add_int r1 r0 r0) (ret r1))",
+            "(version 1) (func f (params any) (returns int) (registers 2) (add_int r1 r0 r0) (ret r1))",
             r"f: instruction 0 \(add_int\): r0 is any, not int",
         ),
         (
-            '(func f (params) (returns int) (registers 1) (load_string r0 "a") (ret r0))',
+            '(version 1) (func f (params) (returns int) (registers 1) (load_string r0 "a") (ret r0))',
             r"f: instruction 1 \(ret\): returns str, not int",
         ),
         (
             # r1 is nil on one path into `join` and int on the other.
             (
-                "(func f (params bool) (returns int) (registers 2)"
+                "(version 1) (func f (params bool) (returns int) (registers 2)"
                 " (jump_unless r0 join) (load_int r1 1) (label join) (add_int r1 r1 r1) (ret r1))"
             ),
             r"f: instruction 2 \(add_int\): r1 is int\?, not int",
         ),
         (
-            "(func f (params) (returns nil) (registers 1) (load_int r0 1) (throw r0))",
+            "(version 1) (func f (params) (returns nil) (registers 1) (load_int r0 1) (throw r0))",
             r"f: instruction 1 \(throw\): r0 is int, not error",
         ),
         (
             (
-                "(func g (params int) (returns int) (registers 1) (ret r0))"
+                "(version 1) (func g (params int) (returns int) (registers 1) (ret r0))"
                 " (func f (params) (returns int) (registers 1)"
                 " (load_float r0 1.0) (call r0 g r0 1) (ret r0))"
             ),
             r"f: instruction 1 \(call\): argument 0 of g is float, not int",
         ),
-        ("(func f (params number) (returns nil) (registers 1))", "unknown type number"),
         (
-            "(func f (params int) (returns int) (registers 1) (div_int_const r0 r0 0) (ret r0))",
+            "(version 1) (func f (params number) (returns nil) (registers 1))",
+            "unknown type number",
+        ),
+        (
+            "(version 1) (func f (params int) (returns int) (registers 1) (div_int_const r0 r0 0) (ret r0))",
             r"f: instruction 0 \(div_int_const\): divides by the constant 0",
         ),
         (
-            "(func f (params float) (returns int) (registers 1) (add_int_const r0 r0 1) (ret r0))",
+            "(version 1) (func f (params float) (returns int) (registers 1) (add_int_const r0 r0 1) (ret r0))",
             r"f: instruction 0 \(add_int_const\): r0 is float, not int",
         ),
     ],
@@ -395,21 +416,37 @@ def test_invalid_program() -> None:
     with pytest.raises(
         ValueError, match=r"f: instruction 0 \(ret\): register r9 out of range"
     ):
-        torva.Module.from_text("(func f (params) (returns any) (registers 1) (ret r9))")
+        torva.Module.from_text(
+            "(version 1) (func f (params) (returns any) (registers 1) (ret r9))"
+        )
 
 
 def test_text_errors() -> None:
     with pytest.raises(ValueError, match="line 2: unknown label nowhere"):
         torva.Module.from_text(
-            "(func f (params) (returns any) (registers 1)\n (jump nowhere))"
+            "(version 1) (func f (params) (returns any) (registers 1)\n (jump nowhere))"
         )
     with pytest.raises(ValueError, match="line 1: unclosed"):
-        torva.Module.from_text("(func f (params)")
+        torva.Module.from_text("(version 1) (func f (params)")
+
+
+def test_format_versions() -> None:
+    func = "(func f (params) (returns nil) (registers 1) (ret r0))"
+    with pytest.raises(ValueError, match=r"line 1: expected \(version N\) first"):
+        torva.Module.from_text(func)
+    with pytest.raises(ValueError, match="line 1: module format 2 is not one"):
+        torva.Module.from_text(f"(version 2) {func}")
+    binary = torva.Module.from_text(f"(version 1) {func}").to_bytes()
+    assert binary.startswith(b"TVM\x00\x01")
+    with pytest.raises(ValueError, match="module format 2 is not one"):
+        torva.Module.from_bytes(b"TVM\x00\x02" + binary[5:])
+    with pytest.raises(ValueError, match="from before format versions"):
+        torva.Module.from_bytes(b"TRVB" + binary[5:])
 
 
 def test_binary_round_trip() -> None:
     binary = load(PROGRAM).to_bytes()
-    assert binary.startswith(b"TRVB")
+    assert binary.startswith(b"TVM\x00")
     assert (
         torva.Module.from_text(torva.Module.from_bytes(binary).to_text()).to_bytes()
         == binary
@@ -457,6 +494,7 @@ def test_fibers_run_in_parallel() -> None:
 
 
 HEAP = """
+(version 1)
 (record Point (x float) (y float))
 
 (func total (params list[int]) (returns int) (registers 5)

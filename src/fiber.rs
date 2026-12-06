@@ -64,9 +64,13 @@ pub struct Fiber {
     /// Its task id, or for a fiber started by the host, a number unique among
     /// the VM's fibers and tasks.
     pub id: u64,
-    /// Whether the fiber's next instruction is one it already started and
-    /// runs again on waking, which tracing reports only once.
+    /// Whether the next instruction was already traced before the fiber
+    /// suspended.
     pub rerun: bool,
+    /// Whether the fiber has paid for the block it starts in.
+    pub entered: bool,
+    /// Whether the task start waiting for a slot has already spent fuel.
+    pub task_start_paid: bool,
     /// The limits of the `run` call this fiber belongs to.
     pub budget: Option<Arc<Budget>>,
     /// The `run` call this fiber belongs to.
@@ -93,6 +97,7 @@ impl Fiber {
         let module = &program.module;
         let function = &module.functions[func as usize];
         let mut heap = Heap::default();
+        heap.counts_strings = budget.as_ref().is_some_and(|b| b.has_memory_limit());
         let mut regs = args
             .iter()
             .map(|arg| {
@@ -121,6 +126,8 @@ impl Fiber {
             context,
             host_call: None,
             rerun: false,
+            entered: false,
+            task_start_paid: false,
             id,
             budget,
             run,

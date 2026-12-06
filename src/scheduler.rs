@@ -13,13 +13,13 @@ use crossbeam_deque::{Injector, Stealer, Worker};
 use crate::fiber::{Context, Fiber, Finish, OnExit, Outcome, Task};
 use crate::heap::standalone_size;
 use crate::interp::{self, Exit};
-use crate::limits::{Budget, Limits, Wait};
+use crate::limits::{Budget, FuelMode, Limits, Wait};
 use crate::program::{Module, import_base};
 use crate::value::{ErrorKind, Exception, TaskId, Value};
 
 /// Runs a host function. It must not block: it starts the call and returns,
 /// and the call later answers through the `Reply`, from any thread.
-pub type Host = Box<dyn Fn(Vec<Value>, Option<&Context>, Reply) + Send + Sync>;
+pub type Host = Box<dyn Fn(Vec<Value>, Reply) + Send + Sync>;
 
 /// A module ready to run on one VM: its imports resolved to that VM's host
 /// functions.
@@ -29,6 +29,8 @@ pub struct Loaded {
     hosts: Vec<Arc<Host>>,
     /// How long each host function may take to reply, by import.
     host_times: Vec<Option<Duration>>,
+    /// Each function's `block_costs`, built for instruction metering.
+    pub costs: Vec<Vec<u32>>,
 }
 
 /// A `run` call: the tasks its fibers started and haven't awaited. Only its
@@ -60,6 +62,8 @@ impl Drop for Run {
 pub struct Shared {
     /// Called with each instruction before it runs, when tracing.
     pub trace: Option<Tracer>,
+    /// How this VM meters fuel, if it has a fuel limit.
+    pub fuel_mode: Option<FuelMode>,
     /// Receives what programs log with `log.info(...)` and the like.
     pub logger: Option<Logger>,
     /// Budgets of runs that may have fibers waiting for a task slot.
@@ -158,10 +162,16 @@ impl Shared {
                     .or(self.limits.host_time)
             })
             .collect();
+        let costs = if self.fuel_mode == Some(FuelMode::Instructions) {
+            module.functions.iter().map(|f| f.block_costs()).collect()
+        } else {
+            Vec::new()
+        };
         Ok(Arc::new(Loaded {
             module,
             hosts,
             host_times,
+            costs,
         }))
     }
 
@@ -423,6 +433,39 @@ pub enum Awaited {
     Gone,
 }
 
+/// The run a host function was called from: what the host gave it, and its
+/// fuel. Cloned, it can go to whatever thread does the function's work.
+#[derive(Clone)]
+pub struct Caller {
+    shared: Arc<Shared>,
+    budget: Option<Arc<Budget>>,
+    pub(crate) context: Option<Context>,
+}
+
+impl Caller {
+    /// The context the run was given by `run_with` or `call_with`, if it is
+    /// a `T`.
+    pub fn context<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.context.as_ref()?.downcast_ref()
+    }
+
+    /// Spends `fuel` of the run's fuel limit on the host's work, as it goes:
+    /// at once, or bit by bit from a long-running function. Fails if the run
+    /// can't afford it, which fails the run with `LimitExceeded` whatever the
+    /// function replies, or if the run has already failed; the function can
+    /// stop then. With no fuel limit, the charge has no cost.
+    pub fn charge(&self, fuel: u64) -> Result<(), String> {
+        let Some(budget) = &self.budget else {
+            return Ok(());
+        };
+        if budget.charge(fuel) {
+            return Ok(());
+        }
+        self.shared.wake_failed_run(budget);
+        Err(budget.report().expect("a failed run says why"))
+    }
+}
+
 /// Answers one host call. Results are checked against the import's return
 /// type. Dropping a `Reply` without sending, as when a host function panics,
 /// answers with a `HostError`.
@@ -432,9 +475,15 @@ pub struct Reply {
     task: Arc<Task>,
     import: u32,
     sent: bool,
+    caller: Caller,
 }
 
 impl Reply {
+    /// The run that made the call.
+    pub fn caller(&self) -> &Caller {
+        &self.caller
+    }
+
     /// `Err` carries a description of what the host function raised.
     pub fn send(mut self, result: Result<Value, String>) {
         self.sent = true;
@@ -514,6 +563,7 @@ impl Ctx<'_> {
         import: u32,
         args: Vec<Value>,
         context: Option<&Context>,
+        budget: Option<&Arc<Budget>>,
     ) -> (TaskId, Arc<Task>) {
         let (id, task) = self.shared.new_task();
         if let Some(time) = program.host_times[import as usize] {
@@ -527,10 +577,15 @@ impl Ctx<'_> {
             task: task.clone(),
             import,
             sent: false,
+            caller: Caller {
+                shared: self.shared.clone(),
+                budget: budget.cloned(),
+                context: context.cloned(),
+            },
         };
         let host = &program.hosts[import as usize];
         // A panic drops the reply, which answers the call with an error.
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| host(args, context, reply)));
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| host(args, reply)));
         (id, task)
     }
 
@@ -688,7 +743,9 @@ impl Ctx<'_> {
                         self.local.push(waiter);
                         self.shared.wake();
                     }
-                    if let Ok(value) = &result {
+                    if budget.has_memory_limit()
+                        && let Ok(value) = &result
+                    {
                         let bytes = standalone_size(value);
                         if budget.allocate(bytes) {
                             charge = Some((budget.clone(), bytes));
@@ -746,6 +803,7 @@ fn work(shared: &Arc<Shared>, local: &Worker<Box<Fiber>>) {
 pub fn start(
     hosts: HashMap<String, Host>,
     limits: Limits,
+    fuel_mode: FuelMode,
     workers: usize,
     trace: Option<Tracer>,
     logger: Option<Logger>,
@@ -755,6 +813,7 @@ pub fn start(
     let locals: Vec<_> = (0..workers).map(|_| Worker::new_fifo()).collect();
     let shared = Arc::new(Shared {
         trace,
+        fuel_mode: limits.fuel.map(|_| fuel_mode),
         logger,
         budgets: Mutex::default(),
         hosts: hosts

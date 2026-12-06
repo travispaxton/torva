@@ -1,14 +1,106 @@
 name: Release
 
+# Every push to main runs CI. New releases go to GitHub before PyPI.
+# A later push can finish publishing a version already released on GitHub.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      release: ${{ steps.version.outputs.release }}
+      resume: ${{ steps.resume.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - id: version
+        run: |
+          version=$(python - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          versions = {
+              path: tomllib.loads(Path(path).read_text(encoding="utf-8"))[section]["version"]
+              for path, section in [("Cargo.toml", "package"), ("pyproject.toml", "project")]
+          }
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"versions differ: {versions}")
+          print(versions["Cargo.toml"])
+          PY
+          )
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            tag_status=$?
+            if [ "$tag_status" -ne 2 ]; then
+              echo "Could not check whether tag v$version exists" >&2
+              exit "$tag_status"
+            fi
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check for unpublished release files
+        id: resume
+        if: steps.version.outputs.release == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+
+          def read_json(url, headers=None):
+              try:
+                  with urlopen(Request(url, headers=headers or {}), timeout=30) as response:
+                      return json.load(response)
+              except HTTPError as error:
+                  if error.code == 404:
+                      return None
+                  raise
+
+          tag = quote(os.environ["TAG"], safe="")
+          api = os.environ["GITHUB_API_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          release = read_json(
+              f"{api}/repos/{repo}/releases/tags/{tag}",
+              {"Authorization": f"Bearer {os.environ['GH_TOKEN']}"},
+          )
+          needed = False
+          if release and not release["draft"]:
+              assets = {
+                  asset["name"] for asset in release["assets"]
+                  if asset["state"] == "uploaded" and asset["name"].endswith((".whl", ".tar.gz"))
+              }
+              if assets:
+                  package = read_json(f"https://pypi.org/pypi/torva/{tag[1:]}/json")
+                  published = {file["filename"] for file in package["urls"]} if package else set()
+                  needed = bool(assets - published)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"needed={str(needed).lower()}", file=output)
+          PY
+
   wheels:
+    needs: [ci, version]
+    if: needs.version.outputs.release == 'true'
     strategy:
       matrix:
         include:
@@ -26,7 +118,7 @@ jobs:
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist
+          args: --release --locked --out dist
           manylinux: auto
       - uses: actions/upload-artifact@v4
         with:
@@ -34,6 +126,8 @@ jobs:
           path: dist
 
   sdist:
+    needs: [ci, version]
+    if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,37 +140,51 @@ jobs:
           name: sdist
           path: dist
 
-  publish:
-    needs: [wheels, sdist]
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@release/v1
-
   github-release:
-    needs: publish
+    needs: [version, wheels, sdist]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      # A release written by hand before the tag keeps its notes.
+      # Tags the released commit. A draft release written by hand for the
+      # tag keeps its notes.
       - run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [ "$draft" != true ]; then
+              echo "Release $TAG is already published" >&2
+              exit 1
+            fi
             gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --draft=false --target "$GITHUB_SHA"
           else
-            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes
           fi
+
+  publish:
+    needs: [ci, version, github-release]
+    if: >-
+      ${{ !cancelled() && needs.ci.result == 'success' && needs.version.result == 'success' &&
+          (needs.github-release.result == 'success' ||
+           (needs.github-release.result == 'skipped' && needs.version.outputs.resume == 'true')) }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - run: gh release download "$TAG" --dir dist --pattern '*.whl' --pattern '*.tar.gz'
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true

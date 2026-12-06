@@ -1,7 +1,7 @@
 //! Compiles the Torva language to a `Module`.
 //!
 //! ```
-//! let program = torva::compile("fn double(x: int) { return x * 2 }")?;
+//! let program = torva::compile("fn double(x: int) -> int { return x * 2 }")?;
 //! # Ok::<(), torva::CompileError>(())
 //! ```
 //!
@@ -16,7 +16,10 @@
 
 mod codegen;
 pub mod cst;
+#[cfg(test)]
+mod differential;
 mod format;
+mod inline;
 mod strings;
 mod syntax;
 
@@ -31,7 +34,7 @@ pub use strings::{NamedArg, StringArg, Strings, string_args};
 pub use syntax::wanted_records;
 use syntax::{Expr, Function, Param, Parser, Span, lex, lexed};
 
-use crate::program::{Module, RecordDef, Type};
+use crate::program::{FORMAT, Module, RecordDef, Type, check_host_name};
 use crate::value::Value;
 
 /// A compile error: its message, which starts with the line it was found
@@ -320,7 +323,8 @@ pub fn compile(source: &str) -> Result<Module> {
     compile_with(source, &HashMap::new(), &HashMap::new(), &[])
 }
 
-/// Like `compile`, with the signatures of the host's functions, those of the
+/// Like `compile`, with the signatures of the host's functions, by the
+/// host's names for them (`log`, or in a library, `db.query`), those of the
 /// functions the program must define (`exports`), and the records the host
 /// declares, which the signatures refer to by index.
 pub fn compile_with(
@@ -341,7 +345,19 @@ pub fn compile_checked(
     records: &[RecordDef],
     check: &mut Check,
 ) -> Result<Module> {
-    let text = checked_text(source, hosts, records, check)?;
+    compile_options(source, hosts, exports, records, check, true)
+}
+
+/// `compile_checked`, optimizing only if `optimize`.
+pub(crate) fn compile_options(
+    source: &str,
+    hosts: &HashMap<String, Signature>,
+    exports: &HashMap<String, Signature>,
+    records: &[RecordDef],
+    check: &mut Check,
+    optimize: bool,
+) -> Result<Module> {
+    let text = checked_text(source, hosts, records, check, optimize)?;
     let module = Module::from_text(&text).map_err(|e| {
         CompileError::new(if records.is_empty() {
             format!("internal error: {e}")
@@ -350,7 +366,10 @@ pub fn compile_checked(
         })
     })?;
     module.check(exports, records).map_err(CompileError::new)?;
-    Ok(module)
+    if !optimize {
+        return Ok(module);
+    }
+    inline::inline(module).map_err(|e| CompileError::new(format!("internal error: {e}")))
 }
 
 /// `Point { x: float, y: float }`
@@ -411,7 +430,7 @@ pub fn compile_to_text(
     signatures: &HashMap<String, Signature>,
     host_records: &[RecordDef],
 ) -> Result<String> {
-    checked_text(source, signatures, host_records, &mut |_, _| Ok(()))
+    checked_text(source, signatures, host_records, &mut |_, _| Ok(()), true)
 }
 
 /// A parsed program, ready to compile function by function.
@@ -445,25 +464,40 @@ fn prepare(
     let mut hosts: HashMap<String, Rc<Function>> = HashMap::new();
     let mut host_order = Vec::new();
     let mut generics: HashMap<&str, &Signature> = HashMap::new();
+    let mut host_names = HashMap::new();
     let mut imported = std::collections::HashSet::new();
     for item in &parsed.imports {
         for entry in &item.names {
-            let name = &entry.name;
-            if !imported.insert(name) {
+            let local = &entry.local;
+            if builtin(local).is_some() {
                 fail(
-                    name,
-                    error(entry.span, format!("{name} is already imported")),
+                    local,
+                    error(entry.local_span, format!("{local} is a built-in function")),
                 );
                 continue;
             }
-            if item.library == "host" {
+            if !imported.insert(local) {
+                fail(
+                    local,
+                    error(entry.local_span, format!("{local} is already imported")),
+                );
+                continue;
+            }
+            if item.library != "torva" {
+                // The host's own name for it: `query`, or in a library, `db.query`.
+                let name = &if item.library == "host" {
+                    entry.name.clone()
+                } else {
+                    format!("{}.{}", item.library, entry.name)
+                };
                 if let Some(signature) = signatures.get(name).filter(|s| s.generic) {
                     if entry.signature.is_some() {
                         let message = format!("{name} is generic; import it without a signature");
-                        fail(name, error(entry.span, message));
+                        fail(local, error(entry.span, message));
                         continue;
                     }
-                    generics.insert(name, signature);
+                    generics.insert(local, signature);
+                    host_names.insert(local.clone(), name.clone());
                     continue;
                 }
                 let (params, ret) = match (&entry.signature, signatures.get(name)) {
@@ -474,7 +508,7 @@ fn prepare(
                             let message = format!(
                                 "{name}{declared} disagrees with the host's {name}{provided}"
                             );
-                            fail(name, error(entry.span, message));
+                            fail(local, error(entry.span, message));
                             continue;
                         }
                         (params.clone(), ret.clone())
@@ -483,16 +517,27 @@ fn prepare(
                     (None, Some(signature)) => {
                         (host_params(signature, item.line), signature.returns.clone())
                     }
+                    (None, None)
+                        if item.library != "host"
+                            && !signatures.keys().any(|key| {
+                                key.strip_prefix(item.library.as_str())
+                                    .is_some_and(|rest| rest.starts_with('.'))
+                            }) =>
+                    {
+                        let message = format!("unknown library {}", item.library);
+                        fail(local, error(entry.span, message));
+                        continue;
+                    }
                     (None, None) => {
                         let message = format!(
                             "host function {name} needs a signature, like {name}(x: int) -> int"
                         );
-                        fail(name, error(entry.span, message));
+                        fail(local, error(entry.span, message));
                         continue;
                     }
                 };
                 let host = Function {
-                    name: name.clone(),
+                    name: local.clone(),
                     params,
                     ret: Some(ret),
                     body: Vec::new(),
@@ -501,27 +546,24 @@ fn prepare(
                     named: signatures.get(name).is_some_and(|s| s.named),
                     bindings: Vec::new(),
                 };
-                host_order.push(name.clone());
-                hosts.insert(name.clone(), Rc::new(host));
+                host_order.push(local.clone());
+                host_names.insert(local.clone(), name.clone());
+                hosts.insert(local.clone(), Rc::new(host));
                 continue;
             }
+            let name = &entry.name;
             if entry.signature.is_some() {
                 fail(
-                    name,
+                    local,
                     error(entry.span, "only host functions declare a signature"),
                 );
                 continue;
             }
-            if item.library != "torva" {
-                let message = format!("unknown library {}", item.library);
-                fail(name, error(entry.span, message));
-                continue;
-            }
             if !["task", "math", "log"].contains(&name.as_str()) {
-                fail(name, error(entry.span, format!("torva has no {name}")));
+                fail(local, error(entry.span, format!("torva has no {name}")));
                 continue;
             }
-            imports.insert(name.clone(), format!("torva.{name}"));
+            imports.insert(local.clone(), format!("torva.{name}"));
         }
     }
     // Each use of a generic host function with a record is its own import.
@@ -618,6 +660,7 @@ fn prepare(
     let names: Vec<String> = parsed.functions.iter().map(|f| f.name.clone()).collect();
     let mut program = ProgramCompiler::new(parsed.functions, imports, hosts, records);
     program.poisoned = poisoned;
+    program.host_names = host_names;
     Prepared {
         program,
         names,
@@ -815,8 +858,21 @@ fn hovers(
             let text = format!("fn {name}({}){ret}", params.join(", "));
             return Some((text, defined.get(name).copied()));
         }
+        let name = program.host_names.get(name)?;
         let signature = signatures.get(name)?;
         Some((signature_text(name, signature), None))
+    };
+    // A host function where an import item names it, by the host's name
+    // for it: `db.query` in `from db import query as find`.
+    let imported = |item: &cst::SyntaxNode| -> Option<(String, Option<At>)> {
+        let library = first_name(&item.parent()?)?;
+        let name = first_name(item)?;
+        let name = match library.text() {
+            "torva" => return None,
+            "host" => name.text().to_string(),
+            library => format!("{library}.{}", name.text()),
+        };
+        Some((signature_text(&name, signatures.get(&name)?), None))
     };
     // A record's field: `Account.name: str?`.
     let field = |record: &str, name: &str| -> Option<(String, Option<At>)> {
@@ -881,7 +937,7 @@ fn hovers(
             K::CallExpr if first => function(name),
             K::CallExpr => record(name),
             K::Fn if first => function(name),
-            K::ImportItem if first => function(name),
+            K::ImportItem => imported(&parent),
             _ => None,
         };
         if let Some((text, definition)) = described {
@@ -1030,7 +1086,8 @@ pub fn complete(
 
 /// What can go at byte `at` of `source` if it's in an import: after `from`,
 /// the libraries; after `from torva import` or a comma, torva's libraries;
-/// after `from host import` or a comma, the host's functions. Each leaves
+/// after `from host import` or a comma, the host's functions outside its
+/// libraries, and after `from db import`, those in its library `db`. Each leaves
 /// out what's imported already. None if `at` isn't in an import, and
 /// `Some(None)` if it's in one where nothing can go.
 fn complete_import(
@@ -1073,10 +1130,23 @@ fn complete_import(
         if gap.is_empty() {
             return Some(None);
         }
-        let members = vec![
+        let mut members = vec![
             member("torva", "Torva's libraries".into(), "module"),
             member("host", "the host's functions".into(), "module"),
         ];
+        let mut libraries: Vec<&str> = signatures
+            .keys()
+            .filter_map(|key| Some(key.split_once('.')?.0))
+            .collect();
+        libraries.sort();
+        libraries.dedup();
+        for library in libraries {
+            members.push(member(
+                library,
+                format!("the host's {library} library"),
+                "module",
+            ));
+        }
         let of = "libraries".to_string();
         return Some(Some(Completion { of, members }));
     }
@@ -1093,22 +1163,32 @@ fn complete_import(
     if !listing {
         return Some(None);
     }
-    let imported = imported_names(&tokens, typing);
     let library = import[1].text.as_str();
+    let imported = imported_names(&tokens, library, typing);
     let members: Vec<Member> = match library {
         "torva" => ["task", "math", "log"]
             .iter()
             .map(|name| member(name, format!("torva.{name}"), "module"))
             .collect(),
-        "host" => {
-            let mut names: Vec<&String> = signatures.keys().collect();
+        _ => {
+            // The host's functions in the library, by their names in it.
+            let mut names: Vec<(&str, &String)> = signatures
+                .keys()
+                .filter_map(|key| match key.split_once('.') {
+                    Some((in_library, name)) if in_library == library => Some((name, key)),
+                    None if library == "host" => Some((key.as_str(), key)),
+                    _ => None,
+                })
+                .collect();
+            if names.is_empty() && library != "host" {
+                return Some(None);
+            }
             names.sort();
             names
                 .into_iter()
-                .map(|name| member(name, signature_text(name, &signatures[name]), "function"))
+                .map(|(name, key)| member(name, signature_text(key, &signatures[key]), "function"))
                 .collect()
         }
-        _ => return Some(None),
     };
     let members = members
         .into_iter()
@@ -1118,11 +1198,15 @@ fn complete_import(
     Some(Some(Completion { of, members }))
 }
 
-/// The names `tokens`' imports import, but for the one at byte `skip`.
-fn imported_names(tokens: &[syntax::Token], skip: Option<usize>) -> Vec<String> {
+/// The names `tokens`' imports import from `library`, but for the one at
+/// byte `skip`.
+fn imported_names(tokens: &[syntax::Token], library: &str, skip: Option<usize>) -> Vec<String> {
     let mut names = Vec::new();
     for (i, token) in tokens.iter().enumerate() {
         if token.kind != syntax::Kind::Keyword || token.text != "from" || !token.starts_line {
+            continue;
+        }
+        if tokens.get(i + 1).is_none_or(|t| t.text != library) {
             continue;
         }
         let mut depth = 0;
@@ -1211,7 +1295,11 @@ fn checked_text(
     signatures: &HashMap<String, Signature>,
     host_records: &[RecordDef],
     check: &mut Check,
+    optimize: bool,
 ) -> Result<String> {
+    for name in signatures.keys() {
+        check_host_name(name).map_err(CompileError::new)?;
+    }
     let host_names: Vec<String> = host_records.iter().map(|r| r.name.clone()).collect();
     let parsed = Parser::new(lexed(source)?, &host_names).source()?;
     let mut errors = Vec::new();
@@ -1224,6 +1312,7 @@ fn checked_text(
     if let Some(first) = errors.into_iter().next() {
         return Err(first);
     }
+    program.optimize = optimize;
     for name in &names {
         program.compile(name)?;
     }
@@ -1240,7 +1329,7 @@ fn checked_text(
     {
         return Err(first);
     }
-    let mut out = String::new();
+    let mut out = format!("(version {FORMAT})\n");
     for (index, (name, fields)) in all.iter().enumerate() {
         let fields: String = fields.iter().map(|(f, t)| format!(" ({f} {t})")).collect();
         let head = if index < host_records.len() {
@@ -1250,8 +1339,9 @@ fn checked_text(
         };
         out.push_str(&format!("({head} {name}{fields})\n"));
     }
-    for name in &host_order {
-        let h = &program.hosts[name];
+    for local in &host_order {
+        let h = &program.hosts[local];
+        let name = program.import_name(local);
         let params: String = h.params.iter().map(|p| format!(" {}", p.ty)).collect();
         let ret = h.ret.clone().unwrap_or(Type::Nil);
         out.push_str(&format!(

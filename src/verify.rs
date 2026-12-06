@@ -39,20 +39,15 @@ pub fn verify(tables: &Tables, function: &Function) -> Result<(), String> {
     let mut meets = vec![false; code.len()];
     meets[0] = true;
     for (pc, op) in code.iter().enumerate() {
-        match *op {
-            Op::Jump { target } | Op::JumpIf { target, .. } | Op::JumpUnless { target, .. } => {
-                meets[target as usize] = true;
-            }
-            _ => {}
+        if let Some(target) = op.branch() {
+            meets[target as usize] = true;
         }
-        if matches!(
-            op,
-            Op::Jump { .. }
-                | Op::JumpIf { .. }
-                | Op::JumpUnless { .. }
-                | Op::Ret { .. }
-                | Op::Throw { .. }
-        ) && pc + 1 < code.len()
+        if let Op::Jump { target } = *op {
+            meets[target as usize] = true;
+        }
+        if (matches!(op, Op::Jump { .. } | Op::Ret { .. } | Op::Throw { .. })
+            || op.branch().is_some())
+            && pc + 1 < code.len()
         {
             meets[pc + 1] = true;
         }
@@ -119,15 +114,15 @@ pub fn verify(tables: &Tables, function: &Function) -> Result<(), String> {
             let op = code[pc];
             state = step(tables, function, &op, state)
                 .map_err(|e| format!("instruction {pc} ({}): {e}", op.name()))?;
+            if let Some(target) = op.branch() {
+                merge(&mut states, &mut work, target as usize, state.clone());
+                merge(&mut states, &mut work, pc + 1, state);
+                break;
+            }
             match op {
                 Op::Ret { .. } | Op::Throw { .. } => break,
                 Op::Jump { target } => {
                     merge(&mut states, &mut work, target as usize, state);
-                    break;
-                }
-                Op::JumpIf { target, .. } | Op::JumpUnless { target, .. } => {
-                    merge(&mut states, &mut work, target as usize, state.clone());
-                    merge(&mut states, &mut work, pc + 1, state);
                     break;
                 }
                 _ if meets[pc + 1] => {
@@ -234,12 +229,17 @@ fn step(tables: &Tables, function: &Function, op: &Op, mut s: State) -> Result<S
         | Op::SubInt { dst, a, b }
         | Op::MulInt { dst, a, b }
         | Op::DivInt { dst, a, b }
-        | Op::RemInt { dst, a, b } => {
+        | Op::RemInt { dst, a, b }
+        | Op::AndInt { dst, a, b }
+        | Op::OrInt { dst, a, b }
+        | Op::XorInt { dst, a, b }
+        | Op::ShlInt { dst, a, b }
+        | Op::ShrInt { dst, a, b } => {
             require(&s, a, &Type::Int)?;
             require(&s, b, &Type::Int)?;
             (dst, Type::Int)
         }
-        Op::NegInt { dst, src } => {
+        Op::NegInt { dst, src } | Op::NotInt { dst, src } => {
             require(&s, src, &Type::Int)?;
             (dst, Type::Int)
         }
@@ -257,7 +257,10 @@ fn step(tables: &Tables, function: &Function, op: &Op, mut s: State) -> Result<S
             require(&s, b, &Type::Float)?;
             (dst, Type::Float)
         }
-        Op::NegFloat { dst, src } | Op::RoundFloat { dst, src } => {
+        Op::NegFloat { dst, src }
+        | Op::RoundFloat { dst, src }
+        | Op::FloorFloat { dst, src }
+        | Op::CeilFloat { dst, src } => {
             require(&s, src, &Type::Float)?;
             (dst, Type::Float)
         }
@@ -270,7 +273,12 @@ fn step(tables: &Tables, function: &Function, op: &Op, mut s: State) -> Result<S
         | Op::SubIntConst { dst, a, .. }
         | Op::MulIntConst { dst, a, .. }
         | Op::DivIntConst { dst, a, .. }
-        | Op::RemIntConst { dst, a, .. } => {
+        | Op::RemIntConst { dst, a, .. }
+        | Op::AndIntConst { dst, a, .. }
+        | Op::OrIntConst { dst, a, .. }
+        | Op::XorIntConst { dst, a, .. }
+        | Op::ShlIntConst { dst, a, .. }
+        | Op::ShrIntConst { dst, a, .. } => {
             require(&s, a, &Type::Int)?;
             (dst, Type::Int)
         }
@@ -426,6 +434,23 @@ fn step(tables: &Tables, function: &Function, op: &Op, mut s: State) -> Result<S
             other => return Err(format!("{other} is not a map")),
         },
         Op::Jump { .. } | Op::JumpIf { .. } | Op::JumpUnless { .. } => return Ok(s),
+        Op::JumpLtInt { a, b, .. }
+        | Op::JumpGeInt { a, b, .. }
+        | Op::JumpEqInt { a, b, .. }
+        | Op::JumpNeInt { a, b, .. } => {
+            require(&s, a, &Type::Int)?;
+            require(&s, b, &Type::Int)?;
+            return Ok(s);
+        }
+        Op::JumpLtIntConst { a, .. }
+        | Op::JumpLeIntConst { a, .. }
+        | Op::JumpGtIntConst { a, .. }
+        | Op::JumpGeIntConst { a, .. }
+        | Op::JumpEqIntConst { a, .. }
+        | Op::JumpNeIntConst { a, .. } => {
+            require(&s, a, &Type::Int)?;
+            return Ok(s);
+        }
         Op::Call {
             dst, func, first, ..
         } => (dst, function_call(&s, func, first)?),

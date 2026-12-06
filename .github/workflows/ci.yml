@@ -1,9 +1,10 @@
 name: CI
 
+# On main, the release workflow runs these checks, and releases only if
+# they pass.
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read

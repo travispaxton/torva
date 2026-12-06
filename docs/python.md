@@ -37,7 +37,9 @@ $ uv run examples/host.py
 
 `torva.VirtualMachine(workers=None, functions=None, ...)` starts a VM with a
 worker thread per core, or `workers` of them. `functions` are the Python
-functions programs may import, by name. The [limits](sandboxing.md) and
+functions programs may import, by name; a name like `"db.query"` puts one in
+a library, which programs import with `from db import query`. Any other kind
+of name, or one in the libraries `torva` or `host`, raises `ValueError`. The [limits](sandboxing.md) and
 `logger` are keyword arguments.
 
 - One VM runs any number of modules, side by side: pass the module to
@@ -77,6 +79,10 @@ raises `LimitExceeded` and a deadlock `Deadlock`, both `RuntimeError`s.
 - Both run in a copy of the `contextvars` that `vm.run` (or the function's
   call) was made in, so a `ContextVar` set before the call, like the user a
   request is for, is what the program's host calls see.
+- `torva.charge(n)` spends `n` of the run's [fuel](sandboxing.md) on the
+  function's own work, as it goes: at once, or bit by bit in a long-running
+  one. If the run can't afford it, it raises `LimitExceeded`, so the function
+  can stop, and the run fails with `LimitExceeded` whatever it returns.
 - A Python exception becomes a `HostError` the program can catch. So does a
   function that takes longer than its `host_time`.
 - A value of the wrong type returned to the program raises `TypeError` in it.
@@ -94,7 +100,22 @@ are defaults in Torva too.
 | `dict[K, V]` | `map[K, V]` |
 | `T \| None`, `Optional[T]` | `T?` |
 | a `torva.Record` subclass | that record |
-| `typing.Any` | any value; a list literal can go where `list[Any]` is wanted |
+| `typing.Any` | a value the host leaves open; see below |
+
+Torva source has no `any` type, and a program can't write one. `typing.Any`
+is how a host leaves a type open, in its functions' parameters and results
+and in its records' fields:
+
+- A parameter annotated `Any` takes a value of any type. One annotated
+  `list[Any]` or `dict[K, Any]` takes a list or map literal whose values
+  have different types, like `[name, 1]`; a variable must match exactly,
+  so a `list[int]` isn't a `list[Any]`.
+- A value the host gives as `Any` can only be passed on: to `str`, to the
+  `log` functions, or to another parameter annotated `Any`. A program
+  can't do arithmetic with it, compare it, or assign it to a typed variable.
+- Where the compiler names such a type, as in an `Arg`'s `type` or an
+  error, it writes `any`: `list[any]`.
+- An export can't use `Any`, since the program's function couldn't match it.
 
 ## Logging
 
@@ -114,7 +135,8 @@ Tracing slows the VM down; without it, it costs nothing.
 `module.to_text()` and `torva.Module.from_text(text)` save and load a module
 in a readable text format; `module.to_bytes()` and
 `torva.Module.from_bytes(data)` in a compact binary one. Loading verifies the
-module again, and raises `ValueError` if it's invalid.
+module again, and raises `ValueError` if it's invalid. [Module formats](modules.md)
+describes both.
 
 `module.functions` lists the functions a module defines, and
 `module.host_records` the records it took from the host.
@@ -208,10 +230,10 @@ module = torva.compile(
 ```
 
 `record` is the class the program named. Each use becomes its own import,
-`query.User`, typed `(str, str) -> list[User]`, which the VM runs with the
+`query[User]`, typed `(str, str) -> list[User]`, which the VM runs with the
 host's `query`. The record can be the host's or one the program declares
 (`record Row { name: str }`). For a declared record the host function gets a
-class torva makes, a `Record` subclass whose annotations are the record's
+class Torva makes, a `Record` subclass whose annotations are the record's
 fields: `Row.__annotations__ == {"name": str}`.
 
 ## Checking host calls

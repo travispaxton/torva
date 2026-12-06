@@ -1,4 +1,5 @@
 import asyncio
+import math
 import os
 import re
 import threading
@@ -57,11 +58,11 @@ def test_expressions() -> None:
         fn compare(a: int, b: int) -> bool {
             return (a < b) == true && a <= b && !(a > b) && !(a >= b) && a != b
         }
-        fn math(a: int) { return -a * 3 + a / 2 - a % 4 }
-        fn either(a: bool, b: bool) { return a || b }
+        fn math(a: int) -> int { return -a * 3 + a / 2 - a % 4 }
+        fn either(a: bool, b: bool) -> bool { return a || b }
         fn nothing() { }
-        fn square(x: int) { return x * x }
-        fn both(x: int) {
+        fn square(x: int) -> int { return x * x }
+        fn both(x: int) -> int {
             t = task.start(square, x)
             task.start(square, x)
             return t.wait()
@@ -80,9 +81,9 @@ def test_task_annotations() -> None:
     program = torva.compile("""
         from torva import task
 
-        fn square(x: int) { return x * x }
+        fn square(x: int) -> int { return x * x }
         fn collect(a: task[int], b: task[int]) -> int { return a.wait() + b.wait() }
-        fn main(x: int) {
+        fn main(x: int) -> int {
             t: task[int] = task.start(square, x)
             return collect(t, task.start(square, x + 1))
         }
@@ -92,12 +93,12 @@ def test_task_annotations() -> None:
 
 def test_constant_operands() -> None:
     program = torva.compile("""
-        fn ops(x: int) {
+        fn ops(x: int) -> str {
             return str(x + 1) + str(x - 1) + str(2 * x) + str(x / 2) + str(x % 3) +
                 str(x < 5) + str(5 < x) + str(x <= 5) + str(x >= 5) + str(x == 5) +
                 str(1 - x) + str(x / 0.5)
         }
-        fn overflow(x: int) { return x + 1 }
+        fn overflow(x: int) -> int { return x + 1 }
     """)
     for instruction in ("add", "sub", "mul", "div", "rem", "lt", "gt", "eq"):
         assert f"({instruction}_int_const " in program.to_text()
@@ -141,23 +142,23 @@ from host import log, double, fail, wrong, forever
 from torva import task
 
 fn twice(x: int) -> int { return double(x) }
-fn main(x: int) {
+fn main(x: int) -> int {
     log("start " + str(x))
     a = task.start(twice, x)
     b = task.start(twice, x + 1)
     return a.wait() + b.wait()
 }
-fn caught() {
+fn caught() -> int {
     try { return fail(3) } catch HostError { return -1 }
 }
-fn uncaught() { return fail(4) }
-fn bad_type() { return wrong() }
-fn parallel(x: int) {
+fn uncaught() -> int { return fail(4) }
+fn bad_type() -> int { return wrong() }
+fn parallel(x: int) -> int {
     a = task.start(double, x)
     b = task.start(double, x + 1)
     return a.wait() + b.wait()
 }
-fn waits() {
+fn waits() -> int {
     try { return forever() } catch Interrupted { return 7 }
 }
 """
@@ -166,7 +167,7 @@ fn waits() {
 def test_python_functions() -> None:
     program = torva.compile(HOST, PYTHON)
     assert program.to_text().startswith(
-        "(import log (params str) (returns nil))\n(import double"
+        "(version 1)\n\n(import log (params str) (returns nil))\n(import double"
     )
 
     async def main() -> list[object]:
@@ -219,7 +220,7 @@ from host import double(x: int) -> int, sleepy(x: int) -> int
 from torva import task
 
 fn spin() { while true { } }
-fn guarded() {
+fn guarded() -> int {
     try { spin() } catch e { return 1 }
     return 0
 }
@@ -233,13 +234,50 @@ fn tree(n: int) -> int {
     b = task.start(tree, n - 2)
     return a.wait() + b.wait()
 }
-fn nap(x: int) { return sleepy(x) }
+fn nap(x: int) -> int { return sleepy(x) }
 """
 
 
 async def sleepy(x: int) -> int:
     await asyncio.sleep(1)
     return x
+
+
+def test_host_functions_charge_fuel() -> None:
+    source = """from host import work(units: int) -> int, slow(units: int) -> int
+fn main(units: int) -> int { return work(units) }
+fn later(units: int) -> int { return slow(units) }
+"""
+    program = torva.compile(source)
+    stopped: list[str] = []
+
+    def work(units: int) -> int:
+        torva.charge(units)
+        return units
+
+    async def slow(units: int) -> int:
+        try:
+            for _ in range(units):
+                await asyncio.sleep(0)
+                torva.charge(100)
+        except torva.LimitExceeded as error:
+            stopped.append(str(error))
+        return units
+
+    async def main() -> None:
+        vm = torva.VirtualMachine(functions={"work": work, "slow": slow}, fuel=1_000)
+        assert await vm.run(program, "main", 900) == 900
+        assert await vm.run(program, "later", 5) == 5
+        for name, units in [("main", 2_000), ("later", 50)]:
+            with pytest.raises(torva.LimitExceeded, match=r"\(1,000 of 1,000\)"):
+                await vm.run(program, name, units)
+        unlimited = torva.VirtualMachine(functions={"work": work, "slow": slow})
+        assert await unlimited.run(program, "main", 10**12) == 10**12
+
+    asyncio.run(main())
+    assert stopped == ["fuel limit exceeded (1,000 of 1,000)"]
+    with pytest.raises(RuntimeError, match="for host functions a program calls"):
+        torva.charge(1)
 
 
 def test_limits() -> None:
@@ -291,13 +329,13 @@ def test_time_limit() -> None:
 def test_declared_host_signatures() -> None:
     program = torva.compile("""
         from host import double(x: int) -> int, log(message: str)
-        fn main(x: int) {
+        fn main(x: int) -> int {
             log("doubling")
             return double(x) + 1
         }
     """)
     assert program.to_text().startswith(
-        "(import double (params int) (returns int))\n(import log (params str) (returns nil))"
+        "(version 1)\n\n(import double (params int) (returns int))\n(import log (params str) (returns nil))"
     )
 
     async def main() -> object:
@@ -318,7 +356,7 @@ record Point { x: float, y: float }
 
 fn norm2(p: Point) -> float { return p.x * p.x + p.y * p.y }
 
-fn points() {
+fn points() -> list[Point] {
     ps: list[Point] = []
     i = 0
     while i < 3 {
@@ -350,28 +388,28 @@ fn counts(words: list[str]) -> map[str, int] {
     return seen
 }
 
-fn literals() { return {"a": [1, 2], "b": []} }
-fn last(xs: list[int]) { return xs.pop() }
-fn names(m: map[str, int]) { return m.keys() }
+fn literals() -> map[str, list[int]] { return {"a": [1, 2], "b": []} }
+fn last(xs: list[int]) -> int { return xs.pop() }
+fn names(m: map[str, int]) -> list[str] { return m.keys() }
 
-fn without(m: map[str, int], k: str) {
+fn without(m: map[str, int], k: str) -> map[str, int] {
     m.remove(k)
     return m
 }
 
-fn nested() {
+fn nested() -> list[list[int]] {
     grid = [[1, 2], [3, 4]]
     grid[1][0] = 9
     return grid
 }
 
-fn bump(xs: list[int]) {
+fn bump(xs: list[int]) -> int {
     xs.append(1)
     return len(xs)
 }
 
 // The task changes its own copy of xs.
-fn copies() {
+fn copies() -> int {
     xs = [1]
     t = task.start(bump, xs)
     return t.wait() * 10 + len(xs)
@@ -441,22 +479,22 @@ def test_collections() -> None:
 
 VALUES = """
 fn area(r: float) -> float { return 3.14159 * r * r }
-fn greet(name: str) { return "hello, " + name + "!" }
-fn mixed() { return 1 + 2.5 }
-fn compare() { return "abc" < "abd" && 2 == 2.0 && 1.5 < 2 && -0.5 < 0 }
-fn conversions() { return str(42) + " " + str(1.5) + " " + str(true) + " " + str(2.0) }
-fn parse(s: str) { return int(s) + 1 }
-fn parse_float(s: str) { return float(s) * 2 }
-fn truncate(x: float) { return int(x) }
-fn length(s: str) { return len(s) }
-fn divide(a: int, b: int) { return a / b }
-fn fdivide(a: float, b: float) { return a / b }
+fn greet(name: str) -> str { return "hello, " + name + "!" }
+fn mixed() -> float { return 1 + 2.5 }
+fn compare() -> bool { return "abc" < "abd" && 2 == 2.0 && 1.5 < 2 && -0.5 < 0 }
+fn conversions() -> str { return str(42) + " " + str(1.5) + " " + str(true) + " " + str(2.0) }
+fn parse(s: str) -> int { return int(s) + 1 }
+fn parse_float(s: str) -> float { return float(s) * 2 }
+fn truncate(x: float) -> int { return int(x) }
+fn length(s: str) -> int { return len(s) }
+fn divide(a: int, b: int) -> int { return a / b }
+fn fdivide(a: float, b: float) -> float { return a / b }
 fn widen() -> float {
     x: float = 7
     return x / 2
 }
-fn widen_argument() { return fdivide(7, 2) }
-fn escapes() { return "quote \\" backslash \\\\ newline \\n tab \\t" }
+fn widen_argument() -> float { return fdivide(7, 2) }
+fn escapes() -> str { return "quote \\" backslash \\\\ newline \\n tab \\t" }
 fn invalid(s: str) -> int {
     try { return int(s) } catch ValueError { return -1 }
 }
@@ -489,9 +527,9 @@ def test_values() -> None:
 EXCEPTIONS = """
 from torva import task
 
-fn divide(a: int, b: int) { return a / b }
+fn divide(a: int, b: int) -> int { return a / b }
 
-fn guarded(a: int, b: int) {
+fn guarded(a: int, b: int) -> int {
     x = 1
     try {
         x = a / b
@@ -503,7 +541,7 @@ fn guarded(a: int, b: int) {
     return x
 }
 
-fn kind(a: int, b: int) {
+fn kind(a: int, b: int) -> str {
     try { return str(a / b) } catch e { return str(e) }
 }
 
@@ -513,34 +551,34 @@ fn unmatched() -> int {
 
 fn thrower() { throw StackOverflow }
 
-fn across_calls() {
+fn across_calls() -> str {
     try { thrower() } catch e { return str(e) }
     return "nothing thrown"
 }
 
-fn finally_after_return() {
+fn finally_after_return() -> int {
     x = 1
     try { return x } finally { x = 2 }
 }
 
-fn task_error() {
+fn task_error() -> int {
     t = task.start(divide, 1, 0)
     try { return t.wait() } catch DivisionByZero { return -1 }
 }
 
 fn spin() { while true { } }
 
-fn main() {
+fn main() -> int {
     try { spin() } catch Interrupted { return 7 }
     return 0
 }
 
-fn child() {
+fn child() -> int {
     try { spin() } catch Cancelled { return 5 }
     return 0
 }
 
-fn parent() {
+fn parent() -> int {
     t = task.start(child)
     try { return t.wait() } catch Interrupted { return t.wait() * 10 }
 }
@@ -633,11 +671,12 @@ def test_interrupt() -> None:
         ('fn f() { return 1 + "a" }', "line 1: cannot add int and str"),
         ('fn f() { return 1 < "a" }', "line 1: cannot compare int and str"),
         ("fn f() { return !1 }", "line 1: cannot apply ! to int"),
-        ("fn f(n: int) { return f(n) }", "line 1: cannot infer the return type of f"),
         (
-            "fn f(b: bool) { if b { return 1 } return 2.5 }",
-            "f returns both int and float",
+            "fn f() { return 1 }",
+            "line 1: f has no return type, so it cannot return a value",
         ),
+        ("fn f() -> int { return }", "line 1: f must return int"),
+        ("fn f() -> int { return 2.5 }", "line 1: f must return int, not float"),
         (
             "fn f(b: bool) -> int { if b { return 1 } }",
             "line 1: f can end without returning int",
@@ -646,7 +685,7 @@ def test_interrupt() -> None:
             "fn f(b: bool) { if b { x = 1 } return x }",
             "line 1: x might not be assigned yet",
         ),
-        ("fn f() { return 1\n return 2 }", "line 2: unreachable code"),
+        ("fn f() -> int { return 1\n return 2 }", "line 2: unreachable code"),
         ("fn f() { throw 1 }", "line 1: can only throw errors, not int"),
         ("fn f(t: int) { return t.wait() }", "line 1: int has no method wait"),
         ("fn f() { return len(1) }", "line 1: len does not accept int"),
@@ -678,7 +717,7 @@ def test_interrupt() -> None:
             (
                 "from torva import task\n"
                 "fn f(t: task[str]) { }\n"
-                "fn g(x: int) { return x }\n"
+                "fn g(x: int) -> int { return x }\n"
                 "fn h() { f(task.start(g, 1)) }"
             ),
             "line 4: argument t of f must be task\\[str\\], not task\\[int\\]",
@@ -919,10 +958,10 @@ def test_resolved_records() -> None:
     assert asked == ["User", "Point"]
     assert program.host_records == ["User", "Point"]
     assert program.to_text().startswith(
-        "(host_record User (id int) (name str))\n(host_record Point"
+        "(version 1)\n\n(host_record User (id int) (name str))\n(host_record Point"
     )
     assert (
-        "(import select.User (params str str) (returns list[User]))"
+        "(import select[User] (params str str) (returns list[User]))"
         in program.to_text()
     )
     made = run_selects(program, "make")
@@ -1484,6 +1523,19 @@ fn reuse(x: int) -> int {
     x = math.min(5, x)
     return x
 }
+fn constants() -> list[float] { return [math.inf, -math.inf, math.pi, math.e] }
+fn is_nan(x: float) -> bool { return math.is_nan(x) }
+fn is_finite(x: float) -> bool { return math.is_finite(x) }
+fn int_checks(x: int) -> list[bool] { return [math.is_nan(x), math.is_finite(x)] }
+fn min_float(a: float, b: float) -> float { return math.min(a, b) }
+fn max_float(a: float, b: float) -> float { return math.max(a, b) }
+fn rounded(x: float) -> list[int] { return [math.floor(x), math.ceil(x), math.trunc(x)] }
+fn rounded_int(x: int) -> list[int] { return [math.floor(x), math.ceil(x), math.trunc(x)] }
+fn smallest(xs: list[float]) -> float {
+    best = math.inf
+    for x in xs { best = math.min(best, x) }
+    return best
+}
 """
 
 
@@ -1503,11 +1555,59 @@ fn reuse(x: int) -> int {
         ("round", (1.4,), 1),
         ("round_int", (7,), 7),
         ("reuse", (3,), 5),
+        (
+            "constants",
+            (),
+            [float("inf"), float("-inf"), 3.141592653589793, 2.718281828459045],
+        ),
+        ("is_nan", (float("nan"),), True),
+        ("is_nan", (float("inf"),), False),
+        ("is_nan", (1.5,), False),
+        ("is_finite", (1.5,), True),
+        ("is_finite", (float("inf"),), False),
+        ("is_finite", (float("-inf"),), False),
+        ("is_finite", (float("nan"),), False),
+        ("int_checks", (3,), [False, True]),
+        ("smallest", ([3.0, -1.5, 2.0],), -1.5),
+        ("smallest", ([],), float("inf")),
+        ("min_float", (1.0, 2.0), 1.0),
+        ("max_float", (1.0, 2.0), 2.0),
+        ("rounded", (2.5,), [2, 3, 2]),
+        ("rounded", (-2.5,), [-3, -2, -2]),
+        ("rounded", (-0.5,), [-1, 0, 0]),
+        ("rounded", (3.0,), [3, 3, 3]),
+        ("rounded_int", (7,), [7, 7, 7]),
     ],
 )
 def test_math(function: str, args: "tuple[torva.Value, ...]", result: object) -> None:
     module = torva.Module.from_bytes(torva.compile(MATH).to_bytes())
     assert run(module, function, *args) == result
+
+
+@pytest.mark.parametrize("function", ["min_float", "max_float"])
+@pytest.mark.parametrize(("a", "b"), [(float("nan"), 1.0), (1.0, float("nan"))])
+def test_math_min_max_propagate_nan(function: str, a: float, b: float) -> None:
+    result = run(torva.compile(MATH), function, a, b)
+    assert isinstance(result, float) and math.isnan(result)
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "expected"),
+    [
+        (float("nan"), 1.0, [False, False, False, True, False, False]),
+        (1.0, float("nan"), [False, False, False, True, False, False]),
+        (1.0, 2.0, [True, True, False, True, False, False]),
+        (2.0, 1.0, [False, False, False, True, True, True]),
+        (-0.0, 0.0, [False, True, True, False, True, False]),
+        (float("inf"), float("inf"), [False, True, True, False, True, False]),
+    ],
+)
+def test_float_comparisons(a: float, b: float, expected: list[bool]) -> None:
+    module = torva.compile(
+        "fn compare(a: float, b: float) -> list[bool] {"
+        " return [a < b, a <= b, a == b, a != b, a >= b, a > b] }"
+    )
+    assert run(module, "compare", a, b) == expected
 
 
 def test_math_round_overflow() -> None:
@@ -1537,6 +1637,18 @@ def test_math_round_overflow() -> None:
             "line 2: math.abs takes numbers, not str",
         ),
         ("fn f() -> int { return math.abs(1) }", "line 1: undefined variable math"),
+        (
+            "from torva import math\nfn f() -> float { return math.tau }",
+            "line 2: math has no constant tau",
+        ),
+        (
+            "from torva import math\nfn f() -> float { return math.pi() }",
+            "line 2: math has no function pi",
+        ),
+        (
+            'from torva import math\nfn f() -> bool { return math.is_nan("x") }',
+            "line 2: math.is_nan takes numbers, not str",
+        ),
     ],
 )
 def test_break_continue_and_math_errors(source: str, message: str) -> None:
@@ -1747,6 +1859,166 @@ def test_compound_assignment_errors(source: str, message: str) -> None:
         torva.compile(source)
 
 
+BITWISE = """
+fn ops(a: int, b: int) -> list[int] {
+    return [a & b, a | b, a ^ b, ~a, a << b, a >> b]
+}
+fn constants(a: int) -> list[int] {
+    return [a & 3, 3 & a, a | 8, 8 | a, a ^ 1, 1 ^ a, a << 2, a >> 1]
+}
+fn even(x: int) -> bool { return x & 1 == 0 }
+fn precedence() -> int { return 1 | 2 ^ 3 & 4 << 1 + 1 }
+fn shl(a: int, n: int) -> int { return a << n }
+fn shr(a: int, n: int) -> int { return a >> n }
+fn negative() -> int { return 1 << -1 }
+fn compound(x: int) -> list[int] {
+    xs = [x]
+    m = {"k": x}
+    x &= 6
+    x |= 1
+    x ^= 2
+    x <<= 3
+    x >>= 1
+    xs[0] <<= 4
+    m["k"] >>= 1
+    return [x, xs[0], m["k"]]
+}
+"""
+
+
+def i64(x: int) -> int:
+    """`x` wrapped to 64 bits, as Torva's shifts leave it."""
+    return (x + 2**63) % 2**64 - 2**63
+
+
+@pytest.mark.parametrize(("a", "b"), [(12, 3), (-12, 3), (0, 0), (2**62, 1)])
+def test_bitwise(a: int, b: int) -> None:
+    module = torva.compile(BITWISE)
+    assert run(module, "ops", a, b) == [a & b, a | b, a ^ b, ~a, i64(a << b), a >> b]
+    assert run(module, "constants", a) == [
+        a & 3,
+        3 & a,
+        a | 8,
+        8 | a,
+        a ^ 1,
+        1 ^ a,
+        i64(a << 2),
+        a >> 1,
+    ]
+
+
+def test_bitwise_precedence_and_compound() -> None:
+    module = torva.compile(BITWISE)
+    assert run(module, "even", 4) is True
+    assert run(module, "even", 5) is False
+    assert run(module, "precedence") == 1 | 2 ^ 3 & 4 << 1 + 1
+    assert run(module, "compound", 13) == [28, 13 << 4, 13 >> 1]
+
+
+@pytest.mark.parametrize(
+    ("literal", "value"),
+    [
+        ("0xff", 255),
+        ("0xFF", 255),
+        ("0b1010", 10),
+        ("0x0", 0),
+        ("-0x10", -16),
+        ("0x7fffffffffffffff", 2**63 - 1),
+        ("0x8000000000000000", -(2**63)),
+        ("0xffffffffffffffff", -1),
+        ("0b" + "1" * 64, -1),
+        ("0xf0 & 0x3c", 0x30),
+    ],
+)
+def test_hex_and_binary_literals(literal: str, value: int) -> None:
+    module = torva.compile(
+        f"fn f(n: int = {literal.split()[0]}) -> int {{ return {literal} }}"
+    )
+    assert run(module, "f") == value
+
+
+def test_float_exponents() -> None:
+    module = torva.compile(
+        "fn f(x: float = 1e3) -> list[float] {\n"
+        "    return [x, 1e308, 1E3, 2e-3, 5e+2, 1.5e3, -1e3, 0e0, 1e309]\n"
+        "}"
+    )
+    assert run(module, "f") == [1e3, 1e308, 1e3, 2e-3, 5e2, 1.5e3, -1e3, 0.0, math.inf]
+
+
+@pytest.mark.parametrize(
+    ("literal", "error"),
+    [
+        ("0x", "invalid hex literal 0x"),
+        ("0b", "invalid binary literal 0b"),
+        ("0b102", "invalid binary literal 0b102"),
+        ("0xg1", "invalid hex literal 0xg1"),
+        ("0b1_0", "invalid binary literal 0b1_0"),
+        ("0x1ffffffffffffffff", "hex literal 0x1ffffffffffffffff is more than 64 bits"),
+    ],
+)
+def test_invalid_hex_and_binary_literals(literal: str, error: str) -> None:
+    with pytest.raises(torva.CompileError, match=f"line 1: {error}"):
+        torva.compile(f"fn f() -> int {{ return {literal} }}")
+
+
+@pytest.mark.parametrize(
+    ("function", "a", "n", "result"),
+    [
+        ("shl", 1, 63, -(2**63)),
+        ("shl", 1, 64, 0),
+        ("shl", -1, 100, 0),
+        ("shl", 3, 62, -(2**62)),
+        ("shr", -8, 1, -4),
+        ("shr", -1, 64, -1),
+        ("shr", 8, 64, 0),
+        ("shr", -5, 200, -1),
+    ],
+)
+def test_shifts_lose_bits(function: str, a: int, n: int, result: int) -> None:
+    assert run(torva.compile(BITWISE), function, a, n) == result
+
+
+@pytest.mark.parametrize("function", ["shl", "shr"])
+def test_negative_shifts_raise(function: str) -> None:
+    with pytest.raises(RuntimeError, match="negative shift count"):
+        run(torva.compile(BITWISE), function, 1, -1)
+    with pytest.raises(RuntimeError, match="negative shift count"):
+        run(torva.compile(BITWISE), "negative")
+
+
+def test_negative_constant_shifts_are_refused_on_load() -> None:
+    text = "(version 1) (func f (params int) (returns int) (registers 1)\n  (shr_int_const r0 r0 -1)\n  (ret r0))"
+    with pytest.raises(ValueError, match="shifts by a negative constant"):
+        torva.Module.from_text(text)
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ("fn f() -> int { return 1.5 & 1 }", "& needs int operands, not float and int"),
+        (
+            "fn f() -> int { return 1 << 2.0 }",
+            "<< needs int operands, not int and float",
+        ),
+        ('fn f() -> str { return "a" | "b" }', "| needs int operands, not str and str"),
+        ("fn f() -> int { return ~true }", "cannot apply ~ to bool"),
+        ("fn f() { x = 1.5\n x &= 1 }", "& needs int operands, not float and int"),
+    ],
+)
+def test_bitwise_errors(source: str, message: str) -> None:
+    with pytest.raises(torva.CompileError, match=re.escape(message)):
+        torva.compile(source)
+
+
+def test_bitwise_format() -> None:
+    assert torva.format(
+        "fn f(a:int)->int{\n    a<<=1\n    return ~a&3|a>>1^a<<2\n}"
+    ) == (
+        "fn f(a: int) -> int {\n    a <<= 1\n    return ~a & 3 | a >> 1 ^ a << 2\n}\n"
+    )
+
+
 OPTIONALS = """
 record Contact { name: str, email: str?, score: float? }
 
@@ -1868,10 +2140,10 @@ def test_records_compare_with_nil() -> None:
 
 
 def test_unwrap_is_verified() -> None:
-    text = "(func f (params str?) (returns int) (registers 2)\n  (unwrap r1 r0 int)\n  (ret r1))"
+    text = "(version 1) (func f (params str?) (returns int) (registers 2)\n  (unwrap r1 r0 int)\n  (ret r1))"
     with pytest.raises(ValueError, match="r0 is str\\?, not int or nil"):
         torva.Module.from_text(text)
-    text = "(func f (params str?) (returns str) (registers 2)\n  (unwrap r1 r0 str)\n  (ret r1))"
+    text = "(version 1) (func f (params str?) (returns str) (registers 2)\n  (unwrap r1 r0 str)\n  (ret r1))"
     module = torva.Module.from_text(text)
     assert run(module, "f", "a") == "a"
     with pytest.raises(RuntimeError, match="the value is nil"):
@@ -2258,6 +2530,126 @@ def test_string_language_errors_are_raised() -> None:
 
     with pytest.raises(ValueError, match="broken"):
         torva.complete('find("a")', 7, strings={"find": Broken()})
+
+
+def test_host_libraries() -> None:
+    def query(sql: str) -> int:
+        return len(sql)
+
+    def search(sql: str) -> int:
+        return -len(sql)
+
+    def select[T: torva.Record](record: type[T], sql: str) -> list[T]:
+        return []
+
+    host = {"db.query": query, "db.select": select, "search.query": search}
+    source = """from db import query, select as pick
+from search import query as find
+from torva import math as m
+
+record Row { name: str }
+
+fn main() -> int {
+    return query("abc") + find("ab") + len(pick[Row]("x")) + m.abs(-1)
+}
+"""
+    program = torva.compile(source, host)
+    text = program.to_text()
+    assert "(import db.query (params str) (returns int))" in text
+    assert "(import search.query (params str) (returns int))" in text
+    assert "(import db.select[Row] (params str str) (returns list[Row]))" in text
+
+    async def main() -> "torva.Value":
+        return await torva.VirtualMachine(functions=host).run(program, "main")
+
+    assert asyncio.run(main()) == 2
+    assert torva.format(source) == source
+
+    checked: list[str] = []
+
+    def check(sql: torva.Arg) -> None:
+        assert isinstance(sql.value, str)
+        checked.append(sql.value)
+
+    torva.compile(source, host, checks={"search.query": check})
+    assert checked == ["ab"]
+
+    class Language:
+        def complete(
+            self,
+            text: str,
+            offset: int,
+            record: str | None,
+            index: int,
+            named: Mapping[str, str | None],
+        ) -> "list[torva.Suggestion]":
+            return [{"name": "from-search", "detail": "", "kind": "keyword"}]
+
+    at = source.index('find("') + 6
+    found = torva.complete(source, at, host=host, strings={"search.query": Language()})
+    assert found is not None
+    assert [m["name"] for m in found["members"]] == ["from-search"]
+
+    libraries = torva.complete("from ", 5, host=host)
+    assert libraries is not None
+    assert [m["name"] for m in libraries["members"]] == [
+        "torva",
+        "host",
+        "db",
+        "search",
+    ]
+    imported = torva.complete("from db import query\nfrom db import ", 36, host=host)
+    assert imported is not None
+    assert [m["name"] for m in imported["members"]] == ["select"]
+
+
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        ("from os import task", "line 1: unknown library os"),
+        (
+            "from db import query\nfrom search import query",
+            "line 2: query is already imported",
+        ),
+        ("from db import query as len", "line 1: len is a built-in function"),
+        ("from db import nope", "line 1: host function db.nope needs a signature"),
+        (
+            "from db import query(sql: int) -> int",
+            r"line 1: db.query\(int\) -> int disagrees with the host's db.query\(str\) -> int",
+        ),
+    ],
+)
+def test_host_library_errors(source: str, error: str) -> None:
+    def query(sql: str) -> int: ...
+
+    host = {"db.query": query, "search.query": query}
+    with pytest.raises(torva.CompileError, match=error):
+        torva.compile(source, host)
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [
+        ("torva.foo", "in library torva, which the host can't add to"),
+        ("host.foo", "in library host, which the host can't add to"),
+        ("a.b.c", "is not a host function name"),
+        ("db.", "is not a host function name"),
+        ("my-query", "is not a host function name"),
+    ],
+)
+def test_host_function_names(name: str, error: str) -> None:
+    def foo(x: int) -> int:
+        return x
+
+    with pytest.raises(ValueError, match=error):
+        torva.VirtualMachine(functions={name: foo})
+    with pytest.raises(ValueError, match=error):
+        torva.compile("fn f() { }", {name: foo})
+    with pytest.raises(ValueError, match=error):
+        torva.analyze("fn f() { }", host={name: foo})
+    imported = f"(version 1) (import {name} (params int) (returns int))"
+    with pytest.raises(ValueError, match=r"line 1: expected \(import NAME"):
+        torva.Module.from_text(imported)
 
 
 def test_analyze_runs_checks() -> None:
@@ -2750,7 +3142,7 @@ def test_hovers() -> None:
     source = """from host import query
 record Row { name: str }
 
-fn helper(x: int, label: str = "a", n: float = -1.5) {
+fn helper(x: int, label: str = "a", n: float = -1.5) -> Row {
     return Row { name: label }
 }
 
@@ -2774,6 +3166,7 @@ fn broken() { x = nope }
         ("Row", row),
         ("name", "Row.name: str"),
         ("helper", helper),
+        ("Row", row),
         ("Row", row),
         ("name", "Row.name: str"),
         ("f", "fn f(accounts: list[Account]) -> Row"),

@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -6,9 +7,9 @@ use std::task::{Poll, Waker};
 use std::thread::{self, JoinHandle};
 
 use crate::fiber::{Context, OnExit, Outcome};
-use crate::limits::Limits;
-use crate::program::Module;
-use crate::scheduler::{self, Host, Level, Loaded, Logger, Reply, Shared, Tracer};
+use crate::limits::{FuelMode, Limits};
+use crate::program::{Module, check_host_name};
+use crate::scheduler::{self, Caller, Host, Level, Loaded, Logger, Reply, Shared, Tracer};
 use crate::value::{ErrorKind, Exception, Value};
 
 /// Runs modules' functions as fibers on a pool of worker threads, any number
@@ -45,7 +46,18 @@ impl Function<'_> {
 
     /// Runs the function in a new fiber, as `VirtualMachine::run` does.
     pub fn call(&self, args: Vec<Value>) -> Result<Call, String> {
-        self.vm.call(&self.program, &self.name, args)
+        self.vm.call(&self.program, &self.name, args, None)
+    }
+
+    /// Like `call`, giving the run a context, as `VirtualMachine::run_with`
+    /// does.
+    pub fn call_with(
+        &self,
+        args: Vec<Value>,
+        context: impl Any + Send + Sync,
+    ) -> Result<Call, String> {
+        self.vm
+            .call(&self.program, &self.name, args, Some(Arc::new(context)))
     }
 }
 
@@ -57,6 +69,7 @@ impl VirtualMachine {
             functions: HashMap::new(),
             workers: None,
             limits: Limits::default(),
+            fuel_mode: FuelMode::default(),
             trace: None,
             logger: None,
         }
@@ -66,11 +79,12 @@ impl VirtualMachine {
     pub(crate) fn with_hosts(
         hosts: HashMap<String, Host>,
         limits: Limits,
+        fuel_mode: FuelMode,
         workers: usize,
         trace: Option<Tracer>,
         logger: Option<Logger>,
     ) -> VirtualMachine {
-        let (shared, threads) = scheduler::start(hosts, limits, workers, trace, logger);
+        let (shared, threads) = scheduler::start(hosts, limits, fuel_mode, workers, trace, logger);
         VirtualMachine { shared, threads }
     }
 
@@ -84,7 +98,19 @@ impl VirtualMachine {
     /// against its parameter types, and ints passed for float parameters are
     /// converted. Fails if the module imports a function the VM wasn't given.
     pub fn run(&self, module: &Module, name: &str, args: Vec<Value>) -> Result<Call, String> {
-        self.call(&self.load(module)?, name, args)
+        self.call(&self.load(module)?, name, args, None)
+    }
+
+    /// Like `run`, giving the run a context, such as who it's for, which its
+    /// host functions get from their `Caller`, in its tasks too.
+    pub fn run_with(
+        &self,
+        module: &Module,
+        name: &str,
+        args: Vec<Value>,
+        context: impl Any + Send + Sync,
+    ) -> Result<Call, String> {
+        self.call(&self.load(module)?, name, args, Some(Arc::new(context)))
     }
 
     /// `module`'s function `name`, to call any number of times, with the
@@ -102,7 +128,13 @@ impl VirtualMachine {
         })
     }
 
-    fn call(&self, program: &Program, name: &str, args: Vec<Value>) -> Result<Call, String> {
+    fn call(
+        &self,
+        program: &Program,
+        name: &str,
+        args: Vec<Value>,
+        context: Option<Context>,
+    ) -> Result<Call, String> {
         let state = Arc::new(CallState::default());
         let finisher = Finisher(Some(state.clone()));
         self.start(
@@ -110,7 +142,7 @@ impl VirtualMachine {
             name,
             args,
             Box::new(move |outcome| finisher.finish(outcome)),
-            None,
+            context,
         )?;
         Ok(Call { state })
     }
@@ -179,41 +211,51 @@ pub struct Builder {
     functions: HashMap<String, Host>,
     workers: Option<usize>,
     limits: Limits,
+    fuel_mode: FuelMode,
     trace: Option<Tracer>,
     logger: Option<Logger>,
 }
 
 impl Builder {
     /// Provides imported function `name`, run on the worker thread that calls
-    /// it. That worker runs no other fiber until it returns, so keep it quick;
-    /// use `function_async` for anything that waits. Arguments arrive with the
-    /// import's parameter types; `Err` raises a `HostError` in the caller.
+    /// it. A `name` like `db.query` puts it in a library, `db`. That worker
+    /// runs no other fiber until it returns, so keep it quick; use
+    /// `function_async` for anything that waits. It gets the `Caller`, for
+    /// the run's context and fuel, and the arguments, with the import's
+    /// parameter types; `Err` raises a `HostError` in the caller.
     pub fn function(
         self,
         name: &str,
-        f: impl Fn(&[Value]) -> Result<Value, String> + Send + Sync + 'static,
+        f: impl Fn(&Caller, &[Value]) -> Result<Value, String> + Send + Sync + 'static,
     ) -> Builder {
-        self.function_async(name, move |args, reply| reply.send(f(&args)))
+        self.function_async(name, move |args, reply| {
+            let result = f(reply.caller(), &args);
+            reply.send(result)
+        })
     }
 
     /// Provides imported function `name`, which must return promptly and
-    /// answer later, from any thread, through the `Reply`. The calling fiber
-    /// waits without holding a worker.
+    /// answer later, from any thread, through the `Reply`, whose `caller`
+    /// gives the run's context and fuel. The calling fiber waits without
+    /// holding a worker.
     pub fn function_async(
         mut self,
         name: &str,
         f: impl Fn(Vec<Value>, Reply) + Send + Sync + 'static,
     ) -> Builder {
-        self.functions.insert(
-            name.to_string(),
-            Box::new(move |args, _, reply| f(args, reply)),
-        );
+        self.functions.insert(name.to_string(), Box::new(f));
         self
     }
 
     /// Limits on what each `run` call, with the tasks it starts, may consume.
     pub fn limits(mut self, limits: Limits) -> Builder {
         self.limits = limits;
+        self
+    }
+
+    /// How guest work is charged when `Limits::fuel` is set.
+    pub fn fuel_mode(mut self, mode: FuelMode) -> Builder {
+        self.fuel_mode = mode;
         self
     }
 
@@ -244,6 +286,9 @@ impl Builder {
     /// Fails if `host_times` names a function the VM isn't given, or there
     /// are no workers.
     pub fn build(self) -> Result<VirtualMachine, String> {
+        for name in self.functions.keys() {
+            check_host_name(name)?;
+        }
         if let Some(name) = self
             .limits
             .host_times
@@ -263,6 +308,7 @@ impl Builder {
         Ok(VirtualMachine::with_hosts(
             self.functions,
             self.limits,
+            self.fuel_mode,
             workers,
             self.trace,
             self.logger,

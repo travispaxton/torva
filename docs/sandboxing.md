@@ -14,9 +14,9 @@ which the program cannot catch; other calls on the same VM are unaffected.
 
 | Limit | Python | Rust (`Limits`) |
 |---|---|---|
-| Jumps and calls | `fuel=` | `fuel` |
+| Fuel, below | `fuel=` | `fuel` |
 | Wall-clock seconds | `time=` | `time` |
-| Bytes of registers in use plus strings created | `memory=` | `memory` |
+| Bytes of registers in use and of strings, lists, maps and records held | `memory=` | `memory` |
 | Tasks running at once (more wait to start) | `tasks=` | `tasks` |
 | Fibers running at once, which caps the cores used | `cores=` | `cores` |
 | Seconds a host function may take to reply | `host_time=`, `host_times={name: s}` | `host_time`, `host_times` |
@@ -37,6 +37,39 @@ let vm = VirtualMachine::builder()
     .limits(Limits { fuel: Some(10_000_000), cores: Some(2), ..Limits::default() })
     .build()?;
 ```
+
+The VM's fuel mode sets how guest work spends fuel. Fuel metering is off
+when the fuel limit is unset.
+
+| Python `fuel_mode=` | Rust `Builder::fuel_mode` | What spends one unit |
+|---|---|---|
+| `"instructions"` (default) | `FuelMode::Instructions` | Each instruction, prepaid at block entry |
+| `"control_flow"` | `FuelMode::ControlFlow` | Each taken jump, guest call, task start, host call, or exception caught while executing an instruction |
+
+In instruction mode, entering a block pays for all its instructions up to
+and including the next jump, call, return or throw. A run without enough
+fuel for a block ends before entering it. An error partway through the block
+leaves the full charge in place.
+
+In control-flow mode, a host call or task start pays once even if it has to
+wait. Straight-line instructions and returns can run with zero fuel left.
+Choose the fuel limit in units of the selected mode. Use `memory` and
+`time` to bound resource use within an instruction.
+
+A host function can charge fuel for its own work, so a slow one counts
+against the limit too: `torva.charge(n)` in Python, `caller.charge(n)` in
+Rust. Host charges and VM instructions draw from the same balance across
+all tasks in the run. If the balance cannot cover a charge, the charge
+fails immediately and the run fails with `LimitExceeded`.
+
+Memory counts 16 bytes for each register a call holds, until it returns;
+lists, maps and records in the fiber's heap, 32 bytes each plus 16 for each
+item or field, or 40 for each map entry, growing as items are added; and
+the length of each string the program builds. Values the host passes in or
+returns, strings inside them included, count the same once copied in. A
+fiber counts each tracked string once while it can reach it. The garbage
+collector reclaims unreachable objects and string charges before refusing
+an allocation. What a fiber holds stops counting when it ends.
 
 At the task limit, `task.start` waits for a free slot. If every task is
 waiting for one, directly or through a task it waits on, the call raises

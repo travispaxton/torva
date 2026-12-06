@@ -3,6 +3,7 @@ use std::sync::Arc;
 use torva::{ErrorKind, Exception, Limits, Module, RecordValue, Value, VirtualMachine};
 
 const PROGRAM: &str = r#"
+(version 1)
 (record Point (x float) (y float))
 (import summarize (params list[int]) (returns map[str,int]))
 
@@ -163,7 +164,7 @@ fn loaded(vm: VirtualMachine, module: Module) -> Loaded {
 
 fn vm(limits: Limits) -> Loaded {
     let vm = VirtualMachine::builder()
-        .function("summarize", |args| match args {
+        .function("summarize", |_, args| match args {
             [Value::List(items)] => {
                 let total = items
                     .iter()
@@ -331,7 +332,7 @@ fn formats_round_trip() {
     assert_eq!(Module::from_bytes(&binary).unwrap().to_bytes(), binary);
     let text = program.to_text();
     assert!(
-        text.starts_with("(record Point (x float) (y float))\n"),
+        text.starts_with("(version 1)\n\n(record Point (x float) (y float))\n"),
         "{text}"
     );
     assert!(text.contains("(new_map r4 str int r0 2)"), "{text}");
@@ -347,27 +348,27 @@ fn verifier_rejects_unsound_heap_use() {
     // Through `any`, an append could put a str in a list[int].
     assert!(
         error(
-            "(func f (params any) (returns nil) (registers 2)
+            "(version 1) (func f (params any) (returns nil) (registers 2)
                (load_int r1 1) (append r0 r1) (load_nil r0) (ret r0))"
         )
         .contains("r0 is any, not a list, map or record of known type")
     );
     assert!(
         error(
-            "(func f (params) (returns nil) (registers 2)
+            "(version 1) (func f (params) (returns nil) (registers 2)
                (load_string r0 \"x\") (new_list r1 int r0 1) (load_nil r0) (ret r0))"
         )
         .contains("r0 is str, not int")
     );
     assert!(
         error(
-            "(func f (params map[float,int]) (returns nil) (registers 1) (load_nil r0) (ret r0))"
+            "(version 1) (func f (params map[float,int]) (returns nil) (registers 1) (load_nil r0) (ret r0))"
         )
         .contains("invalid map key")
     );
     assert!(
         error(
-            "(record P (x int))
+            "(version 1) (record P (x int))
              (func f (params P) (returns nil) (registers 2)
                (load_string r1 \"s\") (set_field r0 0 r1) (load_nil r0) (ret r0))"
         )
@@ -382,7 +383,7 @@ fn memory_limit_covers_tasks() {
     // One worker runs the tasks in the order they start, so every unclaimed
     // result is stored before the caller resumes.
     let vm = VirtualMachine::builder()
-        .function("summarize", |_| Ok(Value::Nil))
+        .function("summarize", |_, _| Ok(Value::Nil))
         .limits(Limits {
             memory: Some(1 << 20),
             ..Limits::default()

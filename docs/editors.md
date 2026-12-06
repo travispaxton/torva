@@ -1,6 +1,6 @@
 # Editors
 
-torva can drive an editor for Torva source: completion, errors as you type,
+Torva can drive an editor for its source: completion, errors as you type,
 types and definitions on hover, go-to-definition, coloring for strings passed
 to host functions, and formatting. Each works on source that may be mid-edit,
 and takes the same `host`, `exports`, `records` and `resolve` as `compile`, so
@@ -17,10 +17,12 @@ torva.complete("fn f(p: Point) {\n    p.", 23, records=[Point])
 ```
 
 After a record, it offers its fields; after a list, map or task, its methods;
-after `log.`, `math.` or `task.`, the library's functions. In an import, it
-offers the libraries after `from`, and after `from torva import` or
-`from host import` (or a comma), what they have that isn't imported yet: the
-host's functions come with their signatures. What doesn't parse or compile is
+after `log.`, `math.` or `task.`, the library's functions, and `math`'s
+constants. In an import, it
+offers the libraries after `from`, the host's included, and after
+`from torva import`, `from host import` or a host library's import (or a
+comma), what they have that isn't imported yet: the host's functions come
+with their signatures. What doesn't parse or compile is
 skipped, and the function may not be closed yet. It returns None if there's
 no `.` there, or the value before it can't be typed.
 

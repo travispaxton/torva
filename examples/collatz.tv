@@ -3,7 +3,7 @@
 
 from torva import task
 
-fn steps(n: int) {
+fn steps(n: int) -> int {
     count = 0
     while n > 1 {
         if n % 2 == 0 { n = n / 2 } else { n = 3 * n + 1 }
@@ -12,7 +12,7 @@ fn steps(n: int) {
     return count
 }
 
-fn range(lo: int, hi: int) {
+fn range(lo: int, hi: int) -> int {
     total = 0
     while lo < hi {
         total = total + steps(lo)
@@ -29,6 +29,6 @@ fn total(lo: int, hi: int, depth: int) -> int {
     return a.wait() + b.wait()
 }
 
-fn main(n: int, depth: int) {
+fn main(n: int, depth: int) -> int {
     return total(1, n + 1, depth)
 }

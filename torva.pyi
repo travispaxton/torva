@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Callable, Iterable, Mapping
-from typing import NotRequired, Protocol, Required, TypedDict, overload
+from typing import Literal, NotRequired, Protocol, Required, TypedDict, overload
 
 type Value = int | float | bool | str | None | list[Value] | dict[Value, Value] | Record
 
@@ -104,6 +104,7 @@ class VirtualMachine:
         functions: Mapping[str, Callable[..., object]] | None = None,
         *,
         fuel: int | None = None,
+        fuel_mode: Literal["instructions", "control_flow"] = "instructions",
         time: float | None = None,
         memory: int | None = None,
         tasks: int | None = None,
@@ -122,11 +123,18 @@ class VirtualMachine:
 
         The limits apply to each `run` call together with the tasks it starts;
         exceeding one raises `LimitExceeded`, which the program cannot catch:
-        `fuel` (jumps and calls), `time` (seconds), `memory` (bytes of
-        registers in use plus strings created), `tasks` (running at once; `task.start` waits for a free slot) and
-        `cores` (fibers running at once). `host_time` is how many seconds a
+        `fuel` (units of guest and host work), `time` (seconds), `memory`
+        (bytes of registers in use and of strings, lists, maps and records
+        held), `tasks` (running at once; `task.start` waits for a free slot)
+        and `cores` (fibers running at once). `host_time` is how many seconds a
         host function may take to reply, and `host_times` sets it per function;
         past it, the program gets a `HostError`.
+
+        When `fuel` is set, `fuel_mode="instructions"` prepays instruction
+        counts at block entry. `fuel_mode="control_flow"` charges one unit
+        for a taken jump, guest call, task start, host call, or exception
+        caught while executing an instruction. Host charges use the same
+        balance in either mode.
 
         `logger` gets what programs log, as `str()` shows it, at the level
         they log it:
@@ -177,7 +185,7 @@ class Member(TypedDict):
     """A field's type, a method's or function's signature, `pop() -> int`, or
     what a library is."""
     kind: str
-    """"field", "method", "function", or in an import, "module"; from a
+    """"field", "method", "function", "constant", or in an import, "module"; from a
     string language, what it says."""
 
 class Completion(TypedDict):
@@ -312,6 +320,14 @@ def analyze(
     say where to color them. `host`, `exports`, `records`, `resolve` and
     `checks` are as for `compile`."""
 
+def charge(fuel: int) -> None:
+    """Spends `fuel` of the run's fuel limit on the work of the host function
+    calling it, as it goes: at once, or bit by bit in a long-running one.
+    Raises `LimitExceeded` if the run can't afford it, which fails the run
+    whatever the function returns, or if the run has already failed, so the
+    function can stop. With no fuel limit, the charge has no cost. Raises
+    `RuntimeError` outside a host function a program called."""
+
 def format(source: str) -> str:
     """`source` in the standard layout: four-space indents, one space around
     operators and after commas, `{ x: 1 }` and `f(x)`, at most one blank
@@ -335,7 +351,8 @@ def compile(
     """Compiles Torva source; raises CompileError if it does not compile.
     `host` maps the names of host functions to Python functions whose
     annotations give their types; a signature written in the source must
-    agree. Their parameters' defaults (None, a bool, int, float or str, []
+    agree. A name like "db.query" puts a function in a library, imported
+    with `from db import query`. Their parameters' defaults (None, a bool, int, float or str, []
     or {}) are defaults in Torva too: calls may leave those arguments out.
     `exports` maps the names of functions the program must define to
     Python functions whose annotations give the signatures they must have.
@@ -349,14 +366,16 @@ def compile(
     A generic host function, `def query[T: Record](record: type[T], sql: str)
     -> list[T]`, is called with a record: `query[User]("...")` returns
     `list[User]`, and the Python function gets the `User` class. For a
-    record the source declares, it gets a `Record` subclass torva makes,
+    record the source declares, it gets a `Record` subclass Torva makes,
     whose annotations are the record's fields.
 
     An annotation `T | None` (or `Optional[T]`) is Torva's optional `T?`.
 
-    A host function's parameter annotated `typing.Any` (or `list[Any]`) takes
-    a value of any type; a list literal like `[name, 1]` can be passed to a
-    `list[Any]`.
+    Torva source has no `any` type; `typing.Any` leaves a host type open.
+    A host function's parameter annotated `Any` takes a value of any type,
+    and a list or map literal with mixed values, like `[name, 1]`, can be
+    passed to a `list[Any]` or `dict[K, Any]`. A value the host gives as
+    `Any` can only be passed on: to `str`, to `log`, or to another `Any`.
 
     `checks` maps host function names to functions called once for each call
     of that host function in the source, in source order. Each gets the

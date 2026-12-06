@@ -16,7 +16,7 @@ use crate::program::{MAX_TYPE_DEPTH, Type};
 
 pub const KEYWORDS: &[&str] = &[
     "fn", "if", "else", "while", "return", "true", "false", "nil", "from", "import", "try",
-    "catch", "finally", "throw", "record", "for", "in", "break", "continue",
+    "catch", "finally", "throw", "record", "for", "in", "break", "continue", "as",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,6 +131,26 @@ pub fn wanted_from(tokens: &[Token]) -> Vec<String> {
     wanted
 }
 
+/// An int literal's value: decimal, or hex (`0xff`) or binary (`0b1010`),
+/// which give its 64 bits, so `0xffffffffffffffff` is -1.
+fn int(text: &str) -> std::result::Result<i64, String> {
+    let (digits, radix, kind) = match text.split_at_checked(2) {
+        Some(("0x", digits)) => (digits, 16, "hex"),
+        Some(("0b", digits)) => (digits, 2, "binary"),
+        _ => {
+            return text
+                .parse()
+                .map_err(|_| format!("integer {text} is too large"));
+        }
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return Err(format!("invalid {kind} literal {text}"));
+    }
+    u64::from_str_radix(digits, radix)
+        .map(|bits| bits as i64)
+        .map_err(|_| format!("{kind} literal {text} is more than 64 bits"))
+}
+
 /// The tokens the parser reads, or the first that doesn't lex.
 pub fn tokenize(source: &str) -> Result<Vec<Token>> {
     Ok(lexed(source)?.tokens)
@@ -194,6 +214,14 @@ fn lex_at(source: &str, base: usize, first_line: usize) -> Lexed {
                 });
                 continue;
             }
+            // Hex or binary: the rest of the word, checked when parsed.
+            '0' if matches!(next, Some('x' | 'b')) => {
+                i += 2;
+                while at(i).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    i += 1;
+                }
+                Some(Kind::Int)
+            }
             '0'..='9' => {
                 while at(i).is_some_and(|c| c.is_ascii_digit()) {
                     i += 1;
@@ -205,16 +233,17 @@ fn lex_at(source: &str, base: usize, first_line: usize) -> Lexed {
                     while at(i).is_some_and(|c| c.is_ascii_digit()) {
                         i += 1;
                     }
-                    if matches!(at(i), Some('e' | 'E')) {
-                        let mut j = i + 1;
-                        if matches!(at(j), Some('+' | '-')) {
-                            j += 1;
-                        }
-                        if at(j).is_some_and(|c| c.is_ascii_digit()) {
-                            i = j;
-                            while at(i).is_some_and(|c| c.is_ascii_digit()) {
-                                i += 1;
-                            }
+                }
+                if matches!(at(i), Some('e' | 'E')) {
+                    let mut j = i + 1;
+                    if matches!(at(j), Some('+' | '-')) {
+                        j += 1;
+                    }
+                    if at(j).is_some_and(|c| c.is_ascii_digit()) {
+                        kind = Kind::Float;
+                        i = j;
+                        while at(i).is_some_and(|c| c.is_ascii_digit()) {
+                            i += 1;
                         }
                     }
                 }
@@ -258,11 +287,17 @@ fn lex_at(source: &str, base: usize, first_line: usize) -> Lexed {
             }
             _ => {
                 let pair: String = [c, next.unwrap_or(' ')].iter().collect();
+                let triple: String = [c, next.unwrap_or(' '), at(i + 2).unwrap_or(' ')]
+                    .iter()
+                    .collect();
                 i += 1;
-                if TWO_CHAR_OPS.contains(&pair.as_str()) {
+                if THREE_CHAR_OPS.contains(&triple.as_str()) {
+                    i += 2;
+                    Some(Kind::Op)
+                } else if TWO_CHAR_OPS.contains(&pair.as_str()) {
                     i += 1;
                     Some(Kind::Op)
-                } else if "-+*/%<>!=(){},;.:[]?".contains(c) {
+                } else if "-+*/%<>!=(){},;.:[]?&|^~".contains(c) {
                     Some(Kind::Op)
                 } else {
                     let span = Span {
@@ -607,6 +642,10 @@ pub struct Imported {
     pub span: Span,
     /// The declared signature, if any: `from host import f(x: int) -> int`.
     pub signature: Option<(Vec<Param>, Type)>,
+    /// The name the program knows it by, and where that is: `find` for
+    /// `from search import query as find`, or else its name.
+    pub local: String,
+    pub local_span: Span,
 }
 
 pub struct Import {
@@ -630,19 +669,29 @@ pub struct Source {
     pub instances: Vec<(String, String, usize)>,
 }
 
+/// Operators of three characters.
+const THREE_CHAR_OPS: &[&str] = &["<<=", ">>="];
+
 /// Operators of two characters; the rest are one.
 const TWO_CHAR_OPS: &[&str] = &[
-    "==", "!=", "<=", ">=", "&&", "||", "->", "+=", "-=", "*=", "/=", "%=", "??",
+    "==", "!=", "<=", ">=", "&&", "||", "->", "+=", "-=", "*=", "/=", "%=", "??", "<<", ">>", "&=",
+    "|=", "^=",
 ];
 
 /// `x += e` and the like: each is `x = x + e`, with the target evaluated once.
-pub const COMPOUND: &[&str] = &["+=", "-=", "*=", "/=", "%="];
+pub const COMPOUND: &[&str] = &["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
 
+/// From loosest to tightest. The bitwise operators bind tighter than
+/// comparison, so `x & 1 == 0` is `(x & 1) == 0`.
 const BINARY: &[&[&str]] = &[
     &["??"],
     &["||"],
     &["&&"],
     &["==", "!=", "<", "<=", ">", ">="],
+    &["|"],
+    &["^"],
+    &["&"],
+    &["<<", ">>"],
     &["+", "-"],
     &["*", "/", "%"],
 ];
@@ -1024,7 +1073,8 @@ impl Parser {
     }
 
     /// `from LIBRARY import ITEM, ITEM...`, where a host function's item may
-    /// declare its signature: `NAME(PARAM: TYPE, ...) [-> TYPE]`.
+    /// declare its signature and rename it:
+    /// `NAME(PARAM: TYPE, ...) [-> TYPE] [as LOCAL]`.
     fn import(&mut self) -> Result<Import> {
         let checkpoint = self.checkpoint();
         let line = self.expect("from")?.line;
@@ -1058,11 +1108,20 @@ impl Parser {
             }
             signature = Some((params, ret));
         }
+        let (mut local, mut local_span) = (name.clone(), span);
+        if self.at("as") {
+            self.advance();
+            let alias = self.name()?;
+            local_span = alias.span();
+            local = alias.text;
+        }
         self.wrap(checkpoint, SyntaxKind::ImportItem);
         Ok(Imported {
             name,
             span,
             signature,
+            local,
+            local_span,
         })
     }
 
@@ -1264,7 +1323,7 @@ impl Parser {
         let token = |i: usize| self.tokens.get(start + i);
         let text = |i: usize| token(i).map_or("", |t| t.text.as_str());
         let is_name = |i: usize| token(i).is_some_and(|t| t.kind == Kind::Name);
-        if is_name(0) && matches!(text(1), "=" | ":" | "+=" | "-=" | "*=" | "/=" | "%=") {
+        if is_name(0) && (matches!(text(1), "=" | ":") || COMPOUND.contains(&text(1))) {
             return vec![text(0).to_string()];
         }
         if text(0) == "for" && token(0).is_some_and(|t| t.kind == Kind::Keyword) {
@@ -1336,10 +1395,8 @@ impl Parser {
         }
         if token.kind == Kind::Name
             && self.peek(1).kind == Kind::Op
-            && matches!(
-                self.peek(1).text.as_str(),
-                "=" | ":" | "+=" | "-=" | "*=" | "/=" | "%="
-            )
+            && (matches!(self.peek(1).text.as_str(), "=" | ":")
+                || COMPOUND.contains(&self.peek(1).text.as_str()))
         {
             return self.assignment();
         }
@@ -1614,7 +1671,7 @@ impl Parser {
     fn unary_at(&mut self) -> Result<Expr> {
         let start = self.peek(0).offset;
         let checkpoint = self.checkpoint();
-        if self.at("-") || self.at("!") {
+        if self.at("-") || self.at("!") || self.at("~") {
             let token = self.advance();
             let operand = self.unary()?;
             self.wrap(checkpoint, SyntaxKind::UnaryExpr);
@@ -1717,11 +1774,7 @@ impl Parser {
         let (line, text) = (token.line, token.text.as_str());
         let span = self.span(line, token.offset);
         Ok(match token.kind {
-            Kind::Int => Expr::Int(
-                text.parse()
-                    .map_err(|_| error(span, format!("integer {text} is too large")))?,
-                span,
-            ),
+            Kind::Int => Expr::Int(int(text).map_err(|e| error(span, e))?, span),
             Kind::Float => Expr::Float(
                 text.parse().map_err(|_| error(span, "invalid float"))?,
                 span,

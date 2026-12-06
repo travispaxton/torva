@@ -12,8 +12,8 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple, PyType};
 
-use crate::limits::Limits;
-use crate::program::{RecordDef, Type};
+use crate::limits::{FuelMode, Limits};
+use crate::program::{RecordDef, Type, check_host_name};
 use crate::value::{ErrorKind, RecordValue, Value};
 use crate::{fiber, scheduler, vm};
 
@@ -124,7 +124,7 @@ impl PyVirtualMachine {
     /// instruction the VM runs, at DEBUG level.
     #[pyo3(signature = (
         workers = None, functions = None, *,
-        fuel = None, time = None, memory = None, tasks = None, cores = None,
+        fuel = None, fuel_mode = "instructions", time = None, memory = None, tasks = None, cores = None,
         host_time = None, host_times = None, logger = None, trace = false,
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -133,6 +133,7 @@ impl PyVirtualMachine {
         workers: Option<usize>,
         functions: Option<&Bound<'_, PyDict>>,
         fuel: Option<u64>,
+        fuel_mode: &str,
         time: Option<f64>,
         memory: Option<usize>,
         tasks: Option<usize>,
@@ -145,6 +146,15 @@ impl PyVirtualMachine {
         if trace && logger.is_none() {
             return Err(PyValueError::new_err("trace needs a logger to trace to"));
         }
+        let fuel_mode = match fuel_mode {
+            "instructions" => FuelMode::Instructions,
+            "control_flow" => FuelMode::ControlFlow,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "fuel_mode must be 'instructions' or 'control_flow'",
+                ));
+            }
+        };
         let seconds = |s: Option<f64>| {
             s.map(Duration::try_from_secs_f64)
                 .transpose()
@@ -179,6 +189,7 @@ impl PyVirtualMachine {
         let mut hosts: HashMap<String, scheduler::Host> = HashMap::new();
         for (name, function) in functions.into_iter().flat_map(|f| f.iter()) {
             let name: String = name.extract()?;
+            check_host_name(&name).map_err(PyValueError::new_err)?;
             let is_async = is_coroutine.call1((&function,))?.is_truthy()?;
             let generic = function
                 .getattr("__type_params__")
@@ -188,14 +199,14 @@ impl PyVirtualMachine {
             let named = takes_named(&function)?;
             let function = Arc::new(function.unbind());
             let to_python = to_python.clone();
-            let host: scheduler::Host = Box::new(move |args, context, reply| {
+            let host: scheduler::Host = Box::new(move |args, reply| {
                 let call = HostCall {
                     function: function.clone(),
                     is_async,
                     generic,
                     named,
                     args,
-                    context: context.cloned(),
+                    context: reply.caller().context.clone(),
                     reply,
                 };
                 let _ = to_python.send(ToPython::Call(call));
@@ -220,7 +231,7 @@ impl PyVirtualMachine {
                 as scheduler::Logger
         });
         Ok(PyVirtualMachine {
-            core: vm::VirtualMachine::with_hosts(hosts, limits, workers, tracer, logger),
+            core: vm::VirtualMachine::with_hosts(hosts, limits, fuel_mode, workers, tracer, logger),
             to_python,
             closing,
         })
@@ -449,6 +460,7 @@ fn start_call(py: Python<'_>, dispatch: &Py<PyAny>, call: HostCall) {
         })
         .collect::<PyResult<Vec<_>>>()
         .and_then(|args| PyTuple::new(py, args));
+    let caller = Caller(call.reply.caller().clone());
     let reply = Reply {
         reply: Mutex::new(Some(call.reply)),
     };
@@ -457,7 +469,15 @@ fn start_call(py: Python<'_>, dispatch: &Py<PyAny>, call: HostCall) {
             event_loop.call_method1(
                 py,
                 "call_soon_threadsafe",
-                (dispatch, &function, args, call.is_async, &reply, vars),
+                (
+                    dispatch,
+                    &function,
+                    args,
+                    call.is_async,
+                    &reply,
+                    vars,
+                    caller,
+                ),
             )
         });
         if let Err(error) = &result {
@@ -469,11 +489,42 @@ fn start_call(py: Python<'_>, dispatch: &Py<PyAny>, call: HostCall) {
     drop(scheduled);
 }
 
+/// The run a Python host function was called from, for `charge`.
+#[pyclass(frozen)]
+struct Caller(scheduler::Caller);
+
+/// The `Caller` of the host call running, in its `contextvars`.
+static CALLER: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+
+fn caller_var(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+    CALLER
+        .get_or_try_init(py, || {
+            let var = py.import("contextvars")?.getattr("ContextVar")?;
+            Ok::<_, PyErr>(var.call1(("torva_caller",))?.unbind())
+        })
+        .map(|var| var.bind(py))
+}
+
+/// Spends `fuel` of the run's fuel limit on a host function's work, as it
+/// goes; see `torva.pyi`.
+#[pyfunction]
+fn charge(py: Python<'_>, fuel: u64) -> PyResult<()> {
+    let caller = caller_var(py)?.call_method1("get", (py.None(),))?;
+    let Ok(caller) = caller.cast::<Caller>() else {
+        return Err(PyRuntimeError::new_err(
+            "torva.charge is for host functions a program calls",
+        ));
+    };
+    caller.get().0.charge(fuel).map_err(LimitExceeded::new_err)
+}
+
 /// Runs on the event loop: starts a Python function, awaiting it if it is
 /// `async def` and otherwise running it in the loop's default thread pool.
 /// It runs in a copy of `vars`, the `contextvars` of the `run` call that led
-/// to it; a copy, since calls of one run may be running at once.
+/// to it; a copy, since calls of one run may be running at once. The copy
+/// holds its `caller`, for `charge`.
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     py: Python<'_>,
     function: &Bound<'_, PyAny>,
@@ -481,9 +532,11 @@ fn dispatch(
     is_async: bool,
     reply: &Bound<'_, Reply>,
     vars: &Bound<'_, PyAny>,
+    caller: Bound<'_, Caller>,
 ) -> PyResult<()> {
     let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
     let vars = vars.call_method0("copy")?;
+    vars.call_method1("run", (caller_var(py)?.getattr("set")?, caller))?;
     let mut call = vec![function.clone()];
     call.extend(args.iter());
     let started = if is_async {
@@ -749,6 +802,9 @@ fn compile(
     let mut found = HostRecords::default();
     found.add_all(records)?;
     let hosts = signatures(py, host, &mut found)?;
+    for name in hosts.keys() {
+        check_host_name(name).map_err(PyValueError::new_err)?;
+    }
     let exports = signatures(py, exports, &mut found)?;
     let checks: HashMap<String, Py<PyAny>> = match checks {
         Some(checks) => checks.extract()?,
@@ -883,6 +939,9 @@ fn for_editor<'py>(
     let mut found = HostRecords::default();
     found.add_all(records)?;
     let hosts = signatures(py, host, &mut found)?;
+    for name in hosts.keys() {
+        check_host_name(name).map_err(PyValueError::new_err)?;
+    }
     signatures(py, exports, &mut found)?;
     if let Some(resolve) = resolve
         && let Ok(wanted) = crate::compiler::wanted_records(source)
@@ -1840,7 +1899,7 @@ mod torva {
     #[pymodule_export]
     use super::{PyArg, PyFunction, PyTorvaModule, PyVirtualMachine};
     #[pymodule_export]
-    use super::{analyze, compile, complete, format, optional};
+    use super::{analyze, charge, compile, complete, format, optional};
 
     #[pymodule_init]
     fn init(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {

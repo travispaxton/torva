@@ -5,15 +5,23 @@ use std::sync::Arc;
 
 use crate::fiber::{Fiber, Frame, Task};
 use crate::heap::{Key, Object, Unexportable};
-use crate::limits::{REGISTER, Slice};
+use crate::limits::{FuelMode, REGISTER};
 use crate::program::{Arg, Function, Op, RecordDef};
 use crate::scheduler::{Awaited, Ctx};
 use crate::value::{ErrorKind, Exception, Value};
 use indexmap::IndexMap;
 
-/// Jumps and calls a fiber may take before yielding its worker.
-const BUDGET: u32 = 4_000;
+/// Fuel a worker reserves from the run's pool at a time.
+const RESERVE: u32 = 40_000;
+/// Jumps and calls taken, and errors caught, by a fiber before it yields its
+/// worker. Counting these instead of instructions keeps the instruction loop
+/// free of a counter, which would cost a register.
+const TICKS: u32 = 4_000;
 const MAX_FRAMES: usize = 10_000;
+
+const OFF: u8 = 0;
+const INSTRUCTIONS: u8 = 1;
+const CONTROL_FLOW: u8 = 2;
 
 pub enum Exit {
     Yield,
@@ -24,33 +32,21 @@ pub enum Exit {
     Error(Exception),
 }
 
-/// Runs `fiber` for one slice, charging the jumps and calls it took to its fuel.
+/// Runs `fiber` for one slice using the VM's trace and fuel settings.
 pub fn run(fiber: &mut Fiber, ctx: &Ctx) -> Exit {
-    let budget = fiber.budget.clone();
-    let slice = match budget
-        .as_ref()
-        .map_or(Slice::Run(BUDGET), |b| b.reserve(BUDGET))
-    {
-        Slice::Run(n) => n,
-        Slice::Wait => return Exit::Yield,
-        // `execute` fails the fiber when its slice is empty.
-        Slice::Spent => 0,
-    };
-    let mut left = slice;
-    let exit = if ctx.shared.trace.is_some() {
-        execute::<true>(fiber, ctx, &mut left)
-    } else {
-        execute::<false>(fiber, ctx, &mut left)
-    };
-    if let Some(budget) = budget {
-        budget.settle(slice, slice - left);
+    match (ctx.shared.trace.is_some(), ctx.shared.fuel_mode) {
+        (false, None) => execute::<false, OFF>(fiber, ctx),
+        (false, Some(FuelMode::Instructions)) => execute::<false, INSTRUCTIONS>(fiber, ctx),
+        (false, Some(FuelMode::ControlFlow)) => execute::<false, CONTROL_FLOW>(fiber, ctx),
+        (true, None) => execute::<true, OFF>(fiber, ctx),
+        (true, Some(FuelMode::Instructions)) => execute::<true, INSTRUCTIONS>(fiber, ctx),
+        (true, Some(FuelMode::ControlFlow)) => execute::<true, CONTROL_FLOW>(fiber, ctx),
     }
-    exit
 }
 
-/// With `TRACE`, reports each instruction to the VM's tracer before running
-/// it; the copy without it has no tracing code.
-fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> Exit {
+/// Specializes the instruction loop for tracing and fuel so the usual path
+/// with both disabled needs neither check inside the loop.
+fn execute<const TRACE: bool, const MODE: u8>(fiber: &mut Fiber, ctx: &Ctx) -> Exit {
     // Held here, not borrowed from `fiber`, which the loop changes.
     let loaded = fiber.program.clone();
     let module = &loaded.module;
@@ -58,23 +54,23 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
     let strings = &module.strings;
     let mut frame = *fiber.frames.last().expect("a runnable fiber has a frame");
     let mut code: &[Op] = &functions[frame.func as usize].code;
-    // A local, not `left`, so it stays in a register through the hot loop.
-    let mut budget = *left;
+    let mut costs: &[u32] = if MODE == INSTRUCTIONS {
+        &loaded.costs[frame.func as usize]
+    } else {
+        &[]
+    };
+    let mut ticks = TICKS;
     // The current frame's registers. Refreshed by `sync!` whenever the frame
     // changes or the registers move, so `reg!` needn't go through `fiber`.
     let mut window: *mut Value = fiber.regs[frame.base as usize..].as_mut_ptr();
     macro_rules! sync {
         () => {
             code = &functions[frame.func as usize].code;
+            if MODE == INSTRUCTIONS {
+                costs = &loaded.costs[frame.func as usize];
+            }
             window = fiber.regs[frame.base as usize..].as_mut_ptr();
         };
-    }
-
-    macro_rules! leave {
-        ($exit:expr) => {{
-            *left = budget;
-            return $exit;
-        }};
     }
 
     macro_rules! reg {
@@ -93,8 +89,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
         };
     }
     /// Raises `exception` as if thrown by instruction `at` of the current
-    /// frame. Reaching a handler counts as a jump, so a loop that keeps
-    /// catching still spends fuel and yields.
+    /// frame and continues at the handler if there is one.
     macro_rules! throw {
         ($at:expr, $exception:expr) => {{
             let exception = $exception;
@@ -102,13 +97,16 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 Ok(handler) => {
                     frame = handler;
                     sync!();
-                    budget -= 1;
-                    if budget == 0 {
-                        leave!(Exit::Yield)
+                    pay!();
+                    pay_event!(frame.pc);
+                    // A loop that only throws and catches still yields.
+                    ticks -= 1;
+                    if ticks == 0 {
+                        suspend!(Exit::Yield)
                     }
                     continue;
                 }
-                Err(exception) => leave!(Exit::Error(exception)),
+                Err(exception) => return Exit::Error(exception),
             }
         }};
     }
@@ -128,13 +126,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
     /// Ends the fiber with `LimitExceeded` or `Deadlock`, which no handler
     /// catches.
     macro_rules! limit {
-        ($at:expr) => {{
-            leave!(Exit::Error(limit_error(
-                fiber,
-                &functions[frame.func as usize],
-                $at
-            )))
-        }};
+        ($at:expr) => {{ return Exit::Error(limit_error(fiber, &functions[frame.func as usize], $at)) }};
     }
     macro_rules! allocate {
         ($bytes:expr) => {
@@ -145,12 +137,19 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             }
         };
     }
-    /// Collects garbage when the heap has grown enough. Only at the start of
-    /// an instruction, so every live object is reachable from a register.
+    macro_rules! collect {
+        () => {
+            fiber
+                .heap
+                .collect(&fiber.regs, fiber.caught.as_ref().map(|e| &e.value))
+        };
+    }
+    /// Collects garbage when the heap has grown enough, before an
+    /// instruction can create values that are still outside its roots.
     macro_rules! collect_if_due {
         () => {
             if fiber.heap.due() {
-                let freed = fiber.heap.collect(&fiber.regs);
+                let freed = collect!();
                 if let Some(b) = &fiber.budget {
                     b.release(freed);
                 }
@@ -161,17 +160,35 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
     /// collection first; only memory still in use counts against it.
     macro_rules! charge {
         ($bytes:expr) => {{
-            let bytes = $bytes;
+            let mut bytes = $bytes;
             if let Some(b) = &fiber.budget {
                 if !b.fits(bytes) {
-                    let freed = fiber.heap.collect(&fiber.regs);
-                    b.release(freed);
+                    let freed = collect!();
+                    // Collection can also free some of the growth that has
+                    // yet to be charged, so account for the net change.
+                    if freed > bytes {
+                        b.release(freed - bytes);
+                    }
+                    bytes = bytes.saturating_sub(freed);
                 }
                 if !b.allocate(bytes) {
                     limit!(frame.pc - 1)
                 }
             }
         }};
+    }
+    /// Counts a string the instruction made in `dst` until it is freed.
+    macro_rules! string {
+        ($dst:expr) => {
+            if fiber.heap.counts_strings
+                && let Value::Str(s) = &reg!($dst)
+            {
+                let s = s.clone();
+                let bytes = fiber.heap.string(&s);
+                charge!(bytes);
+                collect_if_due!();
+            }
+        };
     }
     macro_rules! release {
         ($bytes:expr) => {
@@ -379,32 +396,44 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 .frames
                 .last_mut()
                 .expect("a runnable fiber has a frame") = frame;
-            leave!($exit);
+            return $exit;
         }};
     }
+    /// Counts a jump or call toward yielding, checking for an interrupt or
+    /// exceeded limit when it does.
     macro_rules! tick {
         () => {
-            budget -= 1;
-            if budget == 0 {
+            pay!();
+            pay_event!(frame.pc);
+            ticks -= 1;
+            if ticks == 0 {
                 interrupt_point!(frame.pc);
                 suspend!(Exit::Yield)
             }
         };
     }
 
-    if budget == 0
-        || fiber
-            .budget
-            .as_ref()
-            .is_some_and(|b| b.exceeded().is_some())
+    /// Jumps to `target` if `taken`, else goes on to the next block.
+    macro_rules! branch {
+        ($taken:expr, $target:expr) => {
+            if $taken {
+                frame.pc = $target;
+                tick!();
+            } else {
+                pay!();
+            }
+        };
+    }
+
+    if fiber
+        .budget
+        .as_ref()
+        .is_some_and(|b| b.exceeded().is_some())
     {
-        if let Some(b) = &fiber.budget {
-            b.exceed("fuel");
-        }
         limit!(frame.pc);
     }
-    // Each slice starts by checking for an interrupt, as a jump does, so a
-    // fiber that only ever yields from handlers still receives it.
+    // Check before resuming an instruction, including a parked host call.
+    let mut caught = false;
     if !fiber.signaled && ctx.shared.interrupted() {
         fiber.signaled = true;
         let (kind, what) = if fiber.is_task() {
@@ -425,9 +454,53 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 frame = handler;
                 sync!();
                 fiber.rerun = false;
+                fiber.entered = false;
+                if MODE == CONTROL_FLOW {
+                    fiber.task_start_paid = false;
+                }
+                caught = true;
             }
-            Err(exception) => leave!(Exit::Error(exception)),
+            Err(exception) => return Exit::Error(exception),
         }
+    }
+    let budget = if MODE != OFF {
+        fiber.budget.clone()
+    } else {
+        None
+    };
+    let fuel = budget
+        .as_ref()
+        .and_then(|budget| budget.fuel_slice(RESERVE));
+    macro_rules! charge_fuel {
+        ($units:expr, $at:expr) => {
+            if let Some(fuel) = &fuel
+                && !fuel.charge($units)
+            {
+                limit!($at)
+            }
+        };
+    }
+    /// Prepays the instructions in the block the fiber is entering.
+    macro_rules! pay {
+        () => {
+            if MODE == INSTRUCTIONS {
+                charge_fuel!(u64::from(costs[frame.pc as usize]), frame.pc);
+            }
+        };
+    }
+    macro_rules! pay_event {
+        ($at:expr) => {
+            if MODE == CONTROL_FLOW {
+                charge_fuel!(1, $at);
+            }
+        };
+    }
+    if MODE == INSTRUCTIONS && !fiber.entered {
+        fiber.entered = true;
+        pay!();
+    }
+    if caught {
+        pay_event!(frame.pc);
     }
 
     loop {
@@ -457,9 +530,7 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             Op::Move { dst, src } => reg!(dst) = reg!(src).clone(),
             Op::Add { dst, a, b } => {
                 store!(dst, reg!(a).add(&reg!(b)));
-                if let Value::Str(s) = &reg!(dst) {
-                    allocate!(s.len());
-                }
+                string!(dst);
             }
             Op::Sub { dst, a, b } => store!(dst, reg!(a).sub(&reg!(b))),
             Op::Mul { dst, a, b } => store!(dst, reg!(a).mul(&reg!(b))),
@@ -472,12 +543,14 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             Op::ToInt { dst, src } => store!(dst, reg!(src).to_int()),
             Op::ToFloat { dst, src } => store!(dst, reg!(src).to_float()),
             Op::ToStr { dst, src } => {
-                reg!(dst) = match reg!(src) {
-                    Value::Ref(_) => Value::Str(Arc::new(export!(&reg!(src)).to_string())),
-                    ref v => v.to_str(),
-                };
-                if let Value::Str(s) = &reg!(dst) {
-                    allocate!(s.len());
+                if !matches!(reg!(src), Value::Str(_)) {
+                    reg!(dst) = match reg!(src) {
+                        Value::Ref(_) => Value::Str(Arc::new(export!(&reg!(src)).to_string())),
+                        ref v => v.to_str(),
+                    };
+                    string!(dst);
+                } else {
+                    reg!(dst) = reg!(src).clone();
                 }
             }
             Op::Length { dst, src } => match reg!(src) {
@@ -701,6 +774,30 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             Op::GtIntConst { dst, a, value } => put!(dst, Value::Bool(int!(a) > value)),
             Op::EqIntConst { dst, a, value } => put!(dst, Value::Bool(int!(a) == value)),
             Op::NeIntConst { dst, a, value } => put!(dst, Value::Bool(int!(a) != value)),
+            Op::AndInt { dst, a, b } => put!(dst, Value::Int(int!(a) & int!(b))),
+            Op::OrInt { dst, a, b } => put!(dst, Value::Int(int!(a) | int!(b))),
+            Op::XorInt { dst, a, b } => put!(dst, Value::Int(int!(a) ^ int!(b))),
+            Op::NotInt { dst, src } => put!(dst, Value::Int(!int!(src))),
+            Op::ShlInt { dst, a, b } => {
+                let count = int!(b);
+                if count < 0 {
+                    fail!(ValueError, "negative shift count");
+                }
+                put!(dst, Value::Int(shl(int!(a), count)))
+            }
+            Op::ShrInt { dst, a, b } => {
+                let count = int!(b);
+                if count < 0 {
+                    fail!(ValueError, "negative shift count");
+                }
+                put!(dst, Value::Int(shr(int!(a), count)))
+            }
+            Op::AndIntConst { dst, a, value } => put!(dst, Value::Int(int!(a) & value)),
+            Op::OrIntConst { dst, a, value } => put!(dst, Value::Int(int!(a) | value)),
+            Op::XorIntConst { dst, a, value } => put!(dst, Value::Int(int!(a) ^ value)),
+            // Loading rejects a negative constant count.
+            Op::ShlIntConst { dst, a, value } => put!(dst, Value::Int(shl(int!(a), value))),
+            Op::ShrIntConst { dst, a, value } => put!(dst, Value::Int(shr(int!(a), value))),
             Op::AddFloat { dst, a, b } => put!(dst, Value::Float(float!(a) + float!(b))),
             Op::SubFloat { dst, a, b } => put!(dst, Value::Float(float!(a) - float!(b))),
             Op::MulFloat { dst, a, b } => put!(dst, Value::Float(float!(a) * float!(b))),
@@ -718,6 +815,8 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
             }
             Op::NegFloat { dst, src } => put!(dst, Value::Float(-float!(src))),
             Op::RoundFloat { dst, src } => put!(dst, Value::Float(float!(src).round())),
+            Op::FloorFloat { dst, src } => put!(dst, Value::Float(float!(src).floor())),
+            Op::CeilFloat { dst, src } => put!(dst, Value::Float(float!(src).ceil())),
             Op::LtFloat { dst, a, b } => put!(dst, Value::Bool(float!(a) < float!(b))),
             Op::EqFloat { dst, a, b } => put!(dst, Value::Bool(float!(a) == float!(b))),
             Op::NeFloat { dst, a, b } => put!(dst, Value::Bool(float!(a) != float!(b))),
@@ -725,18 +824,18 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 frame.pc = target;
                 tick!();
             }
-            Op::JumpIf { cond, target } => {
-                if boolean!(cond) {
-                    frame.pc = target;
-                    tick!();
-                }
-            }
-            Op::JumpUnless { cond, target } => {
-                if !boolean!(cond) {
-                    frame.pc = target;
-                    tick!();
-                }
-            }
+            Op::JumpIf { cond, target } => branch!(boolean!(cond), target),
+            Op::JumpUnless { cond, target } => branch!(!boolean!(cond), target),
+            Op::JumpLtInt { a, b, target } => branch!(int!(a) < int!(b), target),
+            Op::JumpGeInt { a, b, target } => branch!(int!(a) >= int!(b), target),
+            Op::JumpEqInt { a, b, target } => branch!(int!(a) == int!(b), target),
+            Op::JumpNeInt { a, b, target } => branch!(int!(a) != int!(b), target),
+            Op::JumpLtIntConst { a, value, target } => branch!(int!(a) < value, target),
+            Op::JumpLeIntConst { a, value, target } => branch!(int!(a) <= value, target),
+            Op::JumpGtIntConst { a, value, target } => branch!(int!(a) > value, target),
+            Op::JumpGeIntConst { a, value, target } => branch!(int!(a) >= value, target),
+            Op::JumpEqIntConst { a, value, target } => branch!(int!(a) == value, target),
+            Op::JumpNeIntConst { a, value, target } => branch!(int!(a) != value, target),
             Op::Call {
                 dst,
                 func,
@@ -753,12 +852,15 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 let callee = &functions[func as usize];
                 let base = fiber.regs.len();
                 let args = frame.base as usize + usize::from(first);
+                // Grown once, then the arguments copied into place.
                 fiber
                     .regs
-                    .extend_from_within(args..args + usize::from(argc));
-                fiber
-                    .regs
-                    .resize(base + usize::from(callee.registers), Value::Nil);
+                    .resize_with(base + usize::from(callee.registers), || Value::Nil);
+                for i in 0..usize::from(argc) {
+                    let arg = fiber.regs[args + i].clone();
+                    // A nil owns nothing, so forgetting it leaks nothing.
+                    mem::forget(mem::replace(&mut fiber.regs[base + i], arg));
+                }
                 allocate!(usize::from(callee.registers) * REGISTER);
                 frame = Frame {
                     func,
@@ -776,17 +878,20 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 fiber.frames.pop();
                 shrink(fiber, frame.base as usize);
                 match fiber.frames.last() {
-                    None => leave!(ended(
-                        fiber,
-                        &module.records,
-                        &functions[frame.func as usize],
-                        frame.pc - 1,
-                        &value
-                    )),
+                    None => {
+                        return ended(
+                            fiber,
+                            &module.records,
+                            &functions[frame.func as usize],
+                            frame.pc - 1,
+                            &value,
+                        );
+                    }
                     Some(caller) => frame = *caller,
                 }
                 sync!();
-                reg!(ret) = value;
+                put!(ret, value);
+                pay!();
             }
             Op::Async {
                 dst,
@@ -794,6 +899,9 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 first,
                 argc,
             } => {
+                if MODE == CONTROL_FLOW && !mem::take(&mut fiber.task_start_paid) {
+                    charge_fuel!(1, frame.pc - 1);
+                }
                 let start = frame.base as usize + usize::from(first);
                 let args = export_all!(start, argc);
                 let Some(id) = ctx.start(
@@ -805,6 +913,9 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                     &fiber.run,
                 ) else {
                     // Every task slot is in use: wait for one, then try again.
+                    if MODE == CONTROL_FLOW {
+                        fiber.task_start_paid = true;
+                    }
                     frame.pc -= 1;
                     fiber.rerun = true;
                     suspend!(Exit::TaskSlot)
@@ -851,9 +962,16 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                 // The fiber runs this instruction again once the call is answered
                 // (or the VM is interrupted), finding its pending call.
                 let Some((id, task)) = fiber.host_call.take() else {
+                    pay_event!(frame.pc - 1);
                     let start = frame.base as usize + usize::from(first);
                     let args = export_all!(start, argc);
-                    let (id, task) = ctx.call_host(&loaded, host, args, fiber.context.as_ref());
+                    let (id, task) = ctx.call_host(
+                        &loaded,
+                        host,
+                        args,
+                        fiber.context.as_ref(),
+                        fiber.budget.as_ref(),
+                    );
                     fiber.host_call = Some((id, task.clone()));
                     frame.pc -= 1;
                     fiber.rerun = true;
@@ -865,9 +983,6 @@ fn execute<const TRACE: bool>(fiber: &mut Fiber, ctx: &Ctx, left: &mut u32) -> E
                         ctx.forget(id);
                         collect_if_due!();
                         import!(dst, value);
-                        if let Value::Str(s) = &reg!(dst) {
-                            allocate!(s.len());
-                        }
                     }
                     Some(Err(error)) => {
                         ctx.forget(id);
@@ -939,7 +1054,14 @@ fn ended(
 ) -> Exit {
     let room = fiber.budget.as_ref().and_then(|b| b.room());
     match fiber.heap.export(value, records, room) {
-        Ok(result) => Exit::Done(result),
+        Ok(result) => {
+            if let Some(budget) = &fiber.budget
+                && budget.exceeded().is_some()
+            {
+                return Exit::Error(budget.failure(&function.location(at)));
+            }
+            Exit::Done(result)
+        }
         Err(Unexportable::TooLarge(bytes)) => {
             if let Some(b) = &fiber.budget {
                 b.exceed_memory(bytes);
@@ -1041,7 +1163,16 @@ fn shrink(fiber: &mut Fiber, len: usize) {
     if let Some(budget) = &fiber.budget {
         budget.release((fiber.regs.len() - len) * REGISTER);
     }
-    fiber.regs.truncate(len);
+    // Dropping only what owns something: a register is usually a scalar,
+    // and dropping each one is most of what returning costs.
+    for value in &mut fiber.regs[len..] {
+        if !value.is_scalar() {
+            drop(mem::take(value));
+        }
+    }
+    // SAFETY: every value past `len` is now a scalar, which owns nothing, so
+    // not dropping them leaks nothing.
+    unsafe { fiber.regs.set_len(len) }
 }
 
 /// Finds the innermost handler for instruction `at` of `frame`, popping frames
@@ -1088,4 +1219,14 @@ fn unwind(
             }
         }
     }
+}
+
+/// `a << count` for a count of 0 or more, with bits shifted out lost.
+fn shl(a: i64, count: i64) -> i64 {
+    if count < 64 { a << count } else { 0 }
+}
+
+/// `a >> count` for a count of 0 or more, keeping the sign.
+fn shr(a: i64, count: i64) -> i64 {
+    a >> count.min(63)
 }

@@ -237,6 +237,57 @@ ops! {
     // `src` as type `result`, which it must be unless it's nil: `T?` to `T`.
     // Throws a TypeError for nil.
     72 "unwrap" Unwrap { dst: Reg, src: Reg, result: Type }
+    // Bitwise int instructions. Shifts are bit operations, never overflowing:
+    // a count of 64 or more shifts every bit out, and a negative count throws
+    // a ValueError.
+    73 "and_int" AndInt { dst: Reg, a: Reg, b: Reg }
+    74 "or_int" OrInt { dst: Reg, a: Reg, b: Reg }
+    75 "xor_int" XorInt { dst: Reg, a: Reg, b: Reg }
+    76 "shl_int" ShlInt { dst: Reg, a: Reg, b: Reg }
+    77 "shr_int" ShrInt { dst: Reg, a: Reg, b: Reg }
+    78 "not_int" NotInt { dst: Reg, src: Reg }
+    79 "and_int_const" AndIntConst { dst: Reg, a: Reg, value: Int }
+    80 "or_int_const" OrIntConst { dst: Reg, a: Reg, value: Int }
+    81 "xor_int_const" XorIntConst { dst: Reg, a: Reg, value: Int }
+    82 "shl_int_const" ShlIntConst { dst: Reg, a: Reg, value: Int }
+    83 "shr_int_const" ShrIntConst { dst: Reg, a: Reg, value: Int }
+    // Rounds a float down or up to a whole float.
+    84 "floor_float" FloorFloat { dst: Reg, src: Reg }
+    85 "ceil_float" CeilFloat { dst: Reg, src: Reg }
+    // Compare two ints, or an int and a constant, and jump if the comparison
+    // holds: a comparison and `jump_if` in one instruction.
+    86 "jump_lt_int" JumpLtInt { a: Reg, b: Reg, target: Label }
+    87 "jump_ge_int" JumpGeInt { a: Reg, b: Reg, target: Label }
+    88 "jump_eq_int" JumpEqInt { a: Reg, b: Reg, target: Label }
+    89 "jump_ne_int" JumpNeInt { a: Reg, b: Reg, target: Label }
+    90 "jump_lt_int_const" JumpLtIntConst { a: Reg, value: Int, target: Label }
+    91 "jump_le_int_const" JumpLeIntConst { a: Reg, value: Int, target: Label }
+    92 "jump_gt_int_const" JumpGtIntConst { a: Reg, value: Int, target: Label }
+    93 "jump_ge_int_const" JumpGeIntConst { a: Reg, value: Int, target: Label }
+    94 "jump_eq_int_const" JumpEqIntConst { a: Reg, value: Int, target: Label }
+    95 "jump_ne_int_const" JumpNeIntConst { a: Reg, value: Int, target: Label }
+}
+
+impl Op {
+    /// The target of a conditional jump, which otherwise goes on to the next
+    /// instruction.
+    pub fn branch(&self) -> Option<u32> {
+        match *self {
+            Op::JumpIf { target, .. }
+            | Op::JumpUnless { target, .. }
+            | Op::JumpLtInt { target, .. }
+            | Op::JumpGeInt { target, .. }
+            | Op::JumpEqInt { target, .. }
+            | Op::JumpNeInt { target, .. }
+            | Op::JumpLtIntConst { target, .. }
+            | Op::JumpLeIntConst { target, .. }
+            | Op::JumpGtIntConst { target, .. }
+            | Op::JumpGeIntConst { target, .. }
+            | Op::JumpEqIntConst { target, .. }
+            | Op::JumpNeIntConst { target, .. } => Some(target),
+            _ => None,
+        }
+    }
 }
 
 /// A register's static type. `Any` holds any value and is checked at runtime.
@@ -256,6 +307,21 @@ pub enum Type {
     Record(u32, Arc<str>),
     /// `T?`: a `T` or nil. `T` is never nil, any or itself optional.
     Optional(Box<Type>),
+}
+
+/// The module format this Torva writes and the newest it reads. It goes up
+/// when the format changes or an instruction's meaning does.
+pub(crate) const FORMAT: u64 = 1;
+
+/// Checks a module's format version.
+pub(crate) fn check_format(version: u64) -> Result<(), String> {
+    if (1..=FORMAT).contains(&version) {
+        Ok(())
+    } else {
+        Err(format!(
+            "module format {version} is not one this Torva reads (1 to {FORMAT})"
+        ))
+    }
 }
 
 /// Types nest at most this deep, so reading one can't exhaust the stack.
@@ -583,6 +649,23 @@ impl Function {
             None => format!("{} instruction {pc}", self.name),
         }
     }
+
+    /// For each instruction, the instructions from it up to and including
+    /// the next jump, call, return or throw: what a fiber entering there
+    /// runs before control can go elsewhere, unless an instruction throws.
+    pub(crate) fn block_costs(&self) -> Vec<u32> {
+        let mut costs = vec![0; self.code.len()];
+        let mut cost = 0;
+        for (pc, op) in self.code.iter().enumerate().rev() {
+            cost = match op {
+                Op::Jump { .. } | Op::Call { .. } | Op::Ret { .. } | Op::Throw { .. } => 1,
+                _ if op.branch().is_some() => 1,
+                _ => cost + 1,
+            };
+            costs[pc] = cost;
+        }
+        costs
+    }
 }
 
 /// Catches anything thrown by instructions `start..end`: the thrown value is
@@ -739,18 +822,41 @@ impl Module {
     }
 }
 
-/// An import's name: a host function's, or for a generic host function's
-/// use with a record, `FUNCTION.RECORD`.
+/// An import's name: a host function's, `query` or in a library `db.query`,
+/// and for a generic host function's use with a record, `db.query[Router]`.
 pub fn is_import_name(name: &str) -> bool {
-    let mut parts = name.split('.');
-    parts.next().is_some_and(is_symbol)
-        && parts.next().is_none_or(is_symbol)
-        && parts.next().is_none()
+    let (function, record) = match name.strip_suffix(']').map(|n| n.split_once('[')) {
+        Some(Some((function, record))) => (function, Some(record)),
+        Some(None) => return false,
+        None => (name, None),
+    };
+    check_host_name(function).is_ok() && record.is_none_or(is_symbol)
 }
 
-/// The host function an import names: `query` for `query.Router`.
+/// Checks a host function's name: `query`, or in a library, `db.query`.
+/// Torva's own library, `torva`, and `host`, which holds the host's
+/// functions named without a library, can't be added to.
+pub(crate) fn check_host_name(name: &str) -> Result<(), String> {
+    let (library, function) = match name.split_once('.') {
+        Some((library, function)) => (Some(library), function),
+        None => (None, name),
+    };
+    if !is_symbol(function) || library.is_some_and(|l| !is_symbol(l)) {
+        return Err(format!(
+            "{name:?} is not a host function name, like query or db.query"
+        ));
+    }
+    match library {
+        Some(library @ ("torva" | "host")) => Err(format!(
+            "{name:?} is in library {library}, which the host can't add to"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The host function an import names: `db.query` for `db.query[Router]`.
 pub fn import_base(name: &str) -> &str {
-    name.split('.').next().unwrap_or(name)
+    name.split_once('[').map_or(name, |(base, _)| base)
 }
 
 /// A name the text format can write back unchanged.
@@ -824,6 +930,11 @@ fn check(t: &Tables, function: &Function, op: &Op) -> Result<(), String> {
     }
     if let Op::DivIntConst { value: 0, .. } | Op::RemIntConst { value: 0, .. } = op {
         return Err("divides by the constant 0".into());
+    }
+    if let Op::ShlIntConst { value, .. } | Op::ShrIntConst { value, .. } = *op
+        && value < 0
+    {
+        return Err("shifts by a negative constant".into());
     }
     // Instructions that read a run of registers.
     let window = match *op {

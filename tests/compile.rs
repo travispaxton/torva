@@ -40,7 +40,7 @@ fn compiles_and_runs() {
 
 #[test]
 fn host_signatures_can_come_from_the_host() {
-    let source = "from host import scale\nfn main() { return scale(2.5) }";
+    let source = "from host import scale\nfn main() -> float { return scale(2.5) }";
     assert_eq!(
         compile(source).err().unwrap().message,
         "line 1: host function scale needs a signature, like scale(x: int) -> int"
@@ -57,7 +57,7 @@ fn host_signatures_can_come_from_the_host() {
         },
     )]);
     let vm = VirtualMachine::builder()
-        .function("scale", |args| match args {
+        .function("scale", |_, args| match args {
             [Value::Float(x)] => Ok(Value::Float(x * 2.0)),
             _ => unreachable!(),
         })
@@ -93,7 +93,7 @@ fn checks_signatures_against_the_host() {
             .message
     };
     // A signature in the source must agree with the host's.
-    let call = "fn main() { return add(1, 2) }";
+    let call = "fn main() -> int { return add(1, 2) }";
     let declared = format!("from host import add(a: int, b: int) -> int\n{call}");
     assert!(compile_with(&declared, &add(), &none, &[]).is_ok());
     assert_eq!(
@@ -119,7 +119,11 @@ fn checks_signatures_against_the_host() {
         "the host requires a function add(int, int) -> int"
     );
     assert_eq!(
-        error("fn add(a: int, b: float) { return 1.5 }", &none, &add()),
+        error(
+            "fn add(a: int, b: float) -> float { return 1.5 }",
+            &none,
+            &add()
+        ),
         "add must be add(int, int) -> int, not add(int, float) -> float"
     );
     // A module loaded from bytes is checked the same way.
@@ -234,13 +238,13 @@ fn generic_host_functions() {
         fn main() -> list[Point] { return select[Point](\"x\") }";
     let program = compile_with(source, &hosts, &HashMap::new(), &records).unwrap();
     let text = program.to_text();
-    assert!(text.starts_with("(host_record Point (x float))\n(import select.Point (params str str) (returns list[Point]))"), "{text}");
+    assert!(text.starts_with("(version 1)\n\n(host_record Point (x float))\n(import select[Point] (params str str) (returns list[Point]))"), "{text}");
     // The import keeps its host flag through the binary format.
     let again = Module::from_bytes(&program.to_bytes()).unwrap();
     assert!(again.records()[0].host);
-    // select.Point runs the host's select, given the record's name.
+    // select[Point] runs the host's select, given the record's name.
     let vm = VirtualMachine::builder()
-        .function("select", |args| match args {
+        .function("select", |_, args| match args {
             [Value::Str(record), _] if record.as_str() == "Point" => {
                 Ok(Value::List(Arc::new(vec![])))
             }
@@ -390,4 +394,192 @@ fn deep_nesting_is_refused() {
         ")".repeat(90)
     );
     assert!(compile(&shallow).is_ok());
+}
+
+/// `if` and `while` compare ints and jump in one instruction, with the
+/// same results as the comparisons they replace, whichever side a constant
+/// is on.
+#[test]
+fn int_comparisons_branch_like_the_comparisons() {
+    let ops = ["<", ">", "<=", ">=", "==", "!="];
+    let mut source = String::new();
+    for (i, op) in ops.iter().enumerate() {
+        for (form, (left, right)) in [("a", "b"), ("a", "1"), ("1", "b")].iter().enumerate() {
+            source.push_str(&format!(
+                "fn if_{i}_{form}(a: int, b: int) -> bool {{
+                     if {left} {op} {right} {{ return true }}
+                     return false
+                 }}
+                 fn while_{i}_{form}(a: int, b: int) -> bool {{
+                     while {left} {op} {right} {{ return true }}
+                     return false
+                 }}
+                 fn value_{i}_{form}(a: int, b: int) -> bool {{
+                     result = {left} {op} {right}
+                     return result
+                 }}\n"
+            ));
+        }
+    }
+    let program = compile(&source).unwrap();
+    assert!(!program.to_text().contains("jump_unless"));
+    let vm = VirtualMachine::builder().build().unwrap();
+    let run = |name: String, a: i64, b: i64| {
+        vm.run(&program, &name, vec![Value::Int(a), Value::Int(b)])
+            .unwrap()
+            .wait()
+            .unwrap()
+    };
+    for i in 0..ops.len() {
+        for form in 0..3 {
+            for (a, b) in [(0, 1), (1, 1), (2, 1), (1, 0), (1, 2)] {
+                let expected = run(format!("value_{i}_{form}"), a, b);
+                assert_eq!(run(format!("if_{i}_{form}"), a, b), expected);
+                assert_eq!(run(format!("while_{i}_{form}"), a, b), expected);
+            }
+        }
+    }
+}
+
+/// Int expressions of literals alone compile to their value, except those
+/// that throw, which still throw when they run.
+#[test]
+fn int_constants_are_folded() {
+    let program = compile(
+        "fn folded() -> int { return 2 * 3 + -(4 - 1) + (7 / 2) + (-7 % 3) + (1 << 70) + ~0 }
+         fn shifted() -> int { return -8 >> 1 }
+         fn thrown() -> int { return 1 / (2 - 2) }
+         fn overflowed() -> int { return 9223372036854775807 + 1 }",
+    )
+    .unwrap();
+    let text = program.to_text();
+    assert!(text.contains("(load_int r0 4)"), "{text}");
+    assert!(text.contains("(load_int r0 -4)"), "{text}");
+    let vm = VirtualMachine::builder().build().unwrap();
+    let run = |name| vm.run(&program, name, vec![]).unwrap().wait();
+    assert_eq!(run("folded"), Ok(Value::Int(4)));
+    assert_eq!(run("shifted"), Ok(Value::Int(-4)));
+    assert!(
+        run("thrown")
+            .unwrap_err()
+            .message
+            .contains("division by zero")
+    );
+    assert!(run("overflowed").unwrap_err().message.contains("overflow"));
+}
+
+#[test]
+fn int_branches_need_ints() {
+    for branch in ["(jump_lt_int r0 r1 L3)", "(jump_eq_int_const r0 1 L3)"] {
+        let text = format!(
+            "(version 1)
+             (func f (params str int) (returns int) (registers 2)
+               {branch}
+               (ret r1)
+               (label L3)
+               (ret r1))"
+        );
+        let error = Module::from_text(&text).err().unwrap();
+        assert!(error.contains("r0 is str, not int"), "{error}");
+    }
+}
+
+/// Loops tested at the bottom run the same passes, with `break` and
+/// `continue`, and none for a test that fails at once.
+#[test]
+fn rotated_loops_run_the_same_passes() {
+    let program = compile(
+        "fn counted(n: int) -> int {
+             total = 0
+             i = 0
+             while i < n {
+                 i += 1
+                 if i == 3 { continue }
+                 if i == 7 { break }
+                 total += i
+             }
+             return total * 100 + i
+         }
+         fn summed(xs: list[int]) -> int {
+             total = 0
+             for x in xs {
+                 if x == 3 { continue }
+                 if x == 7 { break }
+                 total += x
+             }
+             return total
+         }
+         fn halved(x: float) -> int {
+             steps = 0
+             while x > 1.0 && steps < 100 {
+                 x = x / 2.0
+                 steps += 1
+             }
+             return steps
+         }",
+    )
+    .unwrap();
+    let vm = VirtualMachine::builder().build().unwrap();
+    let run = |name, arg| vm.run(&program, name, vec![arg]).unwrap().wait();
+    assert_eq!(run("counted", Value::Int(0)), Ok(Value::Int(0)));
+    assert_eq!(run("counted", Value::Int(5)), Ok(Value::Int(1205)));
+    assert_eq!(run("counted", Value::Int(10)), Ok(Value::Int(1807)));
+    let list =
+        |items: &[i64]| Value::List(Arc::new(items.iter().map(|&i| Value::Int(i)).collect()));
+    assert_eq!(run("summed", list(&[])), Ok(Value::Int(0)));
+    assert_eq!(run("summed", list(&[1, 2, 3, 4])), Ok(Value::Int(7)));
+    assert_eq!(run("summed", list(&[1, 7, 4])), Ok(Value::Int(1)));
+    assert_eq!(run("halved", Value::Float(0.5)), Ok(Value::Int(0)));
+    assert_eq!(run("halved", Value::Float(10.0)), Ok(Value::Int(4)));
+}
+
+/// Calls to small functions run their instructions in place, with the same
+/// results and errors, and the caller's jumps and handlers still in place.
+#[test]
+fn small_functions_are_inlined() {
+    let program = compile(
+        "fn add(a: int, b: int) -> int { return a + b }
+         fn bump(a: int) -> int {
+             a += 1
+             return a * 2
+         }
+         fn half(a: int) -> int { return a / 2 }
+         fn countdown(n: int) -> int {
+             if n == 0 { return 0 }
+             return countdown(n - 1)
+         }
+         fn main(n: int) -> int {
+             total = 0
+             i = 0
+             while i < n {
+                 total = add(total, bump(i))
+                 i += 1
+             }
+             try {
+                 total = add(total, 1 / (n - n))
+             } catch DivisionByZero {
+                 total = add(total, 1000)
+             }
+             return add(total, countdown(3))
+         }
+         fn overflows() -> int { return add(9223372036854775807, 1) }",
+    )
+    .unwrap();
+    let text = program.to_text();
+    let main = &text[text.find("(func main").unwrap()..];
+    // Only countdown, which branches and calls itself, is still called.
+    assert_eq!(main.matches("(call ").count(), 1, "{main}");
+    assert!(main.contains(" countdown "), "{main}");
+    let vm = VirtualMachine::builder().build().unwrap();
+    let run = |name, args| vm.run(&program, name, args).unwrap().wait();
+    // bump(i) is 2i + 2, so 5 passes add 2 * (0 + 1 + 2 + 3 + 4) + 10.
+    assert_eq!(run("main", vec![Value::Int(5)]), Ok(Value::Int(1030)));
+    assert_eq!(run("main", vec![Value::Int(0)]), Ok(Value::Int(1000)));
+    assert!(
+        run("overflows", vec![])
+            .unwrap_err()
+            .message
+            .contains("overflow")
+    );
+    assert_eq!(run("half", vec![Value::Int(7)]), Ok(Value::Int(3)));
 }
