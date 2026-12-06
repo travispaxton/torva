@@ -4,13 +4,14 @@
 //! use torva::{Module, Value, VirtualMachine};
 //!
 //! let program = Module::from_text(r#"
+//!     (version 1)
 //!     (import shout (params str) (returns str))
 //!     (func main (params str) (returns str) (registers 2)
 //!       (call_host r1 shout r0 1)
 //!       (ret r1))
 //! "#)?;
 //! let vm = VirtualMachine::builder()
-//!     .function("shout", |args| match &args[0] {
+//!     .function("shout", |_, args| match &args[0] {
 //!         Value::Str(s) => Ok(Value::from(s.to_uppercase())),
 //!         _ => unreachable!("the verifier checked the argument type"),
 //!     })
@@ -42,8 +43,8 @@ pub use compiler::{
     StringArg, Strings, TYPE_PARAM, analyze, compile, compile_checked, compile_to_text,
     compile_with, complete, cst, format, string_args, syntax_tree, wanted_records,
 };
-pub use limits::Limits;
+pub use limits::{FuelMode, Limits};
 pub use program::{Module, RecordDef, Type};
-pub use scheduler::{Level, Reply};
+pub use scheduler::{Caller, Level, Reply};
 pub use value::{ErrorKind, Exception, RecordValue, Value};
 pub use vm::{Builder, Call, Function, VirtualMachine};

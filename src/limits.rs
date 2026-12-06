@@ -2,22 +2,34 @@
 //! that the fibers of the call and every task they start draw on together.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::fiber::{Fiber, OnExit, Outcome};
 use crate::value::{ErrorKind, Exception, Value};
 
+/// How a VM charges guest work against each run's fuel limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FuelMode {
+    /// One unit per instruction, prepaid when entering a block.
+    #[default]
+    Instructions,
+    /// One unit per taken jump, guest call, task start, host call, or
+    /// exception caught while executing an instruction.
+    ControlFlow,
+}
+
 /// What one `run` call, with all the tasks it starts, may consume. A program
 /// that exceeds a limit fails with `LimitExceeded`, which it cannot catch.
 #[derive(Clone, Debug, Default)]
 pub struct Limits {
-    /// Jumps and calls.
+    /// Units of guest and host work. The VM's `FuelMode` prices guest work.
     pub fuel: Option<u64>,
     /// Wall-clock time from the start of the call.
     pub time: Option<Duration>,
-    /// Bytes of registers in use plus bytes of strings created.
+    /// Bytes of registers in use and of strings, lists, maps and records
+    /// held, which count until the garbage collector finds them unreachable.
     pub memory: Option<usize>,
     /// Tasks running at once. `task.start` waits for a free slot when there is
     /// none; if no task of the call could ever free one, the call fails with
@@ -48,7 +60,7 @@ impl Limits {
 pub(crate) const REGISTER: usize = 16;
 
 pub(crate) struct Budget {
-    /// The fuel limit, and how much of it is free and reserved by slices.
+    /// The fuel limit and the pool shared by instructions and hosts.
     fuel: Option<(u64, Mutex<Fuel>)>,
     /// When the run started, and its time limit.
     time: Option<(Instant, Duration)>,
@@ -63,19 +75,87 @@ pub(crate) struct Budget {
     limit_woken: AtomicBool,
 }
 
+#[derive(Default)]
 struct Fuel {
     free: u64,
-    reserved: u64,
+    slices: Vec<Arc<Balance>>,
 }
 
-/// What `reserve` gives a slice.
-pub(crate) enum Slice {
-    /// Run for this many jumps and calls.
-    Run(u32),
-    /// The fuel left is reserved by other slices, which may give some back.
-    Wait,
-    /// Every unit of fuel is spent.
-    Spent,
+impl Fuel {
+    /// Reclaims the unspent part of each slice. A worker can spend a unit
+    /// concurrently, but its debit and this transfer are atomic.
+    fn reclaim(&mut self) {
+        for balance in &self.slices {
+            self.free += balance.0.swap(0, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&mut self, max: u64) -> u64 {
+        let fuel = self.free.min(max);
+        self.free -= fuel;
+        fuel
+    }
+}
+
+/// Give each worker's instruction counter its own cache line.
+#[repr(align(128))]
+struct Balance(AtomicU64);
+
+pub(crate) struct FuelSlice<'a> {
+    budget: &'a Budget,
+    pool: &'a Mutex<Fuel>,
+    balance: Arc<Balance>,
+    capacity: u64,
+}
+
+impl FuelSlice<'_> {
+    /// Pays for guest work before execution continues.
+    pub fn charge(&self, fuel: u64) -> bool {
+        if self.budget.exceeded().is_some() {
+            return false;
+        }
+        let mut remaining = self.balance.0.load(Ordering::Relaxed);
+        while remaining >= fuel {
+            match self.balance.0.compare_exchange_weak(
+                remaining,
+                remaining - fuel,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => remaining = current,
+            }
+        }
+        self.refill(fuel)
+    }
+
+    #[cold]
+    fn refill(&self, fuel: u64) -> bool {
+        let mut pool = self.pool.lock().unwrap();
+        if self.budget.exceeded().is_some() {
+            return false;
+        }
+        pool.free += self.balance.0.swap(0, Ordering::Relaxed);
+        if pool.free < fuel {
+            pool.reclaim();
+        }
+        if pool.free < fuel {
+            self.budget.exceed("fuel");
+            return false;
+        }
+        let taken = pool.take(self.capacity.max(fuel));
+        self.balance.0.store(taken - fuel, Ordering::Relaxed);
+        true
+    }
+}
+
+impl Drop for FuelSlice<'_> {
+    fn drop(&mut self) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.free += self.balance.0.load(Ordering::Relaxed);
+        pool.slices
+            .retain(|slice| !Arc::ptr_eq(slice, &self.balance));
+    }
 }
 
 /// What the run's fibers are doing, for the task limit and finding deadlock.
@@ -127,12 +207,12 @@ struct Cores {
 impl Budget {
     pub fn new(limits: &Limits) -> Budget {
         Budget {
-            fuel: limits.fuel.map(|f| {
-                let fuel = Fuel {
-                    free: f,
-                    reserved: 0,
+            fuel: limits.fuel.map(|fuel| {
+                let pool = Fuel {
+                    free: fuel,
+                    ..Fuel::default()
                 };
-                (f, Mutex::new(fuel))
+                (fuel, Mutex::new(pool))
             }),
             time: limits.time.map(|t| (Instant::now(), t)),
             memory_limit: limits.memory,
@@ -190,18 +270,13 @@ impl Budget {
     }
 
     /// How much of the exceeded limit the run used, such as `5,012 of 5,000`.
-    /// Fuel is read now, so once every fiber has stopped it is the total.
     fn usage(&self) -> Option<String> {
         let (limit, used) = self.exceeded.get()?;
         match *limit {
-            "fuel" => self.fuel.as_ref().map(|(limit, fuel)| {
-                let fuel = fuel.lock().unwrap();
-                let used = limit - fuel.free - fuel.reserved;
-                format!(
-                    "{} of {}",
-                    grouped(used.into()),
-                    grouped(i128::from(*limit))
-                )
+            // Failing on fuel spends what was left of it.
+            "fuel" => self.fuel.as_ref().map(|(limit, _)| {
+                let limit = grouped(i128::from(*limit));
+                format!("{limit} of {limit}")
             }),
             "time" => self.time.map(|(_, limit)| {
                 format!(
@@ -271,39 +346,63 @@ impl Budget {
         Some((reply, Err(error)))
     }
 
-    /// Reserves fuel for a slice of at most `max` jumps and calls, so that
-    /// fibers running at once can't spend more than the limit between them.
-    pub fn reserve(&self, max: u32) -> Slice {
-        let Some((_, fuel)) = &self.fuel else {
-            return Slice::Run(max);
-        };
-        let mut fuel = fuel.lock().unwrap();
-        let n = fuel.free.min(u64::from(max));
-        if n > 0 {
-            fuel.free -= n;
-            fuel.reserved += n;
-            Slice::Run(n as u32)
-        } else if fuel.reserved > 0 {
-            Slice::Wait
-        } else {
-            Slice::Spent
-        }
+    /// Gives a worker a balance of its own to avoid contending on one
+    /// counter for every instruction. Unused fuel stays available to hosts.
+    pub fn fuel_slice(&self, capacity: u32) -> Option<FuelSlice<'_>> {
+        let (_, pool) = self.fuel.as_ref()?;
+        let capacity = u64::from(capacity);
+        let mut fuel = pool.lock().unwrap();
+        let balance = Arc::new(Balance(AtomicU64::new(fuel.take(capacity))));
+        fuel.slices.push(balance.clone());
+        Some(FuelSlice {
+            budget: self,
+            pool,
+            balance,
+            capacity,
+        })
     }
 
-    /// Ends a slice that reserved `reserved` and used `used` of it, freeing
-    /// the rest for other slices.
-    pub fn settle(&self, reserved: u32, used: u32) {
-        if let Some((_, fuel)) = &self.fuel {
-            let mut fuel = fuel.lock().unwrap();
-            fuel.reserved -= u64::from(reserved);
-            fuel.free += u64::from(reserved - used);
+    /// Pays for host work before it starts. Reclaim unspent reservations
+    /// when needed so that a charge has a definitive result.
+    pub fn charge(&self, fuel: u64) -> bool {
+        if self.exceeded().is_some() {
+            return false;
         }
+        let Some((_, pool)) = &self.fuel else {
+            return true;
+        };
+        let mut pool = pool.lock().unwrap();
+        if self.exceeded().is_some() {
+            return false;
+        }
+        if pool.free < fuel {
+            pool.reclaim();
+        }
+        if pool.take(fuel) == fuel {
+            return true;
+        }
+        self.exceed("fuel");
+        false
+    }
+
+    /// How the run failed and how much of the limit it used, such as
+    /// `fuel limit exceeded (5,012 of 5,000)`; `None` if it hasn't.
+    pub fn report(&self) -> Option<String> {
+        let reason = self.reason()?;
+        Some(match self.usage() {
+            Some(usage) => format!("{reason} ({usage})"),
+            None => reason,
+        })
     }
 
     /// Records that `bytes` more, which don't fit, exceed the memory limit.
     pub fn exceed_memory(&self, bytes: usize) {
         let total = self.memory.load(Ordering::Relaxed).saturating_add(bytes);
         self.exceed_using("memory", Some(total));
+    }
+
+    pub fn has_memory_limit(&self) -> bool {
+        self.memory_limit.is_some()
     }
 
     /// Bytes left under the memory limit, if there is one.
@@ -318,20 +417,23 @@ impl Budget {
             .is_none_or(|limit| self.memory.load(Ordering::Relaxed) + bytes <= limit)
     }
 
-    /// Counts `bytes` against the memory limit; false once it is exceeded.
+    /// If memory is capped, counts `bytes` and returns false when over the cap.
     pub fn allocate(&self, bytes: usize) -> bool {
+        let Some(limit) = self.memory_limit else {
+            return true;
+        };
         let total = self.memory.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        match self.memory_limit {
-            Some(limit) if total > limit => {
-                self.exceed_using("memory", Some(total));
-                false
-            }
-            _ => true,
+        if total > limit {
+            self.exceed_using("memory", Some(total));
+            return false;
         }
+        true
     }
 
     pub fn release(&self, bytes: usize) {
-        self.memory.fetch_sub(bytes, Ordering::Relaxed);
+        if self.has_memory_limit() {
+            self.memory.fetch_sub(bytes, Ordering::Relaxed);
+        }
     }
 
     /// Counts a new task against the task limit; false if that exceeds it.

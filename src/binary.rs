@@ -2,7 +2,7 @@
 //! zigzag-encoded first. Floats are 8 little-endian bytes.
 //!
 //! ```text
-//! magic "TRVB"
+//! magic "TVM\0", format version
 //! string count, then per string: byte length, UTF-8 bytes
 //! record count, then each record's name (length, bytes), then per record:
 //!               1 if the host declared it or else 0, field count, and per
@@ -23,13 +23,16 @@
 
 use std::sync::Arc;
 
-use crate::program::{Arg, Function, Handler, Import, Kind, Line, Module, Op, RecordDef, Type};
+use crate::program::{
+    Arg, FORMAT, Function, Handler, Import, Kind, Line, Module, Op, RecordDef, Type, check_format,
+};
 use crate::value::{ErrorKind, Value};
 
-pub const MAGIC: &[u8; 4] = b"TRVB";
+pub const MAGIC: &[u8; 4] = b"TVM\0";
 
 pub fn encode(program: &Module) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
+    uint(&mut out, FORMAT);
     uint(&mut out, program.strings.len() as u64);
     for s in &program.strings {
         uint(&mut out, s.len() as u64);
@@ -188,9 +191,13 @@ pub fn decode(bytes: &[u8]) -> Result<Module, String> {
 }
 
 fn decode_program(r: &mut Reader) -> Result<Module, String> {
-    if r.take(MAGIC.len())? != MAGIC {
-        return Err("not a torva binary program".into());
+    match r.take(MAGIC.len())? {
+        magic if magic == MAGIC => {}
+        // Torva 0.3 and earlier wrote this, before modules had versions.
+        b"TRVB" => return Err("a module from before format versions; compile it again".into()),
+        _ => return Err("not a torva binary program".into()),
     }
+    check_format(r.uint()?)?;
     let mut strings = Vec::new();
     for _ in 0..r.uint()? {
         strings.push(Arc::new(r.text()?));

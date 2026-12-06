@@ -25,8 +25,8 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use crate::program::{
-    Arg, Function, Handler, Import, Kind, Line, Module, Op, RecordDef, Type, is_import_name,
-    is_symbol,
+    Arg, FORMAT, Function, Handler, Import, Kind, Line, Module, Op, RecordDef, Type, check_format,
+    is_import_name, is_symbol,
 };
 use crate::value::{ErrorKind, Str, Value};
 
@@ -108,6 +108,15 @@ impl Names {
 
 pub fn parse(text: &str) -> Result<Module, String> {
     let forms = read(text)?;
+    let (first, forms) = forms.split_first().ok_or("expected (version N) first")?;
+    match first.list() {
+        Some([keyword, version]) if keyword.atom() == Some("version") => {
+            let version = version.atom().and_then(|v| v.parse().ok());
+            check_format(version.ok_or("expected (version N) first")?)
+                .map_err(|e| format!("line {}: {e}", first.line()))?;
+        }
+        _ => return Err(format!("line {}: expected (version N) first", first.line())),
+    }
     let record_forms: Vec<&Sexp> = forms
         .iter()
         .filter(|f| matches!(head(f), Some("record" | "host_record")))
@@ -650,7 +659,7 @@ pub(crate) fn write_op(out: &mut String, program: &Module, op: &Op) {
 }
 
 pub fn print(program: &Module) -> String {
-    let mut out = String::new();
+    let mut out = format!("(version {FORMAT})\n\n");
     let types = |types: &[Type]| -> String { types.iter().map(|t| format!(" {t}")).collect() };
     for record in &program.records {
         let fields: String = record

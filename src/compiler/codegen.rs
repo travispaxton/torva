@@ -98,6 +98,11 @@ fn instruction(op: &str) -> &'static str {
         "*" => "mul",
         "/" => "div",
         "%" => "rem",
+        "&" => "and",
+        "|" => "or",
+        "^" => "xor",
+        "<<" => "shl",
+        ">>" => "shr",
         "==" => "eq",
         "!=" => "ne",
         _ => "lt",
@@ -123,7 +128,20 @@ fn compound_value<'a>(
     }
 }
 
+fn is_bitwise(op: &str) -> bool {
+    matches!(op, "&" | "|" | "^" | "<<" | ">>")
+}
+
 fn binary_type(op: &str, a: &Type, b: &Type, line: usize) -> Result<Type> {
+    if is_bitwise(op) {
+        return match (a, b) {
+            (Type::Int, Type::Int) => Ok(Type::Int),
+            _ => Err(error(
+                line,
+                format!("{op} needs int operands, not {a} and {b}"),
+            )),
+        };
+    }
     if let Some(verb) = verb(op) {
         return match (a, b) {
             (Type::Int, Type::Int) => Ok(Type::Int),
@@ -148,7 +166,12 @@ fn binary_type(op: &str, a: &Type, b: &Type, line: usize) -> Result<Type> {
 
 /// For `x OP k` or `k OP x` with an int literal k: the constant-operand
 /// instruction, whether to negate its result, k, and whether k is on the right.
-fn constant_plan(op: &str, left: &Expr, right: &Expr) -> Option<(&'static str, bool, i64, bool)> {
+fn constant_plan(
+    op: &str,
+    left: &Expr,
+    right: &Expr,
+    fold: bool,
+) -> Option<(&'static str, bool, i64, bool)> {
     let right_plan = |op: &str| {
         Some(match op {
             "+" => ("add_int_const", false),
@@ -156,6 +179,11 @@ fn constant_plan(op: &str, left: &Expr, right: &Expr) -> Option<(&'static str, b
             "*" => ("mul_int_const", false),
             "/" => ("div_int_const", false),
             "%" => ("rem_int_const", false),
+            "&" => ("and_int_const", false),
+            "|" => ("or_int_const", false),
+            "^" => ("xor_int_const", false),
+            "<<" => ("shl_int_const", false),
+            ">>" => ("shr_int_const", false),
             "<" => ("lt_int_const", false),
             ">" => ("gt_int_const", false),
             "<=" => ("gt_int_const", true),
@@ -169,6 +197,9 @@ fn constant_plan(op: &str, left: &Expr, right: &Expr) -> Option<(&'static str, b
         Some(match op {
             "+" => ("add_int_const", false),
             "*" => ("mul_int_const", false),
+            "&" => ("and_int_const", false),
+            "|" => ("or_int_const", false),
+            "^" => ("xor_int_const", false),
             "<" => ("gt_int_const", false),
             ">" => ("lt_int_const", false),
             "<=" => ("lt_int_const", true),
@@ -178,9 +209,17 @@ fn constant_plan(op: &str, left: &Expr, right: &Expr) -> Option<(&'static str, b
             _ => return None,
         })
     };
-    match (int_literal(left), int_literal(right)) {
+    let literal = |expr| {
+        if fold {
+            int_literal(expr)
+        } else {
+            plain_literal(expr)
+        }
+    };
+    match (literal(left), literal(right)) {
         (None, Some(k)) => {
-            if matches!(op, "/" | "%") && k == 0 {
+            // Left to the general instruction, which throws when it runs.
+            if (matches!(op, "/" | "%") && k == 0) || (matches!(op, "<<" | ">>") && k < 0) {
                 return None;
             }
             let (instruction, negate) = right_plan(op)?;
@@ -194,7 +233,8 @@ fn constant_plan(op: &str, left: &Expr, right: &Expr) -> Option<(&'static str, b
     }
 }
 
-fn int_literal(expr: &Expr) -> Option<i64> {
+/// An int literal, or a negated one.
+fn plain_literal(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Int(value, _) => Some(*value),
         Expr::Unary(op, operand, _) if op == "-" => match **operand {
@@ -202,6 +242,96 @@ fn int_literal(expr: &Expr) -> Option<i64> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The value of an int expression of literals alone. None for one that
+/// throws, such as by overflowing, which is left to throw when it runs.
+fn int_literal(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Int(value, _) => Some(*value),
+        Expr::Unary(op, operand, _) => {
+            let value = int_literal(operand)?;
+            match op.as_str() {
+                "-" => value.checked_neg(),
+                "~" => Some(!value),
+                _ => None,
+            }
+        }
+        Expr::Binary(op, left, right, _) => {
+            let (a, b) = (int_literal(left)?, int_literal(right)?);
+            match op.as_str() {
+                "+" => a.checked_add(b),
+                "-" => a.checked_sub(b),
+                "*" => a.checked_mul(b),
+                "/" => a.checked_div(b),
+                "%" => a.checked_rem(b),
+                "&" => Some(a & b),
+                "|" => Some(a | b),
+                "^" => Some(a ^ b),
+                "<<" if b >= 0 => Some(if b < 64 { a << b } else { 0 }),
+                ">>" if b >= 0 => Some(a >> b.min(63)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// For `if` and `while` on `a OP b`: the comparison under which to jump
+/// past the body, which is the opposite of `op`.
+fn opposite(op: &str) -> Option<&'static str> {
+    Some(match op {
+        "<" => ">=",
+        ">" => "<=",
+        "<=" => ">",
+        ">=" => "<",
+        "==" => "!=",
+        "!=" => "==",
+        _ => return None,
+    })
+}
+
+/// `op` if it compares, for jumping when the comparison holds.
+fn comparison(op: &str) -> Option<&'static str> {
+    opposite(op).and_then(opposite)
+}
+
+/// Whether `expr` can be compiled twice, as a loop's test at its top and its
+/// bottom: it calls nothing, and is small.
+fn repeatable(expr: &Expr) -> bool {
+    fn size(expr: &Expr) -> Option<usize> {
+        match expr {
+            Expr::Int(..) | Expr::Float(..) | Expr::Bool(..) | Expr::Nil(_) | Expr::Name(..) => {
+                Some(1)
+            }
+            Expr::Unary(_, operand, _) | Expr::Field(operand, _, _) => Some(size(operand)? + 1),
+            Expr::Binary(_, left, right, _) => Some(size(left)? + size(right)? + 1),
+            _ => None,
+        }
+    }
+    size(expr).is_some_and(|size| size <= 16)
+}
+
+/// `k OP x` as `x OP' k`.
+fn mirrored(op: &str) -> &str {
+    match op {
+        "<" => ">",
+        ">" => "<",
+        "<=" => ">=",
+        ">=" => "<=",
+        other => other,
+    }
+}
+
+fn const_branch(op: &str) -> &'static str {
+    match op {
+        "<" => "jump_lt_int_const",
+        "<=" => "jump_le_int_const",
+        ">" => "jump_gt_int_const",
+        ">=" => "jump_ge_int_const",
+        "==" => "jump_eq_int_const",
+        _ => "jump_ne_int_const",
     }
 }
 
@@ -218,7 +348,7 @@ pub struct Member {
     pub name: String,
     /// Its type, for a field, or its signature: `pop() -> int`.
     pub detail: String,
-    /// "field", "method", "function" or, in an import, "module".
+    /// "field", "method", "function", "constant" or, in an import, "module".
     pub kind: String,
 }
 
@@ -232,14 +362,16 @@ pub struct Completion {
 
 /// A library's functions, for completion after `log.` and the like.
 pub fn library_members(library: &str) -> Vec<Member> {
-    let functions: &[(&str, &str)] = match library {
+    if library == "torva.math" {
+        let constants = MATH_CONSTANTS.iter().map(|(name, _)| Member {
+            name: name.to_string(),
+            detail: "float".into(),
+            kind: "constant".into(),
+        });
+        return constants.chain(functions(&MATH_FUNCTIONS)).collect();
+    }
+    let functions_of: &[(&str, &str)] = match library {
         "torva.task" => &[("start", "start(function, ...args) -> task[T]")],
-        "torva.math" => &[
-            ("abs", "abs(x)"),
-            ("min", "min(a, b)"),
-            ("max", "max(a, b)"),
-            ("round", "round(x: float) -> int"),
-        ],
         "torva.log" => &[
             ("debug", "debug(value)"),
             ("info", "info(value)"),
@@ -248,18 +380,36 @@ pub fn library_members(library: &str) -> Vec<Member> {
         ],
         _ => &[],
     };
-    functions
-        .iter()
-        .map(|(name, detail)| Member {
-            name: name.to_string(),
-            detail: detail.to_string(),
-            kind: "function".into(),
-        })
-        .collect()
+    functions(functions_of).collect()
 }
 
-/// Compiles functions on demand, so a call can learn the inferred return type
-/// of a function defined later in the file.
+const MATH_CONSTANTS: [(&str, f64); 3] = [
+    ("inf", f64::INFINITY),
+    ("pi", std::f64::consts::PI),
+    ("e", std::f64::consts::E),
+];
+
+const MATH_FUNCTIONS: [(&str, &str); 9] = [
+    ("abs", "abs(x)"),
+    ("min", "min(a, b)"),
+    ("max", "max(a, b)"),
+    ("round", "round(x: float) -> int"),
+    ("floor", "floor(x: float) -> int"),
+    ("ceil", "ceil(x: float) -> int"),
+    ("trunc", "trunc(x: float) -> int"),
+    ("is_nan", "is_nan(x) -> bool"),
+    ("is_finite", "is_finite(x) -> bool"),
+];
+
+fn functions<'a>(list: &'a [(&str, &str)]) -> impl Iterator<Item = Member> + 'a {
+    list.iter().map(|(name, detail)| Member {
+        name: name.to_string(),
+        detail: detail.to_string(),
+        kind: "function".into(),
+    })
+}
+
+/// Compiles a program's functions.
 pub struct ProgramCompiler {
     pub functions: HashMap<String, Rc<Function>>,
     pub hosts: HashMap<String, Rc<Function>>,
@@ -267,9 +417,9 @@ pub struct ProgramCompiler {
     pub imports: HashMap<String, String>,
     pub records: HashMap<String, Record>,
     pub wrappers: Vec<String>,
+    /// What each function returns: nil for one that declares no return type.
     returns: HashMap<String, Type>,
     pub output: HashMap<String, String>,
-    compiling: HashSet<String>,
     /// Every call to a host function, for the host to check.
     pub host_calls: Vec<HostCall>,
     /// For editors: instead of stopping at the first error, keep each in
@@ -278,16 +428,30 @@ pub struct ProgramCompiler {
     pub errors: Vec<CompileError>,
     /// The type of each expression compiled, by its start and end offsets.
     pub types: HashMap<(usize, usize), Type>,
-    /// Functions that had errors while analyzing.
-    failed: HashSet<String>,
     /// Imports that had an error while analyzing, so errors from using them
     /// would only repeat it.
     pub poisoned: HashSet<String>,
+    /// The host's name for each host function the program imports, by the
+    /// name the program knows it by: `db.query` for `find` in
+    /// `from db import query as find`.
+    pub host_names: HashMap<String, String>,
     /// Whether the last error came from using a poisoned name, so isn't kept.
     silenced: bool,
+    /// Whether to fold constants, fuse comparisons into branches and test
+    /// loops at the bottom. Off only to check that these change no result.
+    pub optimize: bool,
 }
 
 impl ProgramCompiler {
+    /// The module's name for a host function the program calls by `local`:
+    /// `db.query`, or for a generic one's use with a record, `db.query[Router]`.
+    pub fn import_name(&self, local: &str) -> String {
+        match local.split_once('.') {
+            Some((base, record)) => format!("{}[{record}]", self.host_names[base]),
+            None => self.host_names[local].clone(),
+        }
+    }
+
     pub fn new(
         functions: Vec<Function>,
         imports: HashMap<String, String>,
@@ -296,7 +460,7 @@ impl ProgramCompiler {
     ) -> ProgramCompiler {
         let returns = functions
             .iter()
-            .filter_map(|f| Some((f.name.clone(), f.ret.clone()?)))
+            .map(|f| (f.name.clone(), f.ret.clone().unwrap_or(Type::Nil)))
             .collect();
         ProgramCompiler {
             functions: functions
@@ -310,13 +474,13 @@ impl ProgramCompiler {
             host_calls: Vec::new(),
             returns,
             output: HashMap::new(),
-            compiling: HashSet::new(),
             analyzing: false,
             errors: Vec::new(),
             types: HashMap::new(),
-            failed: HashSet::new(),
             poisoned: HashSet::new(),
+            host_names: HashMap::new(),
             silenced: false,
+            optimize: true,
         }
     }
 
@@ -324,28 +488,21 @@ impl ProgramCompiler {
         if self.output.contains_key(name) {
             return Ok(());
         }
-        self.compiling.insert(name.to_string());
         let function = self.functions[name].clone();
-        let errors = self.errors.len();
         let span = function.span;
         // An error about no expression or statement is about the function.
         let compiled = FunctionCompiler::new(function, self)
-            .and_then(|mut compiler| Ok((compiler.compile()?, compiler.return_type.clone())))
+            .and_then(|mut compiler| compiler.compile())
             .map_err(|e| e.at(span));
-        let (text, returns) = match compiled {
-            Ok(compiled) => compiled,
+        let text = match compiled {
+            Ok(text) => text,
             Err(e) if self.analyzing => {
                 self.keep(e);
-                (String::new(), Type::Nil)
+                String::new()
             }
             Err(e) => return Err(e),
         };
-        if self.errors.len() > errors {
-            self.failed.insert(name.to_string());
-        }
         self.output.insert(name.to_string(), text);
-        self.returns.insert(name.to_string(), returns);
-        self.compiling.remove(name);
         Ok(())
     }
 
@@ -432,30 +589,9 @@ impl ProgramCompiler {
         name
     }
 
-    /// What function `name` returns, if it's annotated or has been inferred.
+    /// What function `name` returns.
     pub fn known_return(&self, name: &str) -> Option<&Type> {
-        let function = self.functions.get(name)?;
-        function.ret.as_ref().or_else(|| self.returns.get(name))
-    }
-
-    fn return_type(&mut self, name: &str, line: usize) -> Result<Type> {
-        let annotated = self.functions.get(name).is_some_and(|f| f.ret.is_some());
-        if !self.returns.contains_key(name) {
-            if self.compiling.contains(name) {
-                return Err(error(
-                    line,
-                    format!(
-                        "cannot infer the return type of {name}, which calls itself; annotate it with -> TYPE"
-                    ),
-                ));
-            }
-            self.compile(name)?;
-        }
-        if self.failed.contains(name) && !annotated {
-            // Its return type may be wrong.
-            return Err(self.silenced(line, name));
-        }
-        Ok(self.returns[name].clone())
+        self.returns.get(name)
     }
 }
 
@@ -484,7 +620,7 @@ struct FunctionCompiler<'p> {
     pc: usize,
     /// The loops enclosing the code being compiled, innermost last.
     loops: Vec<Loop>,
-    inferred: Option<Type>,
+    /// What the function returns: nil if it declares no return type.
     return_type: Type,
     /// While analyzing, variables whose assignment had an error.
     poisoned: HashSet<String>,
@@ -512,6 +648,7 @@ impl<'p> FunctionCompiler<'p> {
         let floor = function.params.len();
         Ok(FunctionCompiler {
             assigned: locals.keys().cloned().collect(),
+            return_type: function.ret.clone().unwrap_or(Type::Nil),
             function,
             program,
             locals,
@@ -527,15 +664,9 @@ impl<'p> FunctionCompiler<'p> {
             cleanup_routes: Vec::new(),
             pc: 0,
             loops: Vec::new(),
-            inferred: None,
-            return_type: Type::Nil,
             poisoned: HashSet::new(),
             incomplete: false,
         })
-    }
-
-    fn expected_return(&self) -> Option<Type> {
-        self.function.ret.clone().or_else(|| self.inferred.clone())
     }
 
     fn compile(&mut self) -> Result<String> {
@@ -555,7 +686,6 @@ impl<'p> FunctionCompiler<'p> {
             }
         }
         let terminates = terminates?;
-        self.return_type = self.expected_return().unwrap_or(Type::Nil);
         // After an error, such as in a return, or a statement that didn't
         // parse, whether it can end without returning isn't known.
         if !terminates && self.program.errors.len() == errors && !self.incomplete {
@@ -894,13 +1024,39 @@ impl<'p> FunctionCompiler<'p> {
             } => self.if_statement(cond, then, otherwise, *line),
             Stmt::While { cond, body, line } => {
                 let (start, end) = (self.label("while"), self.label("end"));
-                self.place(&start);
-                let cond = self.condition(cond, *line)?;
-                self.emit(format!("(jump_unless r{cond} {end})"));
-                self.free();
                 let before = self.assigned.clone();
-                self.loop_body(body, &start, &end)?;
-                self.emit(format!("(jump {start})"));
+                if !self.program.optimize {
+                    self.place(&start);
+                    self.jump_when(cond, false, *line, &end)?;
+                    self.free();
+                    self.loop_body(body, &start, &end)?;
+                    self.emit(format!("(jump {start})"));
+                } else if matches!(cond, Expr::Bool(true, _)) {
+                    self.place(&start);
+                    self.loop_body(body, &start, &end)?;
+                    self.emit(format!("(jump {start})"));
+                } else if repeatable(cond) {
+                    // Tested before the first pass and again at the bottom of
+                    // each, so a pass takes one jump, not two. Only for a test
+                    // that calls nothing, as compiling it twice would check
+                    // a host call twice.
+                    let next = self.label("next");
+                    self.jump_when(cond, false, *line, &end)?;
+                    self.free();
+                    self.place(&start);
+                    self.loop_body(body, &next, &end)?;
+                    self.place(&next);
+                    self.source_line = *line;
+                    self.lines.push(format!("(line {line})"));
+                    self.jump_when(cond, true, *line, &start)?;
+                    self.free();
+                } else {
+                    self.place(&start);
+                    self.jump_when(cond, false, *line, &end)?;
+                    self.free();
+                    self.loop_body(body, &start, &end)?;
+                    self.emit(format!("(jump {start})"));
+                }
                 self.place(&end);
                 self.assigned = before;
                 Ok(false)
@@ -1020,12 +1176,18 @@ impl<'p> FunctionCompiler<'p> {
         self.emit(format!("(load_int r{position} 0)"));
         let item_register = self.scoped(item, item_at, &item_type, None);
         let index_register = index.map(|(index, at)| self.scoped(index, at, &Type::Int, None));
+        // The test is at the bottom, so a pass round takes one jump, not two.
         let (start, end) = (self.label("for"), self.label("end"));
-        self.place(&start);
-        let more = self.temp();
-        self.emit(format!("(lt_int r{more} r{position} r{length})"));
-        self.emit(format!("(jump_unless r{more} {end})"));
-        self.free();
+        if self.program.optimize {
+            self.emit(format!("(jump_ge_int r{position} r{length} {end})"));
+            self.place(&start);
+        } else {
+            self.place(&start);
+            let more = self.temp();
+            self.emit(format!("(lt_int r{more} r{position} r{length})"));
+            self.emit(format!("(jump_unless r{more} {end})"));
+            self.free();
+        }
         self.emit(format!("(get r{item_register} r{items} r{position})"));
         if let Some(index_register) = index_register {
             self.emit(format!("(move r{index_register} r{position})"));
@@ -1037,7 +1199,11 @@ impl<'p> FunctionCompiler<'p> {
         let result = self.loop_body(body, &next, &end);
         self.place(&next);
         self.emit(format!("(add_int_const r{position} r{position} 1)"));
-        self.emit(format!("(jump {start})"));
+        if self.program.optimize {
+            self.emit(format!("(jump_lt_int r{position} r{length} {start})"));
+        } else {
+            self.emit(format!("(jump {start})"));
+        }
         self.place(&end);
         self.assigned = before;
         for (name, _) in index.into_iter().chain([(item, item_at)]) {
@@ -1133,6 +1299,65 @@ impl<'p> FunctionCompiler<'p> {
         Ok(register)
     }
 
+    /// Jumps to `label` if `cond` is `holds`, comparing ints and jumping in
+    /// one instruction where it can.
+    fn jump_when(&mut self, cond: &Expr, holds: bool, line: usize, label: &str) -> Result<()> {
+        let general = if holds { "jump_if" } else { "jump_unless" };
+        let fused = match cond {
+            Expr::Binary(op, left, right, _) if self.program.optimize => {
+                let jump = if holds { comparison(op) } else { opposite(op) };
+                jump.map(|jump| (op, left, right, jump))
+            }
+            _ => None,
+        };
+        let Some((op, left, right, jump)) = fused else {
+            let cond = self.condition(cond, line)?;
+            self.emit(format!("({general} r{cond} {label})"));
+            return Ok(());
+        };
+        // Each operand is compiled once, then compared here if both are
+        // ints, or else as `binary` would.
+        let (left, right) = match (int_literal(left), int_literal(right)) {
+            (None, Some(k)) => {
+                let (x, t) = self.expr(left, None, None)?;
+                if t == Type::Int {
+                    self.emit(format!("({} r{x} {k} {label})", const_branch(jump)));
+                    return Ok(());
+                }
+                (Expr::Evaluated(x, t), (**right).clone())
+            }
+            (Some(k), None) => {
+                let (x, t) = self.expr(right, None, None)?;
+                if t == Type::Int {
+                    let jump = const_branch(mirrored(jump));
+                    self.emit(format!("({jump} r{x} {k} {label})"));
+                    return Ok(());
+                }
+                ((**left).clone(), Expr::Evaluated(x, t))
+            }
+            _ => {
+                let (a, ta) = self.expr(left, None, None)?;
+                let (b, tb) = self.expr(right, None, None)?;
+                if ta == Type::Int && tb == Type::Int {
+                    let (instruction, a, b) = match jump {
+                        "<" => ("jump_lt_int", a, b),
+                        ">" => ("jump_lt_int", b, a),
+                        ">=" => ("jump_ge_int", a, b),
+                        "<=" => ("jump_ge_int", b, a),
+                        "==" => ("jump_eq_int", a, b),
+                        _ => ("jump_ne_int", a, b),
+                    };
+                    self.emit(format!("({instruction} r{a} r{b} {label})"));
+                    return Ok(());
+                }
+                (Expr::Evaluated(a, ta), Expr::Evaluated(b, tb))
+            }
+        };
+        let (cond, _) = self.binary(op, &left, &right, line, None)?;
+        self.emit(format!("({general} r{cond} {label})"));
+        Ok(())
+    }
+
     fn if_statement(
         &mut self,
         cond: &Expr,
@@ -1141,8 +1366,7 @@ impl<'p> FunctionCompiler<'p> {
         line: usize,
     ) -> Result<bool> {
         let (otherwise_label, end) = (self.label("else"), self.label("end"));
-        let cond = self.condition(cond, line)?;
-        self.emit(format!("(jump_unless r{cond} {otherwise_label})"));
+        self.jump_when(cond, false, line, &otherwise_label)?;
         self.free();
         let before = self.assigned.clone();
         let then_terminates = self.block(then)?;
@@ -1173,49 +1397,53 @@ impl<'p> FunctionCompiler<'p> {
         } else {
             Some(self.local())
         };
-        let expected = self.expected_return();
+        let expected = self.return_type.clone();
+        let name = &self.function.name;
         let (mut register, actual) = match value {
+            None if expected != Type::Nil => {
+                return Err(error(line, format!("{name} must return {expected}")));
+            }
             None => {
                 let register = target.unwrap_or_else(|| self.temp());
                 self.emit(format!("(load_nil r{register})"));
                 (register, Type::Nil)
             }
-            Some(value) => self.expr(value, target, expected.as_ref())?,
+            // Compiled first, so an error in it is the one reported.
+            Some(value) if expected == Type::Nil => {
+                self.expr(value, target, None)?;
+                let name = &self.function.name;
+                return Err(error(
+                    line,
+                    format!("{name} has no return type, so it cannot return a value"),
+                ));
+            }
+            Some(value) => self.expr(value, target, Some(&expected))?,
         };
         match expected {
-            None => self.inferred = Some(actual),
-            Some(Type::Float) if actual == Type::Int => {
+            Type::Float if actual == Type::Int => {
                 let converted = target.unwrap_or_else(|| self.temp());
                 self.emit(format!("(to_float r{converted} r{register})"));
                 register = converted;
             }
             // A T or nil returns as a T?.
-            Some(Type::Optional(value)) if actual == Type::Nil || actual == *value => {}
-            Some(Type::Optional(value)) if *value == Type::Float && actual == Type::Int => {
+            Type::Optional(value) if actual == Type::Nil || actual == *value => {}
+            Type::Optional(value) if *value == Type::Float && actual == Type::Int => {
                 let converted = target.unwrap_or_else(|| self.temp());
                 self.emit(format!("(to_float r{converted} r{register})"));
                 register = converted;
             }
-            Some(expected) if actual != expected => {
+            expected if actual != expected => {
                 let name = &self.function.name;
-                if self.function.ret.is_none() {
-                    return Err(error(
-                        line,
-                        format!(
-                            "{name} returns both {expected} and {actual}; annotate its return type"
-                        ),
-                    ));
-                }
                 return Err(error(
                     line,
                     format!("{name} must return {expected}, not {actual}"),
                 ));
             }
-            Some(_) => {}
+            _ => {}
         }
         self.exit_protected(Transfer::Return {
             value: register,
-            ty: self.expected_return().unwrap_or(Type::Nil),
+            ty: self.return_type.clone(),
         });
         Ok(())
     }
@@ -1460,6 +1688,23 @@ impl<'p> FunctionCompiler<'p> {
         Ok((register, t))
     }
 
+    /// Records the operands of a folded int expression, all ints, as `expr`
+    /// records what it compiles.
+    fn record_ints(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Unary(_, operand, _) => self.record_ints(operand),
+            Expr::Binary(_, left, right, _) => {
+                self.record_ints(left);
+                self.record_ints(right);
+            }
+            _ => {}
+        }
+        let span = expr.span();
+        if span.end > span.start {
+            self.program.types.insert((span.start, span.end), Type::Int);
+        }
+    }
+
     fn expr_at(
         &mut self,
         expr: &Expr,
@@ -1480,6 +1725,17 @@ impl<'p> FunctionCompiler<'p> {
                     };
                     return Err(CompileError::new(format!("cannot negate {n}")));
                 };
+                let register = dst(self);
+                self.emit(format!("(load_int r{register} {value})"));
+                (register, Type::Int)
+            }
+            Expr::Unary(..) | Expr::Binary(..)
+                if self.program.optimize && int_literal(expr).is_some() =>
+            {
+                let value = int_literal(expr).expect("checked by the guard");
+                if self.program.analyzing {
+                    self.record_ints(expr);
+                }
                 let register = dst(self);
                 self.emit(format!("(load_int r{register} {value})"));
                 (register, Type::Int)
@@ -1543,9 +1799,14 @@ impl<'p> FunctionCompiler<'p> {
                 if op == "!" && t != Type::Bool {
                     return Err(error(*line, format!("cannot apply ! to {t}")));
                 }
+                if op == "~" && t != Type::Int {
+                    return Err(error(*line, format!("cannot apply ~ to {t}")));
+                }
                 let register = dst(self);
                 if op == "-" {
                     self.emit(format!("(neg_{t} r{register} r{value})"));
+                } else if op == "~" {
+                    self.emit(format!("(not_int r{register} r{value})"));
                 } else {
                     self.emit(format!("(not r{register} r{value})"));
                 }
@@ -1695,6 +1956,15 @@ impl<'p> FunctionCompiler<'p> {
                 self.emit(format!("(get r{register} r{object} r{key})"));
                 (register, result)
             }
+            Expr::Field(object, field, line) if self.is_math(object) => {
+                let Some(&(_, value)) = MATH_CONSTANTS.iter().find(|(name, _)| name == field)
+                else {
+                    return Err(error(line.line, format!("math has no constant {field}")));
+                };
+                let register = dst(self);
+                self.emit(format!("(load_float r{register} {value:?})"));
+                (register, Type::Float)
+            }
             Expr::Field(object, field, line) => {
                 let (object, t) = self.expr(object, None, None)?;
                 let (index, field_type) = self.field(&t, field, line.line)?;
@@ -1735,7 +2005,7 @@ impl<'p> FunctionCompiler<'p> {
         result.map(|(_, t)| t)
     }
 
-    /// A call to host function `name` (`query.Router` for `query[Router]`),
+    /// A call to host function `name` (`query.Router` for `query[Router]`, as the program knows it),
     /// for the host to check.
     fn host_call(
         &mut self,
@@ -1768,13 +2038,14 @@ impl<'p> FunctionCompiler<'p> {
             }
             None => (name, None, args, params),
         };
+        let function = self.program.host_names[function].clone();
         let args = args
             .iter()
             .zip(params)
             .map(|(arg, param)| self.host_arg(arg, param))
             .collect::<Result<_>>()?;
         Ok(HostCall {
-            function: function.to_string(),
+            function,
             record,
             args,
             named,
@@ -1874,7 +2145,7 @@ impl<'p> FunctionCompiler<'p> {
         line: usize,
         target: Option<Reg>,
     ) -> Result<(Reg, Type)> {
-        let ((a, ta), (b, tb)) = match constant_plan(op, left, right) {
+        let ((a, ta), (b, tb)) = match constant_plan(op, left, right, self.program.optimize) {
             None => (self.expr(left, None, None)?, self.expr(right, None, None)?),
             Some((instruction, negate, k, constant_on_right)) => {
                 let (other, literal) = if constant_on_right {
@@ -1911,6 +2182,24 @@ impl<'p> FunctionCompiler<'p> {
                 a = self.widen(a, &ta);
                 b = self.widen(b, &tb);
             }
+        }
+        // The float comparison may read both operands twice. Keep its
+        // result separate from the operands until both comparisons are done.
+        if suffix == "_float" && matches!(op, "<=" | ">=") {
+            let (left, right) = if op == "<=" { (a, b) } else { (b, a) };
+            let test = self.temp();
+            let end = self.label("compare");
+            self.emit(format!("(lt_float r{test} r{left} r{right})"));
+            self.emit(format!("(jump_if r{test} {end})"));
+            self.emit(format!("(eq_float r{test} r{left} r{right})"));
+            self.place(&end);
+            return Ok(match target {
+                Some(target) => {
+                    self.emit(format!("(move r{target} r{test})"));
+                    (target, result)
+                }
+                None => (test, result),
+            });
         }
         let register = target.unwrap_or_else(|| self.temp());
         match op {
@@ -1993,10 +2282,7 @@ impl<'p> FunctionCompiler<'p> {
             self.emit(format!("(load_nil r{register})"));
             return Ok((register, Type::Nil));
         }
-        if let Expr::Name(library, _) = receiver
-            && self.program.imports.get(library).map(String::as_str) == Some("torva.math")
-            && !self.locals.contains_key(library)
-        {
+        if self.is_math(receiver) {
             let (register, t) = self.math(name, args, line)?;
             return Ok(match target {
                 Some(target) if target != register => {
@@ -2068,11 +2354,17 @@ impl<'p> FunctionCompiler<'p> {
         })
     }
 
-    /// `math.abs(x)`, `math.min(a, b)`, `math.max(a, b)` or `math.round(x)`,
-    /// in a new temporary.
+    /// Whether `expr` names the math library, not a variable.
+    fn is_math(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Name(library, _)
+            if self.program.imports.get(library).map(String::as_str) == Some("torva.math")
+                && !self.locals.contains_key(library))
+    }
+
+    /// A call of one of `MATH_FUNCTIONS`, in a new temporary.
     fn math(&mut self, name: &str, args: &[Expr], line: usize) -> Result<(Reg, Type)> {
         let count = match name {
-            "abs" | "round" => 1,
+            "abs" | "round" | "floor" | "ceil" | "trunc" | "is_nan" | "is_finite" => 1,
             "min" | "max" => 2,
             _ => return Err(error(line, format!("math has no function {name}"))),
         };
@@ -2107,13 +2399,30 @@ impl<'p> FunctionCompiler<'p> {
                 self.emit(format!("(neg r{result} r{result})"));
                 t
             }
-            "round" => {
+            "is_nan" | "is_finite" => {
+                let (x, t) = values[0].clone();
+                if t == Type::Int {
+                    self.emit(format!("(load_bool r{result} {})", name == "is_finite"));
+                } else if name == "is_nan" {
+                    self.emit(format!("(ne_float r{result} r{x} r{x})"));
+                } else {
+                    // `x - x` is NaN only for an infinite or NaN `x`.
+                    self.emit(format!("(sub_float r{result} r{x} r{x})"));
+                    self.emit(format!("(eq_float r{result} r{result} r{result})"));
+                }
+                Type::Bool
+            }
+            "round" | "floor" | "ceil" | "trunc" => {
                 let (x, t) = values[0].clone();
                 if t == Type::Int {
                     self.emit(format!("(move r{result} r{x})"));
                 } else {
-                    self.emit(format!("(round_float r{result} r{x})"));
-                    self.emit(format!("(to_int r{result} r{result})"));
+                    // Converting to int truncates, so trunc needs nothing first.
+                    if name != "trunc" {
+                        self.emit(format!("({name}_float r{result} r{x})"));
+                    }
+                    let from = if name == "trunc" { x } else { result };
+                    self.emit(format!("(to_int r{result} r{from})"));
                 }
                 Type::Int
             }
@@ -2129,12 +2438,22 @@ impl<'p> FunctionCompiler<'p> {
                         "_float",
                     )
                 };
-                // min takes b if b < a; max takes b if a < b.
+                // min takes b if b < a; max takes b if a < b. A NaN `a`
+                // is kept, as no comparison with it holds, and a NaN `b` is
+                // taken, so either one makes the result NaN.
                 let take_b = self.temp();
                 let (left, right) = if name == "min" { (b, a) } else { (a, b) };
                 self.emit(format!("(lt{suffix} r{take_b} r{left} r{right})"));
                 self.emit(format!("(move r{result} r{a})"));
+                let taken = (t == Type::Float).then(|| self.label("take"));
+                if let Some(taken) = &taken {
+                    self.emit(format!("(jump_if r{take_b} {taken})"));
+                    self.emit(format!("(ne_float r{take_b} r{b} r{b})"));
+                }
                 self.emit(format!("(jump_unless r{take_b} {end})"));
+                if let Some(taken) = &taken {
+                    self.place(taken);
+                }
                 self.emit(format!("(move r{result} r{b})"));
                 t
             }
@@ -2297,12 +2616,19 @@ impl<'p> FunctionCompiler<'p> {
                 keywords.len()
             ));
         }
-        let (op, result) = match host {
-            Some(host) => ("call_host", host.ret.clone().unwrap_or(Type::Nil)),
-            None => (op, self.program.return_type(name, line)?),
+        let (op, result, callee) = match host {
+            Some(host) => (
+                "call_host",
+                host.ret.clone().unwrap_or(Type::Nil),
+                self.program.import_name(name),
+            ),
+            None => (op, self.program.returns[name].clone(), name.to_string()),
         };
         let register = target.unwrap_or_else(|| self.temp());
-        self.emit(format!("({op} r{register} {name} r{first} {})", args.len()));
+        self.emit(format!(
+            "({op} r{register} {callee} r{first} {})",
+            args.len()
+        ));
         Ok((register, result))
     }
 }

@@ -77,9 +77,25 @@ torva = { git = "https://github.com/travispaxton/torva" }
 - [Editors](https://github.com/travispaxton/torva/blob/main/docs/editors.md): completion, analysis, string languages and
   formatting.
 - [Sandboxing](https://github.com/travispaxton/torva/blob/main/docs/sandboxing.md): limits, failures and fuzzing.
+- [Module formats](https://github.com/travispaxton/torva/blob/main/docs/modules.md): the text and binary
+  forms modules save in, their instructions, and verification.
 
 [examples/](https://github.com/travispaxton/torva/tree/main/examples) has programs and hosts to run:
 `uv run examples/host.py` or `cargo run --example host`.
+
+## Upgrading from 0.3 to 0.4
+
+- Recompile saved text and binary modules from their Torva source to write
+  module format 1. Replace any cached copies before running them on 0.4.
+- Give every Torva function that returns a value an explicit return type,
+  such as `fn count() -> int`.
+- Update Rust `Builder::function` callbacks to take a `&Caller` before
+  their arguments. Use `|_, args|` if the callback only needs its arguments.
+  Asynchronous callbacks can get their caller from `reply.caller()`.
+- Recalibrate fuel limits. Fuel now costs one unit per VM instruction, up
+  from one per jump or call. Host callbacks may charge for their own work
+  through the same budget. `fuel_mode="control_flow"` charges much as 0.3
+  did.
 
 ## Development
 

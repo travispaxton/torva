@@ -15,7 +15,7 @@ use torva::{Value, VirtualMachine};
 let program = torva::compile(include_str!("host.tv"))?;
 let vm = VirtualMachine::builder()
     // Runs on the worker thread that calls it; keep it quick.
-    .function("log", |args| {
+    .function("log", |_, args| {
         if let [Value::Str(message)] = args {
             println!("[torva] {message}");
         }
@@ -53,11 +53,24 @@ $ cargo run --example host
 | `function(name, f)` | a host function that answers at once: `f(&[Value]) -> Result<Value, String>` |
 | `function_async(name, f)` | a host function that answers later: `f(Vec<Value>, Reply)`, then `reply.send(result)` from any thread |
 | `limits(Limits)` | the [limits](sandboxing.md) on each call |
+| `fuel_mode(FuelMode)` | how guests spend fuel when `Limits::fuel` is set |
 | `logger(f)` | gets what programs log: `f(Level, &str)` |
 | `trace(f)` | gets every instruction the VM runs, as a line of text |
 | `workers(n)` | worker threads; one per core if not set |
 | `build()` | the `VirtualMachine` |
 
+- A function named like `"db.query"` is in a library, which programs import
+  with `from db import query`. `build()` refuses any other kind of name, and
+  the libraries `torva` and `host`.
+- `function` callbacks get the `Caller` and the arguments; `function_async`
+  callbacks get the arguments and a `Reply`, whose `caller()` is the
+  `Caller`. Clone it to use it from another thread.
+- `caller.context::<T>()` is the context the run was given, if it's a `T`.
+- `caller.charge(n)` spends `n` of the run's [fuel](sandboxing.md) on the
+  function's own work, as it goes: at once, or bit by bit from a
+  long-running one. If the run can't afford it, it returns `Err`, so the
+  function can stop, and the run fails with `LimitExceeded` whatever the
+  function answers.
 - `function_async` callbacks don't hold up a worker thread while they wait.
 - Returning `Err(message)`, or sending it, raises a `HostError` the program
   can catch. So does panicking, dropping the `Reply` without answering, or
@@ -69,6 +82,10 @@ $ cargo run --example host
   function once; `vm.function(&module, name)` returns a `Function` to `call`
   many times, with the module's imports resolved once. Both fail if the
   module imports a function the VM wasn't given.
+- `vm.run_with(&module, name, args, context)` and
+  `function.call_with(args, context)` give the run a context, any
+  `Send + Sync` value, such as who the run is for. Its host functions, in its
+  tasks too, get it from `caller.context::<T>()`.
 - Both return a `Call`: `call.wait()` blocks for the result, and `Call` is
   also a `Future`, to `.await` in any async runtime. The result is
   `Result<Value, Exception>`; an `Exception` has the thrown `value`, such as
@@ -97,7 +114,7 @@ A `Signature` has `params`, `returns`, and:
   its types name the record as `Type::Record(TYPE_PARAM, ...)`;
 - `optional`: for an export the program may leave out;
 - `named`: for a host function that takes named arguments past its
-  parameters; its last parameter, a `map[str, any]`, gets them, and so does
+  parameters; its last parameter, a `map[str, any]` (`Type::Any`, which only host signatures use), gets them, and so does
   the Rust function, as its last argument.
 
 `check` gets each `HostCall` (`function`, `record`, `args`, `named` and
@@ -116,10 +133,11 @@ as `Type::Record(i, name)`.
 `module.to_text()` and `Module::from_text(text)` save and load a module in a
 readable text format, `to_bytes` and `from_bytes` in a compact binary one.
 Loading verifies the module again. The text format is the VM's own, and can
-be written by hand:
+be written by hand; [module formats](modules.md) describes both forms:
 
 ```rust
 let program = Module::from_text(r#"
+    (version 1)
     (import shout (params str) (returns str))
     (func main (params str) (returns str) (registers 2)
       (call_host r1 shout r0 1)

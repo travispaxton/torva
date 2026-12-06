@@ -34,6 +34,11 @@ statements, and `//` starts a comment that runs to the end of the line.
 | `Name` | a record, declared in the program or given by the host |
 | `T?` | a `T` or `nil` |
 
+Int literals can also be hex, `0xff`, or binary, `0b1010`. These give all 64
+bits, so `0xffffffffffffffff` is `-1`. Float literals have a decimal point,
+an exponent or both: `2.5`, `1e9`, `1.5e-3`. One too large for a float is
+`math.inf`.
+
 Lists, maps and records live in each fiber's own heap, which has its own
 garbage collector. They are copied when they pass to another task or to the
 host.
@@ -62,7 +67,7 @@ the error a `catch e { }` names: those belong to their loop or catch, and are
 gone after it, so two loops can each have an `x` of a different type. They
 can't take a name that's already a variable.
 
-`+=`, `-=`, `*=`, `/=` and `%=` assign to a variable, a list item or map
+`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=` assign to a variable, a list item or map
 entry, or a record field: `x += e` is `x = x + e`, with the same type rules,
 except that in `counts[key()] += 1` or `holder().n += 1` the object and key
 are evaluated once. The target must already exist.
@@ -77,11 +82,24 @@ From loosest to tightest:
 | `\|\|` | or |
 | `&&` | and |
 | `==` `!=` `<` `<=` `>` `>=` | comparison |
+| `\|` | bitwise or |
+| `^` | bitwise exclusive or |
+| `&` | bitwise and |
+| `<<` `>>` | shift left, shift right |
 | `+` `-` | addition, subtraction; `+` also joins strings |
 | `*` `/` `%` | multiplication, division, remainder; `/` of two `int`s is an `int` |
-| `-x` `!x` | negation, not |
+| `-x` `!x` `~x` | negation, not, bitwise not |
 
-Dividing an `int` by zero raises `DivisionByZero`.
+The bitwise operators take `int`s only, and bind tighter than comparison, so
+`x & 1 == 0` is `(x & 1) == 0`. Shifts work on the 64 bits of an `int` and
+never overflow: bits shifted out are lost, `x >> n` keeps `x`'s sign, and
+shifting by 64 or more gives `0`, or `-1` for `>>` of a negative number.
+Shifting by a negative count raises `ValueError`.
+
+Dividing by zero, or taking a remainder by zero, raises `DivisionByZero`,
+for `int`s and `float`s alike. Float arithmetic can still overflow to
+infinity, and `math.inf - math.inf` is NaN. When either operand is NaN,
+`!=` is true and every other comparison is false.
 
 ## Strings
 
@@ -112,8 +130,10 @@ fn greet(name: str, greeting: str = "hello") -> str {
 }
 ```
 
-Parameters need types. The return type may be left out, and is then worked
-out from the function's `return`s.
+Parameters need types. A function that returns a value declares its type,
+and every path through it must return one. A function with no return type
+returns nothing: a bare `return` leaves it early, and `return x` is an error.
+Variables inside a function need no types; they're inferred.
 
 A parameter can have a default, a literal that calls leaving it out pass
 instead: `greet("ann")`. Defaults are `nil`, `true`, `false`, numbers,
@@ -181,8 +201,8 @@ error kinds can be thrown.
 | Kind | Raised when |
 |---|---|
 | `TypeError` | a host function returns a value of the wrong type |
-| `ValueError` | a value is wrong for what it's given to, such as `int("x")` |
-| `DivisionByZero` | an `int` is divided by zero |
+| `ValueError` | a value is wrong for what it's given to, such as `int("x")` or a negative shift count |
+| `DivisionByZero` | a number is divided, or taken the remainder of, by zero |
 | `Overflow` | `int` arithmetic overflows |
 | `IndexError` | a list index is out of range, or `pop` on an empty list |
 | `KeyError` | a map has no such key |
@@ -220,14 +240,30 @@ a host function too.
 ## Imports
 
 ```go
-from host import log(message: str), fetch_price(item: str) -> float
+from host import log(message: str) as write_log, fetch_price(item: str) -> float
 from torva import task, math, log
 ```
 
-`from host import` declares functions the embedding program supplies, with
-their types, so calls to them are checked when compiling and again when the
-VM loads the program. A host that passes its functions to the compiler can
-leave the types out: `from host import fetch_price`.
+`from host import` declares functions the embedding program supplies. The
+compiler checks calls against the import signatures and compares those
+signatures with any the host supplied. If the host supplies a signature,
+the import can leave it out, as in `from host import fetch_price`. When the
+VM loads the module, it resolves imports to registered functions by name.
+
+A host can also group its functions into libraries by naming them
+`library.function`: a function the host names `db.query` is imported with
+`from db import query`. `torva` is Torva's own library, and `host` holds the
+host's functions named without one; a host can't add to either.
+
+`as` renames an import, so two with the same name can be used together. The
+import names `len`, `str`, `int` and `float` are reserved for built-in
+functions.
+
+```go
+from db import query
+from search import query as find
+from torva import math as m
+```
 
 ## Built-ins
 
@@ -250,8 +286,18 @@ Lists and maps index with `[]`: `xs[0]`, `counts["a"] = 1`.
 | Function | Returns |
 |---|---|
 | `math.abs(x)` | `x` without its sign, an `int` for an `int` |
-| `math.min(a, b)`, `math.max(a, b)` | the smaller or larger, an `int` if both are |
+| `math.min(a, b)`, `math.max(a, b)` | the smaller or larger, an `int` if both are; NaN if either is NaN |
 | `math.round(x)` | the nearest `int`, halves away from zero: `math.round(-2.5)` is `-3` |
+| `math.floor(x)`, `math.ceil(x)` | the nearest `int` below or above: `math.floor(-2.5)` is `-3` |
+| `math.trunc(x)` | the `int` part, toward zero: `math.trunc(-2.5)` is `-2` |
+| `math.is_nan(x)` | whether `x` is NaN; never for an `int` |
+| `math.is_finite(x)` | whether `x` is neither infinite nor NaN; always for an `int` |
+
+The rounding functions return an `int`, and raise `Overflow` for a NaN, an
+infinity or a `float` too large for one.
+
+and the `float` constants `math.inf` (infinity), `math.pi` and `math.e`.
+`best = math.inf` starts a search for the smallest value.
 
 `from torva import log` adds `log.debug`, `log.info`, `log.warning` and
 `log.error`, which each take a value of any type and hand it to the VM's

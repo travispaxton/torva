@@ -9,6 +9,7 @@ use std::time::Duration;
 use torva::{ErrorKind, Level, Module, Value, VirtualMachine};
 
 const PROGRAM: &str = r#"
+(version 1)
 (import add_one (params int) (returns int))
 (import slow_double (params int) (returns int))
 (import fails (params) (returns int))
@@ -48,7 +49,7 @@ const PROGRAM: &str = r#"
 
 fn vm() -> (VirtualMachine, Module) {
     let vm = VirtualMachine::builder()
-        .function("add_one", |args| match args {
+        .function("add_one", |_, args| match args {
             [Value::Int(n)] => Ok(Value::Int(n + 1)),
             _ => unreachable!("the verifier checked the argument types"),
         })
@@ -62,8 +63,8 @@ fn vm() -> (VirtualMachine, Module) {
                 }
             });
         })
-        .function("fails", |_| Err("out of cheese".into()))
-        .function("wrong", |_| Ok(Value::from("not an int")))
+        .function("fails", |_, _| Err("out of cheese".into()))
+        .function("wrong", |_, _| Ok(Value::from("not an int")))
         .workers(4)
         .build()
         .unwrap();
@@ -155,7 +156,7 @@ fn loading_checks_functions() {
 
 fn vm_with_extra() -> VirtualMachine {
     VirtualMachine::builder()
-        .function("nope", |_| Ok(Value::Nil))
+        .function("nope", |_, _| Ok(Value::Nil))
         .build()
         .unwrap()
 }
@@ -201,7 +202,7 @@ fn arguments_are_checked() {
 #[test]
 fn pending_calls_end_when_the_vm_drops() {
     let program = Module::from_text(
-        "(import never (params) (returns int))
+        "(version 1) (import never (params) (returns int))
          (func main (params) (returns int) (registers 1) (call_host r0 never r0 0) (ret r0))",
     )
     .unwrap();
@@ -251,9 +252,12 @@ fn traces_each_instruction() {
         ]
     );
     // Objects show their contents, strings are quoted, and calls show every
-    // argument.
+    // argument. The branch keeps `size` a call rather than inlined.
     let program = torva::compile(
-        "fn size(items: list[str], name: str) -> int { return len(items) }
+        "fn size(items: list[str], name: str) -> int {
+             if name == \"\" { return 0 }
+             return len(items)
+         }
          fn main() -> int { return size([\"a\", \"b\"], \"x\") }",
     )
     .unwrap();
@@ -302,15 +306,15 @@ fn stored_defaults_fill_in_left_out_arguments() {
     assert_eq!(error, "greet takes 1 to 4 arguments, got 0");
     for (bad, message) in [
         (
-            "(func f (params int) (defaults \"x\") (returns int) (registers 1) (ret r0))",
+            "(version 1) (func f (params int) (defaults \"x\") (returns int) (registers 1) (ret r0))",
             "parameter 0 of type int cannot default to \"x\"",
         ),
         (
-            "(func f (params int) (defaults 1 2) (returns int) (registers 1) (ret r0))",
+            "(version 1) (func f (params int) (defaults 1 2) (returns int) (registers 1) (ret r0))",
             "more defaults than parameters",
         ),
         (
-            "(func f (params list[int]) (defaults map) (returns nil) (registers 1) (ret r0))",
+            "(version 1) (func f (params list[int]) (defaults map) (returns nil) (registers 1) (ret r0))",
             "parameter 0 of type list[int] cannot default to map",
         ),
     ] {
@@ -352,6 +356,7 @@ fn programs_log_to_the_vm_logger() {
 }
 
 const TASKS: &str = r#"
+(version 1)
 (import pass (params any) (returns task[int]))
 (import slow (params) (returns int))
 (import done (params int) (returns nil))
@@ -392,14 +397,14 @@ const TASKS: &str = r#"
 
 fn task_vm(done: std::sync::mpsc::Sender<Value>) -> (VirtualMachine, Module) {
     let vm = VirtualMachine::builder()
-        .function("pass", |args| Ok(args[0].clone()))
+        .function("pass", |_, args| Ok(args[0].clone()))
         .function_async("slow", |_, reply| {
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(50));
                 reply.send(Ok(Value::Int(7)));
             });
         })
-        .function("done", move |args| {
+        .function("done", move |_, args| {
             done.send(args[0].clone()).unwrap();
             Ok(Value::Nil)
         })
@@ -438,6 +443,7 @@ fn tasks_outlive_the_run_that_started_them() {
 fn an_interrupted_host_call_is_dropped() {
     let program = Module::from_text(
         r#"
+(version 1)
 (import slow (params) (returns str))
 (import quick (params) (returns int))
 (func main (params) (returns int) (registers 3)
@@ -461,7 +467,7 @@ fn an_interrupted_host_call_is_dropped() {
                 reply.send(Ok(Value::from("late")));
             });
         })
-        .function("quick", |_| Ok(Value::Int(1)))
+        .function("quick", |_, _| Ok(Value::Int(1)))
         .build()
         .unwrap();
     let call = vm.run(&program, "main", vec![]).unwrap();
@@ -473,13 +479,13 @@ fn an_interrupted_host_call_is_dropped() {
 #[test]
 fn loading_is_bounded() {
     // Many registers and few joins: kept small.
-    let mut text = String::from("(func f (params) (returns int) (registers 65535)\n");
+    let mut text = String::from("(version 1) (func f (params) (returns int) (registers 65535)\n");
     text.push_str(&"  (load_int r0 1)\n".repeat(2000));
     text.push_str("  (ret r0))\n");
     let bytes = Module::from_text(&text).unwrap().to_bytes();
     assert!(Module::from_bytes(&bytes).is_ok());
     // A join at every instruction: refused.
-    let mut text = String::from("(func f (params) (returns int) (registers 65535)\n");
+    let mut text = String::from("(version 1) (func f (params) (returns int) (registers 65535)\n");
     for i in 0..2000 {
         text.push_str(&format!("  (jump L{i})\n  (label L{i})\n"));
     }
@@ -492,4 +498,66 @@ fn loading_is_bounded() {
         .err()
         .unwrap();
     assert_eq!(error, "line 1: nested too deeply");
+}
+
+#[test]
+fn host_function_names_are_checked() {
+    let build = |name: &str| {
+        VirtualMachine::builder()
+            .function(name, |_, _| Ok(Value::Nil))
+            .build()
+            .err()
+    };
+    assert_eq!(build("db.query"), None);
+    assert_eq!(
+        build("torva.query").unwrap(),
+        "\"torva.query\" is in library torva, which the host can't add to"
+    );
+    assert_eq!(
+        build("a.b.c").unwrap(),
+        "\"a.b.c\" is not a host function name, like query or db.query"
+    );
+}
+
+/// Who a run is for, in `run_with`'s context.
+struct User(&'static str);
+
+#[test]
+fn host_functions_get_the_run_context() {
+    let program = torva::compile(
+        "from host import who() -> str
+         from torva import task
+         fn direct() -> str { return who() }
+         fn in_task() -> str { return task.start(direct).wait() }",
+    )
+    .unwrap();
+    let vm = VirtualMachine::builder()
+        .function("who", |call, _| {
+            Ok(Value::from(
+                call.context::<User>().map_or("nobody", |u| u.0),
+            ))
+        })
+        .build()
+        .unwrap();
+    let run = |name: &str, user: Option<&'static str>| {
+        match user {
+            Some(user) => vm.run_with(&program, name, vec![], User(user)),
+            None => vm.run(&program, name, vec![]),
+        }
+        .unwrap()
+        .wait()
+        .unwrap()
+    };
+    assert_eq!(run("direct", Some("ann")), Value::from("ann"));
+    assert_eq!(run("in_task", Some("bo")), Value::from("bo"));
+    assert_eq!(run("direct", None), Value::from("nobody"));
+    let direct = vm.function(&program, "direct").unwrap();
+    let called = direct.call_with(vec![], User("cy")).unwrap().wait();
+    assert_eq!(called, Ok(Value::from("cy")));
+    // A context of another type isn't the one asked for.
+    let other = vm
+        .run_with(&program, "direct", vec![], 5_i64)
+        .unwrap()
+        .wait();
+    assert_eq!(other, Ok(Value::from("nobody")));
 }

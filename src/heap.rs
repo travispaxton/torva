@@ -1,7 +1,10 @@
 //! Each fiber's private heap of lists, maps and records, collected by mark and
 //! sweep. Objects are reached by index and never move, so registers holding
-//! `Value::Ref` stay valid; the fiber's registers are the only roots.
+//! `Value::Ref` stay valid. The fiber's registers and caught exception are roots.
 
+use std::collections::{HashMap, hash_map::Entry};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::mem;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -66,9 +69,51 @@ pub struct Heap {
     slots: Vec<Option<Object>>,
     free: Vec<u32>,
     marks: Vec<bool>,
-    /// Bytes of live and not yet collected objects.
+    /// Bytes of live and not yet collected objects, and of the strings in
+    /// `strings`.
     pub bytes: usize,
     next_collection: usize,
+    /// Whether to count strings: only under a memory limit.
+    pub counts_strings: bool,
+    /// One charge per string allocation reachable from this fiber.
+    strings: Option<Strings>,
+    /// Bytes of strings whose entries a newer string at the same address
+    /// took over, released at the next collection.
+    replaced: usize,
+}
+
+/// Tracked strings by address.
+type Strings = HashMap<usize, TrackedString, BuildHasherDefault<AddressHasher>>;
+
+/// Hashes an address: a keyed hash would cost more than the rest of
+/// creating a short string, and addresses come from the allocator.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_usize(&mut self, address: usize) {
+        self.write_u64(address as u64);
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        let mixed = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+struct TrackedString {
+    bytes: usize,
+    marked: bool,
 }
 
 impl Default for Heap {
@@ -79,6 +124,9 @@ impl Default for Heap {
             marks: Vec::new(),
             bytes: 0,
             next_collection: FIRST_COLLECTION,
+            counts_strings: false,
+            strings: None,
+            replaced: 0,
         }
     }
 }
@@ -99,6 +147,33 @@ impl Heap {
             }
         };
         (Value::Ref(handle), size)
+    }
+
+    /// Counts string `s` until a collection finds this fiber no longer
+    /// holds it, returning the bytes added.
+    pub fn string(&mut self, s: &Str) -> usize {
+        if !self.counts_strings || s.is_empty() {
+            return 0;
+        }
+        let strings = self.strings.get_or_insert_with(Strings::default);
+        let bytes = s.len();
+        let string = TrackedString {
+            bytes,
+            marked: false,
+        };
+        match strings.entry(Arc::as_ptr(s).addr()) {
+            Entry::Vacant(entry) => {
+                entry.insert(string);
+            }
+            // The same string again, or a freed one's address reused by one
+            // that costs the same: the charge already in place stands.
+            Entry::Occupied(entry) if entry.get().bytes == bytes => return 0,
+            // A freed string's address reused: its charge goes at the next
+            // collection.
+            Entry::Occupied(mut entry) => self.replaced += entry.insert(string).bytes,
+        }
+        self.bytes += bytes;
+        bytes
     }
 
     pub fn get(&self, handle: u32) -> Option<&Object> {
@@ -128,11 +203,12 @@ impl Heap {
         self.bytes >= self.next_collection
     }
 
-    /// Frees every object not reachable from `roots`, returning the bytes freed.
-    pub fn collect(&mut self, roots: &[Value]) -> usize {
+    /// Frees objects and string charges unreachable from the fiber's roots.
+    pub fn collect(&mut self, registers: &[Value], caught: Option<&Value>) -> usize {
         self.marks.clear();
         self.marks.resize(self.slots.len(), false);
-        let mut pending: Vec<u32> = roots.iter().filter_map(reference).collect();
+        let roots = registers.iter().chain(caught);
+        let mut pending: Vec<u32> = roots.clone().filter_map(reference).collect();
         while let Some(handle) = pending.pop() {
             let marked = &mut self.marks[handle as usize];
             if *marked {
@@ -150,7 +226,7 @@ impl Heap {
                 None => {}
             }
         }
-        let mut freed = 0;
+        let mut freed = mem::take(&mut self.replaced);
         for (handle, slot) in self.slots.iter_mut().enumerate() {
             if !self.marks[handle]
                 && let Some(object) = slot.take()
@@ -159,9 +235,53 @@ impl Heap {
                 self.free.push(handle as u32);
             }
         }
+        if let Some(strings) = &mut self.strings
+            && !strings.is_empty()
+        {
+            Self::mark_strings(strings, &self.slots, roots);
+            strings.retain(|_, string| {
+                if mem::take(&mut string.marked) {
+                    return true;
+                }
+                freed += string.bytes;
+                false
+            });
+        }
         self.bytes -= freed;
         self.next_collection = (self.bytes * 2).max(FIRST_COLLECTION);
         freed
+    }
+
+    /// Marks strings in the roots and in objects that survived the sweep.
+    fn mark_strings<'a>(
+        strings: &mut Strings,
+        slots: &[Option<Object>],
+        roots: impl Iterator<Item = &'a Value>,
+    ) {
+        let mut mark = |s: &Str| {
+            if let Some(string) = strings.get_mut(&Arc::as_ptr(s).addr()) {
+                string.marked = true;
+            }
+        };
+        roots.filter_map(string_value).for_each(&mut mark);
+        for object in slots.iter().flatten() {
+            match object {
+                Object::List(items) => items.iter().filter_map(string_value).for_each(&mut mark),
+                Object::Record(_, fields) => {
+                    fields.iter().filter_map(string_value).for_each(&mut mark);
+                }
+                Object::Map(entries) => {
+                    for (key, value) in entries {
+                        if let Key::Str(s) = key {
+                            mark(s);
+                        }
+                        if let Value::Str(s) = value {
+                            mark(s);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A standalone copy of `value` that can leave this fiber, of at most
@@ -281,6 +401,9 @@ impl Heap {
                     .map(|(key, value)| {
                         let key = Key::from_value(key)
                             .ok_or_else(|| format!("a {} cannot be a map key", key.type_name()))?;
+                        if let Key::Str(s) = &key {
+                            *bytes += self.string(s);
+                        }
                         Ok((key, self.import_at(value, record, depth + 1, bytes)?))
                     })
                     .collect::<Result<_, String>>()?,
@@ -298,6 +421,10 @@ impl Heap {
                 )
             }
             Value::Ref(_) => return Err("a heap reference cannot be copied in".into()),
+            Value::Str(s) => {
+                *bytes += self.string(s);
+                return Ok(value.clone());
+            }
             _ => return Ok(value.clone()),
         };
         let (value, size) = self.alloc(object);
@@ -364,6 +491,13 @@ pub fn standalone_size(value: &Value) -> usize {
 fn reference(value: &Value) -> Option<u32> {
     match value {
         Value::Ref(handle) => Some(*handle),
+        _ => None,
+    }
+}
+
+fn string_value(value: &Value) -> Option<&Str> {
+    match value {
+        Value::Str(s) => Some(s),
         _ => None,
     }
 }

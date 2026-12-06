@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let program = torva::compile(include_str!("host.tv"))?;
     let vm = VirtualMachine::builder()
         // Runs on the worker thread that calls it.
-        .function("log", |args| {
+        .function("log", |_, args| {
             if let [Value::Str(message)] = args {
                 println!("[torva] {message}");
             }

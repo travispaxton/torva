@@ -62,6 +62,8 @@ const OPS: &[(&str, &str)] = &[
     ("rem_float", "rrr"),
     ("neg_float", "rr"),
     ("round_float", "rr"),
+    ("floor_float", "rr"),
+    ("ceil_float", "rr"),
     ("unwrap", "rrt"),
     ("lt_float", "rrr"),
     ("eq_float", "rrr"),
@@ -75,6 +77,17 @@ const OPS: &[(&str, &str)] = &[
     ("gt_int_const", "rri"),
     ("eq_int_const", "rri"),
     ("ne_int_const", "rri"),
+    ("and_int", "rrr"),
+    ("or_int", "rrr"),
+    ("xor_int", "rrr"),
+    ("shl_int", "rrr"),
+    ("shr_int", "rrr"),
+    ("not_int", "rr"),
+    ("and_int_const", "rri"),
+    ("or_int_const", "rri"),
+    ("xor_int_const", "rri"),
+    ("shl_int_const", "rri"),
+    ("shr_int_const", "rri"),
 ];
 
 struct Signature {
@@ -96,7 +109,7 @@ fn program(u: &mut Unstructured) -> Result<(String, Vec<Signature>)> {
             })
         })
         .collect::<Result<_>>()?;
-    let mut text = String::new();
+    let mut text = String::from("(version 1)\n");
     for (f, sig) in signatures.iter().enumerate() {
         let regs = sig.registers;
         let reg = |u: &mut Unstructured| -> Result<String> {

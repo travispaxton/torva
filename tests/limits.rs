@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
-use torva::{ErrorKind, Exception, Limits, Module, Value, VirtualMachine};
+use torva::{ErrorKind, Exception, FuelMode, Limits, Module, Value, VirtualMachine};
 
 const PROGRAM: &str = r#"
+(version 1)
 (func spin (params) (returns nil) (registers 1)
   (label top)
   (jump top))
@@ -139,7 +140,7 @@ fn fuel() {
     );
     exceeded(run(&vm, "guarded_spin", vec![]), "fuel");
     // Tasks draw on the same fuel as the call that started them.
-    // Fibers running at once reserve their fuel, so they spend exactly it.
+    // Fibers running at once share the same fuel counter.
     for _ in 0..20 {
         let error = run(&vm, "four", vec![Value::Int(400)]).unwrap_err();
         assert!(
@@ -151,6 +152,295 @@ fn fuel() {
     }
     // Each call has its own budget, so the VM keeps working.
     assert_eq!(run(&vm, "burn", vec![Value::Int(100)]), Ok(Value::Int(100)));
+}
+
+#[test]
+fn parallel_fibers_can_spend_the_exact_fuel_limit() {
+    // 12 instructions in the caller plus four tasks of 4 * 100 + 4 each.
+    let vm = vm(Limits {
+        fuel: Some(1_628),
+        ..Limits::default()
+    });
+    for _ in 0..20 {
+        assert_eq!(run(&vm, "four", vec![Value::Int(100)]), Ok(Value::Int(400)));
+    }
+}
+
+#[test]
+fn fuel_counts_events_in_the_selected_mode() {
+    let program = Module::from_text(
+        "(version 1)
+         (func straight (params) (returns int) (registers 1)
+           (load_int r0 1)
+           (add_int_const r0 r0 1)
+           (ret r0))
+         (func count (params int) (returns int) (registers 3)
+           (load_int r1 0)
+           (label top)
+           (add_int_const r1 r1 1)
+           (lt_int r2 r1 r0)
+           (jump_if r2 top)
+           (ret r1))
+         (func calls (params) (returns int) (registers 1)
+           (call r0 straight r0 0)
+           (call r0 straight r0 0)
+           (ret r0))
+         (func catches (params int) (returns int) (registers 2)
+           (label start)
+           (div_int r1 r0 r0)
+           (label end)
+           (ret r1)
+           (label caught)
+           (load_int r1 7)
+           (ret r1)
+           (handler start end caught r1))",
+    )
+    .unwrap();
+    let run = |mode, fuel, name, args| {
+        let vm = VirtualMachine::builder()
+            .workers(1)
+            .limits(Limits {
+                fuel: Some(fuel),
+                ..Limits::default()
+            })
+            .fuel_mode(mode)
+            .build()
+            .unwrap();
+        vm.run(&program, name, args).unwrap().wait()
+    };
+    use FuelMode::{ControlFlow, Instructions};
+    for (mode, fuel, name, args, result) in [
+        (Instructions, 3, "straight", vec![], 2),
+        (Instructions, 302, "count", vec![Value::Int(100)], 100),
+        (Instructions, 9, "calls", vec![], 2),
+        (ControlFlow, 99, "count", vec![Value::Int(100)], 100),
+        (ControlFlow, 2, "calls", vec![], 2),
+        (ControlFlow, 1, "catches", vec![Value::Int(0)], 7),
+    ] {
+        assert_eq!(run(mode, fuel, name, args.clone()), Ok(Value::Int(result)));
+        exceeded(run(mode, fuel - 1, name, args), "fuel");
+    }
+    assert_eq!(run(ControlFlow, 0, "straight", vec![]), Ok(Value::Int(2)));
+}
+
+#[test]
+fn fuel_counts_events_once_across_waits() {
+    let program = Module::from_text(
+        "(version 1)
+         (import work (params) (returns int))
+         (func host_wait (params) (returns int) (registers 1)
+           (call_host r0 work r0 0)
+           (ret r0))
+         (func task_wait (params) (returns int) (registers 1)
+           (async r0 host_wait r0 0)
+           (await r0 r0)
+           (ret r0))
+         (func slot_wait (params) (returns int) (registers 2)
+           (async r0 host_wait r0 0)
+           (async r1 host_wait r1 0)
+           (await r0 r0)
+           (await r1 r1)
+           (ret r1))",
+    )
+    .unwrap();
+    let run = |mode, fuel, name| {
+        let vm = VirtualMachine::builder()
+            .workers(1)
+            .fuel_mode(mode)
+            .limits(Limits {
+                fuel: Some(fuel),
+                tasks: Some(1),
+                ..Limits::default()
+            })
+            .function("work", |_, _| Ok(Value::Int(7)))
+            .trace(|_| {})
+            .build()
+            .unwrap();
+        vm.run(&program, name, vec![]).unwrap().wait()
+    };
+    use FuelMode::{ControlFlow, Instructions};
+    for (mode, fuel, name) in [
+        (Instructions, 2, "host_wait"),
+        (Instructions, 5, "task_wait"),
+        (Instructions, 9, "slot_wait"),
+        (ControlFlow, 1, "host_wait"),
+        (ControlFlow, 2, "task_wait"),
+        (ControlFlow, 4, "slot_wait"),
+    ] {
+        assert_eq!(run(mode, fuel, name), Ok(Value::Int(7)));
+        exceeded(run(mode, fuel - 1, name), "fuel");
+    }
+}
+
+/// In control-flow mode, catching an interrupt costs a unit like catching
+/// any other error.
+#[test]
+fn control_flow_fuel_counts_a_caught_interrupt() {
+    let program = Module::from_text(
+        "(version 1)
+         (import wait (params) (returns int))
+         (func main (params) (returns int) (registers 2)
+           (label start)
+           (call_host r0 wait r0 0)
+           (label end)
+           (ret r0)
+           (label handler)
+           (load_int r0 1)
+           (ret r0)
+           (handler start end handler r1))",
+    )
+    .unwrap();
+    let run = |fuel| {
+        let (waiting, replies) = std::sync::mpsc::channel();
+        let vm = VirtualMachine::builder()
+            .workers(1)
+            .fuel_mode(FuelMode::ControlFlow)
+            .limits(Limits {
+                fuel: Some(fuel),
+                ..Limits::default()
+            })
+            .function_async("wait", move |_, reply| waiting.send(reply).unwrap())
+            .build()
+            .unwrap();
+        let call = vm.run(&program, "main", vec![]).unwrap();
+        // Held unanswered until the run ends.
+        let _reply = replies.recv().unwrap();
+        vm.interrupt();
+        call.wait()
+    };
+    // One for the host call and one for catching the interrupt.
+    assert_eq!(run(2), Ok(Value::Int(1)));
+    exceeded(run(1), "fuel");
+}
+
+#[test]
+fn host_charge_returns_the_result_before_the_host_continues() {
+    let program =
+        torva::compile("from host import work() -> int\nfn main() -> int { return work() }")
+            .unwrap();
+    let run = |fuel| {
+        let (charged, received) = std::sync::mpsc::channel();
+        let vm = VirtualMachine::builder()
+            .workers(1)
+            .limits(Limits {
+                fuel: Some(fuel),
+                ..Limits::default()
+            })
+            .function("work", move |caller, _| {
+                charged.send(caller.charge(2)).unwrap();
+                Ok(Value::Int(7))
+            })
+            .build()
+            .unwrap();
+        let result = vm.run(&program, "main", vec![]).unwrap().wait();
+        (received.try_recv().unwrap(), result)
+    };
+    let (charge, result) = run(2);
+    assert!(charge.unwrap_err().contains("fuel limit exceeded"));
+    exceeded(result, "fuel");
+    assert_eq!(run(4), (Ok(()), Ok(Value::Int(7))));
+}
+
+/// Host functions spend fuel on their own work with `charge`.
+#[test]
+fn hosts_charge_fuel() {
+    let program = torva::compile(
+        "from host import work(units: int) -> int
+         from torva import task
+         fn main(units: int) -> int { return work(units) }
+         fn twice(units: int) -> int {
+             a = task.start(main, units)
+             return work(units) + a.wait()
+         }",
+    )
+    .unwrap();
+    let vm = |mode, fuel: Option<u64>| {
+        VirtualMachine::builder()
+            .fuel_mode(mode)
+            .limits(Limits {
+                fuel,
+                ..Limits::default()
+            })
+            .function("work", |call, args| {
+                let [Value::Int(units)] = args else {
+                    unreachable!()
+                };
+                call.charge(*units as u64)?;
+                Ok(Value::Int(*units))
+            })
+            .build()
+            .unwrap()
+    };
+    let limited = vm(FuelMode::Instructions, Some(1_000));
+    let run = |name: &str, units: i64| {
+        limited
+            .run(&program, name, vec![Value::Int(units)])
+            .unwrap()
+            .wait()
+    };
+    assert_eq!(run("main", 900), Ok(Value::Int(900)));
+    assert_eq!(run("twice", 450), Ok(Value::Int(900)));
+    let error = run("main", 2_000).unwrap_err();
+    assert_eq!(error.value, Value::Error(ErrorKind::LimitExceeded));
+    assert!(
+        error
+            .message
+            .ends_with("fuel limit exceeded (1,000 of 1,000)"),
+        "{error}"
+    );
+    exceeded(run("twice", 600), "fuel");
+    // Without a fuel limit, charging always succeeds.
+    let unlimited = vm(FuelMode::ControlFlow, None);
+    let call = unlimited.run(&program, "main", vec![Value::Int(1 << 40)]);
+    assert_eq!(call.unwrap().wait(), Ok(Value::Int(1 << 40)));
+
+    let twice = |fuel| {
+        vm(FuelMode::ControlFlow, Some(fuel))
+            .run(&program, "twice", vec![Value::Int(1)])
+            .unwrap()
+            .wait()
+    };
+    assert_eq!(twice(5), Ok(Value::Int(2)));
+    exceeded(twice(4), "fuel");
+}
+
+/// A long-running host function can charge as it goes, from its own thread,
+/// and stop when the run is out of fuel; the run fails whatever it replies.
+#[test]
+fn hosts_charge_fuel_as_they_go() {
+    let program =
+        torva::compile("from host import crunch() -> int\nfn main() -> int { return crunch() }")
+            .unwrap();
+    let vm = VirtualMachine::builder()
+        .limits(Limits {
+            fuel: Some(10_000),
+            ..Limits::default()
+        })
+        .function_async("crunch", |_, reply| {
+            std::thread::spawn(move || {
+                let mut steps = 0;
+                while reply.caller().charge(100).is_ok() {
+                    steps += 1;
+                }
+                // Once the run has failed, every charge fails.
+                assert!(reply.caller().charge(1).is_err());
+                reply.send(Ok(Value::Int(steps)));
+            });
+        })
+        .build()
+        .unwrap();
+    let error = vm
+        .run(&program, "main", vec![])
+        .unwrap()
+        .wait()
+        .unwrap_err();
+    assert_eq!(error.value, Value::Error(ErrorKind::LimitExceeded));
+    assert!(
+        error
+            .message
+            .ends_with("fuel limit exceeded (10,000 of 10,000)"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -176,6 +466,116 @@ fn memory() {
     exceeded(run(&vm, "grow", vec![]), "memory");
     exceeded(run(&vm, "deep", vec![Value::Int(0)]), "memory");
     assert_eq!(run(&vm, "burn", vec![Value::Int(10)]), Ok(Value::Int(10)));
+}
+
+const STRINGS: &str = r#"
+(version 1)
+; Makes `n` strings of a hundred bytes, keeping them in a list if `keep`.
+(func strings (params int bool) (returns int) (registers 6)
+  (load_string r2 "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456")
+  (new_list r3 str r0 0)
+  (load_int r4 0)
+  (label top)
+  (jump_ge_int r4 r0 done)
+  (to_string r5 r4)
+  (add r5 r2 r5)
+  (jump_unless r1 next)
+  (append r3 r5)
+  (label next)
+  (add_int_const r4 r4 1)
+  (jump top)
+  (label done)
+  (ret r4))
+"#;
+
+#[test]
+fn freed_strings_stop_counting_against_memory() {
+    let vm = VirtualMachine::builder()
+        .limits(Limits {
+            memory: Some(100_000),
+            ..Limits::default()
+        })
+        .build()
+        .unwrap();
+    let strings = (vm, Module::from_text(STRINGS).unwrap());
+    let args = |keep| vec![Value::Int(10_000), Value::Bool(keep)];
+    assert_eq!(
+        run(&strings, "strings", args(false)),
+        Ok(Value::Int(10_000))
+    );
+    exceeded(run(&strings, "strings", args(true)), "memory");
+}
+
+#[test]
+fn shared_strings_count_only_while_reachable_from_the_fiber() {
+    let program = torva::compile(
+        r#"
+        from host import cached(index: int) -> str
+        from torva import task
+
+        fn greeting() -> str {
+            return "Hello from the worker. This is a single shared constant string."
+        }
+
+        fn task_results(n: int) -> int {
+            i = 0
+            while i < n {
+                reply = task.start(greeting)
+                message = reply.wait()
+                i += 1
+            }
+            return i
+        }
+
+        fn cached_results(n: int, keep: bool) -> int {
+            seen: map[str, int] = {}
+            i = 0
+            while i < n {
+                key = cached(i)
+                if keep { seen[key] = i }
+                i += 1
+            }
+            return i
+        }
+        "#,
+    )
+    .unwrap();
+    let cache: Vec<Value> = (0..100).map(|i| Value::from(format!("{i:0128}"))).collect();
+    let vm = VirtualMachine::builder()
+        .workers(1)
+        .limits(Limits {
+            memory: Some(4_096),
+            ..Limits::default()
+        })
+        .function("cached", move |_, args| {
+            let [Value::Int(index)] = args else {
+                unreachable!()
+            };
+            Ok(cache[*index as usize].clone())
+        })
+        .build()
+        .unwrap();
+    let vm = loaded(vm, program);
+    assert_eq!(
+        run(&vm, "task_results", vec![Value::Int(100)]),
+        Ok(Value::Int(100))
+    );
+    assert_eq!(
+        run(
+            &vm,
+            "cached_results",
+            vec![Value::Int(100), Value::Bool(false)]
+        ),
+        Ok(Value::Int(100))
+    );
+    exceeded(
+        run(
+            &vm,
+            "cached_results",
+            vec![Value::Int(30), Value::Bool(true)],
+        ),
+        "memory",
+    );
 }
 
 #[test]
@@ -226,14 +626,14 @@ fn cores() {
 #[test]
 fn host_panics_and_silence() {
     let program = Module::from_text(
-        "(import boom (params) (returns int))
+        "(version 1) (import boom (params) (returns int))
          (import silent (params) (returns int))
          (func boom_once (params) (returns int) (registers 1) (call_host r0 boom r0 0) (ret r0))
          (func wait (params) (returns int) (registers 1) (call_host r0 silent r0 0) (ret r0))",
     )
     .unwrap();
     let vm = VirtualMachine::builder()
-        .function("boom", |_| panic!("kaboom"))
+        .function("boom", |_, _| panic!("kaboom"))
         .function_async("silent", |_, reply| std::mem::forget(reply))
         .limits(Limits {
             host_time: Some(Duration::from_millis(50)),
@@ -263,7 +663,7 @@ fn host_panics_and_silence() {
 #[test]
 fn host_times_per_function() {
     let program = Module::from_text(
-        "(import slow (params) (returns int))
+        "(version 1) (import slow (params) (returns int))
          (import quick (params) (returns int))
          (func call_slow (params) (returns int) (registers 1) (call_host r0 slow r0 0) (ret r0))
          (func call_quick (params) (returns int) (registers 1) (call_host r0 quick r0 0) (ret r0))",
@@ -310,7 +710,7 @@ fn host_times_per_function() {
 fn handler_loops_are_limited() {
     let program = || {
         Module::from_text(
-            "(func retry (params) (returns int) (registers 1)
+            "(version 1) (func retry (params) (returns int) (registers 1)
                (label start)
                (call r0 retry r0 0)
                (label end)
@@ -342,6 +742,7 @@ fn handler_loops_are_limited() {
 }
 
 const HEAP: &str = r#"
+(version 1)
 (import big (params) (returns list[int]))
 
 ; Leaves garbage near the memory limit, so storing the host's list collects.
@@ -372,7 +773,7 @@ const HEAP: &str = r#"
 
 fn heap_vm() -> Loaded {
     let vm = VirtualMachine::builder()
-        .function("big", |_| {
+        .function("big", |_, _| {
             Ok(Value::List(std::sync::Arc::new(
                 (0..1000).map(Value::Int).collect(),
             )))

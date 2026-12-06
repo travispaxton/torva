@@ -11,7 +11,9 @@ use crate::program::Type;
 /// A string literal passed to a function as a whole argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StringArg {
-    /// The function: `query` for `query[Account]("...")`.
+    /// The function: `query` for `query[Account]("...")`. For a host function
+    /// it's the host's name: `db.query` for `find` in
+    /// `from db import query as find`.
     pub function: String,
     /// The record a generic call names: `Account` for `query[Account]("...")`.
     pub record: Option<String>,
@@ -61,9 +63,62 @@ pub type Strings<'a> = dyn FnMut(&StringArg, usize) -> Option<Vec<super::Member>
 /// a named function, as `f("...")` or `f[Record]("...")`, in order.
 pub fn string_args(source: &str) -> Vec<StringArg> {
     let tokens = lex(source).tokens;
+    let hosts = host_names(&tokens);
     (0..tokens.len())
-        .filter_map(|i| string_arg(&tokens, i))
+        .filter_map(|i| string_arg(&tokens, i, &hosts))
         .collect()
+}
+
+/// The host's name for each host function `tokens` import, by the name the
+/// program knows it by.
+fn host_names(tokens: &[Token]) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if token.kind != Kind::Keyword || token.text != "from" || !token.starts_line {
+            continue;
+        }
+        let Some(library) = tokens.get(i + 1).filter(|t| t.kind == Kind::Name) else {
+            continue;
+        };
+        if library.text == "torva" {
+            continue;
+        }
+        let mut depth = 0;
+        let mut name = None;
+        for pair in tokens[i + 1..].windows(2) {
+            let (previous, token) = (&pair[0], &pair[1]);
+            if token.kind == Kind::Eof || (token.starts_line && previous.text != ",") {
+                break;
+            }
+            match token.text.as_str() {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth -= 1,
+                _ => {}
+            }
+            if depth != 0 || token.kind != Kind::Name {
+                continue;
+            }
+            match previous.text.as_str() {
+                "import" | "," => {
+                    let host = if library.text == "host" {
+                        token.text.clone()
+                    } else {
+                        format!("{}.{}", library.text, token.text)
+                    };
+                    names.insert(token.text.clone(), host);
+                    name = Some(&token.text);
+                }
+                // Renamed, it's known only by its new name.
+                "as" => {
+                    if let Some(host) = name.take().and_then(|name| names.remove(name)) {
+                        names.insert(token.text.clone(), host);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    names
 }
 
 /// The string argument byte `at` is inside, if any: past its opening quote,
@@ -78,11 +133,11 @@ pub(super) fn string_arg_at(tokens: &[Token], at: usize) -> Option<StringArg> {
         };
         token.offset < at && inside
     })?;
-    string_arg(tokens, i)
+    string_arg(tokens, i, &host_names(tokens))
 }
 
 /// The string argument `tokens[i]` is, if it is one.
-fn string_arg(tokens: &[Token], i: usize) -> Option<StringArg> {
+fn string_arg(tokens: &[Token], i: usize, hosts: &HashMap<String, String>) -> Option<StringArg> {
     let token = &tokens[i];
     let closed = token.kind == Kind::Str;
     if !closed && !(token.kind == Kind::Error && token.text.starts_with(['"', '`'])) {
@@ -150,7 +205,7 @@ fn string_arg(tokens: &[Token], i: usize) -> Option<StringArg> {
         token.text.len()
     };
     Some(StringArg {
-        function: name.text.clone(),
+        function: hosts.get(&name.text).unwrap_or(&name.text).clone(),
         record,
         index,
         text: token.text[1..end].to_string(),

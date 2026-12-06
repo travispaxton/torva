@@ -9,6 +9,7 @@
 //! continues an expression.
 
 use super::cst::{SyntaxKind, SyntaxToken};
+use super::syntax::COMPOUND;
 use super::{Result, syntax_tree};
 
 /// `source` in the standard layout; an error if it doesn't lex or parse.
@@ -134,7 +135,7 @@ fn continues_expression(token: &SyntaxToken) -> bool {
         && match parent.kind() {
             SyntaxKind::BinaryExpr => true,
             SyntaxKind::AssignStmt | SyntaxKind::SetStmt | SyntaxKind::Param => {
-                matches!(token.text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=")
+                token.text() == "=" || COMPOUND.contains(&token.text())
             }
             _ => false,
         }
