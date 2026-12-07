@@ -83,6 +83,13 @@ torva = { git = "https://github.com/travispaxton/torva" }
 [examples/](https://github.com/travispaxton/torva/tree/main/examples) has programs and hosts to run:
 `uv run examples/host.py` or `cargo run --example host`.
 
+## Upgrading from 0.4 to 0.5
+
+- Modules saved by 0.5 use module format 2, which 0.4 can't load. 0.5 still
+  loads modules saved by 0.4.
+- In Python, the `Span` type of a hover's definition is now `Definition`,
+  with a `module` field: the path of the module it's in, or `None`.
+
 ## Upgrading from 0.3 to 0.4
 
 - Recompile saved text and binary modules from their Torva source to write

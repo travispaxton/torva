@@ -238,7 +238,7 @@ fn generic_host_functions() {
         fn main() -> list[Point] { return select[Point](\"x\") }";
     let program = compile_with(source, &hosts, &HashMap::new(), &records).unwrap();
     let text = program.to_text();
-    assert!(text.starts_with("(version 1)\n\n(host_record Point (x float))\n(import select[Point] (params str str) (returns list[Point]))"), "{text}");
+    assert!(text.starts_with("(version 2)\n\n(host_record Point (x float))\n(import select[Point] (params str str) (returns list[Point]))"), "{text}");
     // The import keeps its host flag through the binary format.
     let again = Module::from_bytes(&program.to_bytes()).unwrap();
     assert!(again.records()[0].host);
@@ -582,4 +582,11 @@ fn small_functions_are_inlined() {
             .contains("overflow")
     );
     assert_eq!(run("half", vec![Value::Int(7)]), Ok(Value::Int(3)));
+}
+
+#[test]
+fn record_names_a_variable_but_where_it_declares_one() {
+    // A parameter called record wants its host record; a declared one doesn't.
+    let source = "record Point { x: int }\nfn f(record: User, p: Point) { }";
+    assert_eq!(wanted_records(source).unwrap(), ["User"]);
 }

@@ -19,6 +19,9 @@
 //!
 //! Directives (`label`, `handler`, `line`) may appear anywhere in a function
 //! body. `(line N)` says the instructions after it come from source line N.
+//!
+//! A function errors name otherwise than its own name says so after it:
+//! `(func sales__pricing__discount (shown sales.pricing.discount) ...)`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
@@ -181,6 +184,7 @@ pub fn parse(text: &str) -> Result<Module, String> {
             code,
             handlers,
             lines,
+            shown: h.shown,
         });
     }
     Module::new(
@@ -354,6 +358,7 @@ pub(crate) fn quote(out: &mut String, s: &str) {
 
 struct Header<'a> {
     name: &'a str,
+    shown: Option<String>,
     line: usize,
     params: Vec<Type>,
     defaults: Vec<Value>,
@@ -418,8 +423,8 @@ fn default_value(form: &Sexp) -> Option<Value> {
     })
 }
 
-/// `(func NAME (params TYPE...) [(defaults VALUE...)] (returns TYPE)
-/// (registers N) BODY...)`
+/// `(func NAME [(shown NAME)] (params TYPE...) [(defaults VALUE...)]
+/// (returns TYPE) (registers N) BODY...)`
 fn header<'a>(form: &'a Sexp, names: &Names) -> Result<Header<'a>, String> {
     let line = form.line();
     let expected = || {
@@ -428,7 +433,21 @@ fn header<'a>(form: &'a Sexp, names: &Names) -> Result<Header<'a>, String> {
         )
     };
     let items = form.list().ok_or_else(expected)?;
-    let [keyword, name, params, rest @ ..] = items else {
+    let [keyword, name, rest @ ..] = items else {
+        return Err(expected());
+    };
+    let (shown, rest) = match rest {
+        [first, rest @ ..]
+            if first.list().and_then(|l| l.first()).and_then(Sexp::atom) == Some("shown") =>
+        {
+            let [shown] = clause(first, "shown", &expected)?[..] else {
+                return Err(expected());
+            };
+            (Some(shown.to_string()), rest)
+        }
+        _ => (None, rest),
+    };
+    let [params, rest @ ..] = rest else {
         return Err(expected());
     };
     let (defaults, rest) = match rest {
@@ -464,6 +483,7 @@ fn header<'a>(form: &'a Sexp, names: &Names) -> Result<Header<'a>, String> {
     };
     Ok(Header {
         name,
+        shown,
         line,
         params,
         defaults,
@@ -690,9 +710,13 @@ pub fn print(program: &Module) -> String {
             let values: Vec<String> = function.defaults.iter().map(default_text).collect();
             format!(" (defaults {})", values.join(" "))
         };
+        let shown = match &function.shown {
+            Some(shown) => format!(" (shown {shown})"),
+            None => String::new(),
+        };
         let _ = write!(
             out,
-            "(func {} (params{}{}){defaults} (returns {}) (registers {})",
+            "(func {}{shown} (params{}{}){defaults} (returns {}) (registers {})",
             function.name,
             if params.is_empty() { "" } else { " " },
             params.join(" "),

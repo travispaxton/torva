@@ -216,3 +216,32 @@ fn closes_blocks_on_their_own_lines() {
         "fn f(xs: list[int]) {\n    for x in xs {\n        log(x)\n    }\n}\n\nfn g() { if true { h() } }\n"
     );
 }
+
+#[test]
+fn separates_statements() {
+    for source in [
+        "fn f() { g() g() }",
+        "fn f() { x = 1 g() }",
+        "fn f(xs: list[int]) {\n    for x in xs {\n        g()\n    } return\n}",
+        "fn f() {\n    g(`\n    `) g()\n}",
+    ] {
+        let wanted = "expected a new line or ; between statements";
+        // Compiling, and in an editor's tree, which goes on past it.
+        let error = torva::compile(&format!("fn g() {{}}\n{source}"))
+            .err()
+            .expect("an error");
+        assert!(error.to_string().contains(wanted), "{source}: {error}");
+        let (_, errors) = torva::syntax_tree(source);
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        assert!(errors[0].to_string().contains(wanted), "{source}");
+    }
+    for source in [
+        "fn f() { g(); g() }",
+        "fn f() {\n    g()\n    g()\n}",
+        "fn f(x: int) { if x > 1 { g() } else { g() } }",
+        "fn f() { try { g() } catch e { g() } finally { g() } }",
+        "fn f() { if true { return } }",
+    ] {
+        torva::compile(&format!("fn g() {{}}\n{source}")).unwrap();
+    }
+}

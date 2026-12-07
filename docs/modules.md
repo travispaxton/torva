@@ -44,7 +44,8 @@ functions:
 
 - **`(version n)`** is the module's format version. Torva refuses a module
   with no version or one newer than it reads. Format 1 is the first, read by
-  Torva 0.4 and on; the version goes up when the format changes or an
+  Torva 0.4 and on; format 2, written by Torva 0.5 and on, adds functions'
+  shown names. The version goes up when the format changes or an
   instruction's meaning does.
 - **`(record Name (field type)...)`** declares a record and its fields, in
   order. A record the host declared is written `host_record`, so a host can
@@ -57,6 +58,10 @@ functions:
   the rest of its `n` registers start as `nil`. `(defaults ...)` after
   `params` gives the last parameters' defaults: `nil`, `true`, `false`, a
   number, a string, `list` (an empty list) or `map` (an empty map).
+  `(shown name)` right after the function's name gives the name errors
+  show for it, when that isn't its own: a function linked in from a Torva
+  module is `(func sales__pricing__discount (shown sales.pricing.discount)
+  ...)`.
 
 Names start with a letter or `_` and go on with letters, digits and `_`.
 
@@ -169,7 +174,8 @@ records:   count, each record's name, then for each record:
 types:     count, then each type
 imports:   count, then each import's name, parameter count, parameter
            types and return type
-functions: count, then each function's name, parameter count, parameter
+functions: count, then each function's name, shown name (empty if
+           it has none; not in format 1), parameter count, parameter
            types, default count, defaults, return type, register count,
            instruction count, instructions, handler count, handlers
            (start, end, target, register), line count, lines (start, line)

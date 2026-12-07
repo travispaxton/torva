@@ -16,8 +16,12 @@ use crate::program::{MAX_TYPE_DEPTH, Type};
 
 pub const KEYWORDS: &[&str] = &[
     "fn", "if", "else", "while", "return", "true", "false", "nil", "from", "import", "try",
-    "catch", "finally", "throw", "record", "for", "in", "break", "continue", "as",
+    "catch", "finally", "throw", "for", "in", "break", "continue", "as",
 ];
+
+/// Starts a record's declaration, `record NAME { ... }`, but is a name
+/// anywhere else: `record = new[0]`.
+pub const RECORD: &str = "record";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -334,6 +338,19 @@ fn lex_at(source: &str, base: usize, first_line: usize) -> Lexed {
             Kind::Op | Kind::Eof => SyntaxKind::Op,
         };
         lexed.raw.push(RawToken { kind, text });
+    }
+    // `record` is the keyword where it declares one: a name follows it.
+    for i in 1..lexed.tokens.len() {
+        let (before, after) = lexed.tokens.split_at_mut(i);
+        let (token, next) = (&mut before[i - 1], &after[0]);
+        if token.kind == Kind::Name
+            && token.text == RECORD
+            && next.kind == Kind::Name
+            && !next.starts_line
+        {
+            token.kind = Kind::Keyword;
+            lexed.raw[token.raw].kind = SyntaxKind::Keyword;
+        }
     }
     lexed.tokens.push(Token {
         kind: Kind::Eof,
@@ -983,7 +1000,8 @@ impl Parser {
             let checkpoint = self.checkpoint();
             let parsed = if self.at("from") {
                 self.import().map(|i| source.imports.push(i))
-            } else if self.at("record") {
+            } else if self.peek(0).text == RECORD {
+                // Mid-edit, `record` with no name yet is a record too.
                 self.record().map(|r| source.records.push(r))
             } else {
                 self.function().map(|f| source.functions.push(f))
@@ -1078,7 +1096,13 @@ impl Parser {
     fn import(&mut self) -> Result<Import> {
         let checkpoint = self.checkpoint();
         let line = self.expect("from")?.line;
-        let library = self.name()?.text;
+        // A module's path is dotted: `from sales.pricing import discount`.
+        let mut library = self.name()?.text;
+        while self.at(".") && !self.peek(0).starts_line {
+            self.advance();
+            library.push('.');
+            library.push_str(&self.name()?.text);
+        }
         self.expect("import")?;
         let mut names = vec![self.imported()?];
         while self.at(",") {
@@ -1128,7 +1152,7 @@ impl Parser {
     /// `record NAME { FIELD: TYPE, ... }`
     fn record(&mut self) -> Result<RecordDecl> {
         let checkpoint = self.checkpoint();
-        self.expect("record")?;
+        self.advance();
         let name = self.name()?.text;
         self.expect("{")?;
         let mut fields: Vec<(String, Type)> = Vec::new();
@@ -1295,7 +1319,12 @@ impl Parser {
                 let checkpoint = self.checkpoint();
                 self.stranded.clear();
                 match self.statement() {
-                    Ok(stmt) => body.push(stmt),
+                    Ok(stmt) => {
+                        body.push(stmt);
+                        if let Err(e) = self.separated() {
+                            self.report(e);
+                        }
+                    }
                     Err(e) => {
                         self.report(e);
                         body.push(Stmt::Partial {
@@ -1310,11 +1339,22 @@ impl Parser {
                 }
             } else {
                 body.push(self.statement()?);
+                self.separated()?;
             }
         }
         self.expect("}")?;
         self.wrap(block, SyntaxKind::Block);
         Ok(body)
+    }
+
+    /// After a statement: a line break or `;` before the next one, or the
+    /// end of the block.
+    fn separated(&self) -> Result<()> {
+        let next = self.peek(0);
+        if next.starts_line || next.kind == Kind::Eof || self.at("}") || self.at(";") {
+            return Ok(());
+        }
+        Err(self.error("expected a new line or ; between statements"))
     }
 
     /// The variables the statement at token `start` assigns, from its first

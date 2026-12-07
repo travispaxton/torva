@@ -39,9 +39,9 @@ mod vm;
 mod python;
 
 pub use compiler::{
-    Analysis, Arg, Check, CompileError, Completion, HostCall, Hover, Member, NamedArg, Signature,
-    StringArg, Strings, TYPE_PARAM, analyze, compile, compile_checked, compile_to_text,
-    compile_with, complete, cst, format, string_args, syntax_tree, wanted_records,
+    Analysis, Arg, Check, CompileError, Completion, HostCall, Hover, Member, Modules, NamedArg,
+    Signature, StringArg, Strings, TYPE_PARAM, analyze, compile, compile_checked, compile_modules,
+    compile_to_text, compile_with, complete, cst, format, string_args, syntax_tree, wanted_records,
 };
 pub use limits::{FuelMode, Limits};
 pub use program::{Module, RecordDef, Type};

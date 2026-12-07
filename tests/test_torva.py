@@ -434,12 +434,17 @@ def test_format_versions() -> None:
     func = "(func f (params) (returns nil) (registers 1) (ret r0))"
     with pytest.raises(ValueError, match=r"line 1: expected \(version N\) first"):
         torva.Module.from_text(func)
-    with pytest.raises(ValueError, match="line 1: module format 2 is not one"):
-        torva.Module.from_text(f"(version 2) {func}")
+    with pytest.raises(ValueError, match="line 1: module format 3 is not one"):
+        torva.Module.from_text(f"(version 3) {func}")
     binary = torva.Module.from_text(f"(version 1) {func}").to_bytes()
-    assert binary.startswith(b"TVM\x00\x01")
-    with pytest.raises(ValueError, match="module format 2 is not one"):
-        torva.Module.from_bytes(b"TVM\x00\x02" + binary[5:])
+    assert binary.startswith(b"TVM\x00\x02")
+    with pytest.raises(ValueError, match="module format 3 is not one"):
+        torva.Module.from_bytes(b"TVM\x00\x03" + binary[5:])
+    # Format 1 had no shown names: a function's comes right after its name.
+    name = binary.index(b"\x01f") + 2
+    assert binary[name] == 0
+    old = b"TVM\x00\x01" + binary[5:name] + binary[name + 1 :]
+    assert torva.Module.from_bytes(old).to_bytes() == binary
     with pytest.raises(ValueError, match="from before format versions"):
         torva.Module.from_bytes(b"TRVB" + binary[5:])
 

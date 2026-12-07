@@ -238,6 +238,7 @@ def complete(
     records: Iterable[type[Record]] | None = None,
     resolve: Callable[[str], type[Record] | None] | None = None,
     strings: Mapping[str, StringLanguage] | None = None,
+    modules: Callable[[str], str | None] | Mapping[str, str] | None = None,
 ) -> Completion | None:
     """What can follow the `.` before `offset`, a count of characters into
     `source`, for an editor: after `account.` or `account.na`, the fields of
@@ -247,8 +248,11 @@ def complete(
     isn't imported yet; in a string passed to host function `f`, what
     `strings[f].complete` says. The source may be mid-edit: what doesn't
     parse or compile is skipped. None if there's no `.` there, or the value
-    before it can't be typed. `host`, `exports`, `records` and `resolve` are
-    as for `compile`."""
+    before it can't be typed. `host`, `exports`, `records`, `resolve` and
+    `modules` are as for `compile`. With `modules` a mapping, an import's
+    path completes to its paths: after `from` and each `.`, their next
+    names; and after `from sales.pricing import`, what the module defines,
+    and the modules in it."""
 
 class Highlight(TypedDict):
     start: int
@@ -281,15 +285,20 @@ class Described(TypedDict):
     """Its definition, as source: `record Point { x: int, y: int }` or
     `fn length(p: Point) -> float`. None for a variable, whose type is in
     `types`."""
-    definition: Span | None
+    definition: Definition | None
     """For a record, function, record field or variable the source defines,
     where its name is in its definition, for go-to-definition: a variable's
-    is where its function first binds it."""
+    is where its function first binds it. For a function or record from a
+    module, where it is in the module's source; for a module imported
+    whole, its start."""
 
-class Span(TypedDict):
+class Definition(TypedDict):
     start: int
     """Where it starts and ends, in characters."""
     end: int
+    module: str | None
+    """The module whose source it's in, by its path; None for the source
+    analyzed."""
 
 class Analysis(TypedDict):
     errors: list[Problem]
@@ -302,6 +311,8 @@ class Analysis(TypedDict):
     hovers: list[Described]
     """What the names of records, functions, fields and variables are, in
     order."""
+    modules: dict[str, str]
+    """The source of each module a hover's definition is in, by its path."""
 
 def analyze(
     source: str,
@@ -311,14 +322,18 @@ def analyze(
     resolve: Callable[[str], type[Record] | None] | None = None,
     checks: Mapping[str, Callable[..., object]] | None = None,
     strings: Mapping[str, StringLanguage] | None = None,
+    modules: Callable[[str], str | None] | Mapping[str, str] | None = None,
 ) -> Analysis:
     """Everything wrong with `source`, which may be mid-edit, for an editor:
     what doesn't lex, parse or compile, going on past each error, and the
     type of each expression that compiles. `checks` run on the host calls in
     the functions that compile; their errors are about the whole call.
     `strings` gives the languages of strings passed to host functions, which
-    say where to color them. `host`, `exports`, `records`, `resolve` and
-    `checks` are as for `compile`."""
+    say where to color them. `host`, `exports`, `records`, `resolve`,
+    `checks` and `modules` are as for `compile`. With `modules`, only the
+    program's own functions are analyzed: an import that can't be loaded is
+    an error where it's imported, and what comes from modules is named by
+    path, `sales.pricing.Quote`."""
 
 def charge(fuel: int) -> None:
     """Spends `fuel` of the run's fuel limit on the work of the host function
@@ -347,6 +362,7 @@ def compile(
     records: Iterable[type[Record]] | None = None,
     resolve: Callable[[str], type[Record] | None] | None = None,
     checks: Mapping[str, Callable[..., object]] | None = None,
+    modules: Callable[[str], str | None] | Mapping[str, str] | None = None,
 ) -> Module:
     """Compiles Torva source; raises CompileError if it does not compile.
     `host` maps the names of host functions to Python functions whose
@@ -388,4 +404,16 @@ def compile(
     A host function with `**params` takes named arguments past its
     parameters, which its check gets as keyword arguments, `Arg`s, and the
     function gets as keyword arguments when it runs. It must have a check,
-    and only a host function may have `**`."""
+    and only a host function may have `**`.
+
+    `modules` gives the source of each module the program imports, by its
+    dotted path, or None if there's no such module, as a function of the
+    path or a mapping of paths to sources: `from sales.pricing
+    import discount` asks for "sales.pricing" (and "sales.pricing.discount",
+    in case that's a module), and `from sales import pricing`, a module,
+    lets the program call `pricing.discount(x)`. Modules import records by
+    name too, and import each other, but not in a cycle. The host's and
+    Torva's libraries come first: `modules` is never asked about them, or
+    any path under them. Each module compiles on its own, its errors naming
+    its path, then into the program, which is one ordinary module. What
+    `modules` raises is raised from `compile`."""

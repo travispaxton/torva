@@ -11,7 +11,9 @@
 //! import count, then per import: name length, name bytes, param count,
 //!               param types, return type
 //! function count
-//! per function: name length, name bytes, param count, param types, default
+//! per function: name length, name bytes, shown name length and bytes (from
+//!               format 2; length 0 if it has none), param count, param
+//!               types, default
 //!               count, defaults (each a tag: 0 nil, 1 false, 2 true, 3 int
 //!               then the int, 4 float then the float, 5 string then its
 //!               length and bytes, 6 empty list, 7 empty map), return type,
@@ -70,6 +72,9 @@ pub fn encode(program: &Module) -> Vec<u8> {
     for function in &program.functions {
         uint(&mut out, function.name.len() as u64);
         out.extend_from_slice(function.name.as_bytes());
+        let shown = function.shown.as_deref().unwrap_or("");
+        uint(&mut out, shown.len() as u64);
+        out.extend_from_slice(shown.as_bytes());
         uint(&mut out, function.params.len() as u64);
         for param in &function.params {
             write_type(&mut out, param);
@@ -197,7 +202,8 @@ fn decode_program(r: &mut Reader) -> Result<Module, String> {
         b"TRVB" => return Err("a module from before format versions; compile it again".into()),
         _ => return Err("not a torva binary program".into()),
     }
-    check_format(r.uint()?)?;
+    let format = r.uint()?;
+    check_format(format)?;
     let mut strings = Vec::new();
     for _ in 0..r.uint()? {
         strings.push(Arc::new(r.text()?));
@@ -243,6 +249,10 @@ fn decode_program(r: &mut Reader) -> Result<Module, String> {
     let mut functions = Vec::new();
     for _ in 0..r.uint()? {
         let name = r.text()?;
+        let shown = match format {
+            1 => None,
+            _ => Some(r.text()?).filter(|s| !s.is_empty()),
+        };
         let mut params = Vec::new();
         for _ in 0..r.uint()? {
             params.push(r.type_(&names)?);
@@ -318,6 +328,7 @@ fn decode_program(r: &mut Reader) -> Result<Module, String> {
             code,
             handlers,
             lines,
+            shown,
         });
     }
     if r.pos != r.bytes.len() {

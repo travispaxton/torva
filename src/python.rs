@@ -784,10 +784,13 @@ fn to_py(py: Python<'_>, value: Value, classes: &Classes) -> PyResult<Py<PyAny>>
 /// functions whose annotations give their types; `exports` does the same for
 /// the functions the program must define. The `Record` subclasses those
 /// annotations name, and any in `records`, are records the program can use
-/// without declaring them.
+/// without declaring them. `modules(path)` gives the source of the module
+/// a program imports by `path`, like `sales.pricing`, or None if there's no
+/// such module; it's never asked about the host's or Torva's libraries.
 #[pyfunction]
 #[pyo3(signature = (
     source, host = None, exports = None, records = None, resolve = None, checks = None,
+    modules = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile(
@@ -798,6 +801,7 @@ fn compile(
     records: Option<&Bound<'_, PyAny>>,
     resolve: Option<&Bound<'_, PyAny>>,
     checks: Option<&Bound<'_, PyDict>>,
+    modules: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyTorvaModule> {
     let mut found = HostRecords::default();
     found.add_all(records)?;
@@ -821,15 +825,110 @@ fn compile(
         }
     }
     let mut check = host_check(&checks, found.classes());
-    let module = py
-        .detach(|| {
-            crate::compiler::compile_checked(source, &hosts, &exports, &found.defs, &mut check)
-        })
-        .map_err(|e| compile_error(py, source, e))?;
+    let mut sources = ModuleSources::new(modules);
+    let compiled = py.detach(|| {
+        if !sources.given() {
+            return crate::compiler::compile_checked(
+                source,
+                &hosts,
+                &exports,
+                &found.defs,
+                &mut check,
+            );
+        }
+        let mut ask = |path: &str| sources.ask(path);
+        crate::compiler::compile_modules(
+            source,
+            &hosts,
+            &exports,
+            &found.defs,
+            &mut check,
+            &mut ask,
+        )
+    });
+    sources.raised()?;
+    let module = compiled.map_err(|e| compile_error(py, source, e))?;
     Ok(PyTorvaModule {
         module: Arc::new(module),
         classes: Mutex::new(Arc::new(found.classes())),
     })
+}
+
+/// Each byte offset into `source` that starts a character, and its end, as
+/// a count of characters.
+fn char_offsets(source: &str) -> Vec<usize> {
+    let mut chars: Vec<usize> = vec![0; source.len() + 1];
+    let mut count = 0;
+    for (byte, _) in source.char_indices() {
+        chars[byte] = count;
+        count += 1;
+    }
+    chars[source.len()] = count;
+    chars
+}
+
+/// Python's `modules`, if given: `modules(path)`, which gives the source of
+/// the module at `path`, or None; or a mapping of paths to sources, whose
+/// paths imports complete to. And what it raised, raised in place of the
+/// compile error it causes.
+struct ModuleSources {
+    modules: Option<Py<PyAny>>,
+    mapping: bool,
+    raised: Option<PyErr>,
+}
+
+impl ModuleSources {
+    fn new(modules: Option<&Bound<'_, PyAny>>) -> Self {
+        ModuleSources {
+            mapping: modules.is_some_and(|m| !m.is_callable()),
+            modules: modules.map(|m| m.clone().unbind()),
+            raised: None,
+        }
+    }
+
+    fn given(&self) -> bool {
+        self.modules.is_some()
+    }
+
+    /// The modules' paths, if `modules` is a mapping.
+    fn paths(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        match &self.modules {
+            Some(modules) if self.mapping => modules
+                .bind(py)
+                .call_method0("keys")?
+                .try_iter()?
+                .map(|path| path?.extract())
+                .collect(),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn ask(&mut self, path: &str) -> Result<Option<String>, String> {
+        let Some(modules) = &self.modules else {
+            return Ok(None);
+        };
+        let mapping = self.mapping;
+        Python::attach(|py| {
+            let found = if mapping {
+                modules.call_method1(py, "get", (path,))?
+            } else {
+                modules.call1(py, (path,))?
+            };
+            if found.is_none(py) {
+                return Ok(None);
+            }
+            found.extract::<String>(py).map(Some)
+        })
+        .map_err(|error| {
+            let message = Python::attach(|py| error.value(py).to_string());
+            self.raised = Some(error);
+            message
+        })
+    }
+
+    fn raised(&mut self) -> PyResult<()> {
+        self.raised.take().map_or(Ok(()), Err)
+    }
 }
 
 /// Refuses `**params` but on a host function with a check, which is what
@@ -966,7 +1065,7 @@ fn for_editor<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     source, host = None, exports = None, records = None, resolve = None, checks = None,
-    strings = None,
+    strings = None, modules = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn analyze<'py>(
@@ -978,6 +1077,7 @@ fn analyze<'py>(
     resolve: Option<&Bound<'py, PyAny>>,
     checks: Option<&Bound<'py, PyDict>>,
     strings: Option<&Bound<'py, PyDict>>,
+    modules: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (hosts, found) = for_editor(py, source, host, exports, records, resolve)?;
     let languages: HashMap<String, Py<PyAny>> = match strings {
@@ -989,16 +1089,21 @@ fn analyze<'py>(
         None => HashMap::new(),
     };
     let mut check = host_check(&checks, found.classes());
-    let analysis =
-        py.detach(|| crate::compiler::analyze(source, &hosts, &found.defs, Some(&mut check)));
-    // Byte offsets to character offsets.
-    let mut chars: Vec<usize> = vec![0; source.len() + 1];
-    let mut count = 0;
-    for (byte, _) in source.char_indices() {
-        chars[byte] = count;
-        count += 1;
-    }
-    chars[source.len()] = count;
+    let mut sources = ModuleSources::new(modules);
+    let analysis = py.detach(|| {
+        let given = sources.given();
+        let mut ask = |path: &str| sources.ask(path);
+        let modules: Option<&mut crate::Modules> = if given { Some(&mut ask) } else { None };
+        crate::compiler::analyze(source, &hosts, &found.defs, Some(&mut check), modules)
+    });
+    sources.raised()?;
+    let chars = char_offsets(source);
+    // The same, in the modules definitions are in.
+    let module_chars: HashMap<&String, Vec<usize>> = analysis
+        .modules
+        .iter()
+        .map(|(path, source)| (path, char_offsets(source)))
+        .collect();
     let errors = PyList::empty(py);
     for error in &analysis.errors {
         let item = PyDict::new(py);
@@ -1031,19 +1136,27 @@ fn analyze<'py>(
         item.set_item("start", chars[hover.start])?;
         item.set_item("end", chars[hover.end])?;
         item.set_item("hover", hover.text.as_deref())?;
-        let definition = match hover.definition {
-            Some((start, end)) => {
+        let in_module = hover
+            .module
+            .as_ref()
+            .and_then(|path| module_chars.get(path));
+        let definition = match (hover.definition, &hover.module) {
+            (Some(_), Some(_)) if in_module.is_none() => None,
+            (Some((start, end)), module) => {
+                let chars = in_module.unwrap_or(&chars);
                 let at = PyDict::new(py);
                 at.set_item("start", chars[start])?;
                 at.set_item("end", chars[end])?;
+                at.set_item("module", module.as_deref())?;
                 Some(at)
             }
-            None => None,
+            (None, _) => None,
         };
         item.set_item("definition", definition)?;
         hovers.append(item)?;
     }
     result.set_item("hovers", hovers)?;
+    result.set_item("modules", analysis.modules)?;
     Ok(result)
 }
 
@@ -1055,6 +1168,7 @@ fn analyze<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     source, offset, host = None, exports = None, records = None, resolve = None, strings = None,
+    modules = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn complete<'py>(
@@ -1066,6 +1180,7 @@ fn complete<'py>(
     records: Option<&Bound<'py, PyAny>>,
     resolve: Option<&Bound<'py, PyAny>>,
     strings: Option<&Bound<'py, PyDict>>,
+    modules: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let (hosts, found) = for_editor(py, source, host, exports, records, resolve)?;
     let languages: HashMap<String, Py<PyAny>> = match strings {
@@ -1084,8 +1199,23 @@ fn complete<'py>(
             },
         )
     };
-    let completion =
-        py.detach(|| crate::compiler::complete(source, offset, &hosts, &found.defs, &mut ask));
+    let mut sources = ModuleSources::new(modules);
+    let paths = sources.paths(py)?;
+    let completion = py.detach(|| {
+        let given = sources.given();
+        let mut source_of = |path: &str| sources.ask(path);
+        let modules: Option<&mut crate::Modules> = if given { Some(&mut source_of) } else { None };
+        crate::compiler::complete(
+            source,
+            offset,
+            &hosts,
+            &found.defs,
+            &mut ask,
+            modules,
+            &paths,
+        )
+    });
+    sources.raised()?;
     if let Some(error) = failed {
         return Err(error);
     }
