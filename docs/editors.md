@@ -104,7 +104,9 @@ torva.analyze(source, host={"query": query}, strings={"query": Sql()})
 spaces around operators and after commas, `{ x: 1 }`, `f(x)` and `list[int]`,
 at most one blank line, and one between top-level functions and records.
 Line breaks end statements, so it keeps the source's and adds none inside
-them. It raises `CompileError` if the source doesn't parse.
+them. A block whose `{` ends a line gets its `}` on a line of its own; a
+block on one line, `if x { return 1 }`, stays on one. It raises
+`CompileError` if the source doesn't parse.
 
 ## Syntax tree
 

@@ -104,6 +104,7 @@ $ cargo run --example host
 | `compile(source)` | a `Module` |
 | `compile_with(source, hosts, exports, records)` | with the host's function signatures, the functions the program must define, and the host's records |
 | `compile_checked(source, hosts, exports, records, check)` | also calling `check` with each host call |
+| `compile_modules(source, hosts, exports, records, check, modules)` | also linking in the [modules](language.md#modules) the program imports; `modules` gives a module's source by its path, `Ok(None)` if there's none |
 | `compile_to_text(...)` | the module's text, without loading it |
 | `analyze`, `complete`, `format`, `syntax_tree` | for [editors](editors.md) |
 

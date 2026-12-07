@@ -440,6 +440,9 @@ pub struct ProgramCompiler {
     /// Whether to fold constants, fuse comparisons into branches and test
     /// loops at the bottom. Off only to check that these change no result.
     pub optimize: bool,
+    /// The name errors give each function linked in from a module, by its
+    /// own: `sales.pricing.discount` for `sales__pricing__discount`.
+    pub shown: HashMap<String, String>,
 }
 
 impl ProgramCompiler {
@@ -481,6 +484,7 @@ impl ProgramCompiler {
             host_names: HashMap::new(),
             silenced: false,
             optimize: true,
+            shown: HashMap::new(),
         }
     }
 
@@ -542,10 +546,16 @@ impl ProgramCompiler {
                         .collect()
                 })
                 .unwrap_or_default(),
-            Type::List(item) => vec![
-                method("append", format!("append(item: {item})")),
-                method("pop", format!("pop() -> {item}")),
-            ],
+            Type::List(item) => {
+                let mut methods = vec![
+                    method("append", format!("append(item: {item})")),
+                    method("pop", format!("pop() -> {item}")),
+                ];
+                if is_text(item) {
+                    methods.push(method("join", "join(separator: str) -> str".into()));
+                }
+                methods
+            }
             Type::Map(key, _) => vec![
                 method("has", format!("has(key: {key}) -> bool")),
                 method("keys", format!("keys() -> list[{key}]")),
@@ -716,8 +726,12 @@ impl<'p> FunctionCompiler<'p> {
         } else {
             format!(" (defaults {})", defaults.join(" "))
         };
+        let shown = match self.program.shown.get(&f.name) {
+            Some(shown) => format!(" (shown {shown})"),
+            None => String::new(),
+        };
         let mut out = format!(
-            "(func {} (params{params}){defaults} (returns {}) (registers {})",
+            "(func {}{shown} (params{params}){defaults} (returns {}) (registers {})",
             f.name, self.return_type, self.registers
         );
         for line in self.lines.iter().chain(&self.handlers) {
@@ -2344,6 +2358,12 @@ impl<'p> FunctionCompiler<'p> {
                     nothing(self)
                 }
             }
+            (Type::List(item), "join") if is_text(item) => {
+                arity(1)?;
+                let optional = matches!(**item, Type::Optional(_));
+                let separator = self.converted(&args[0], &Type::Str, line, "the separator")?;
+                self.join(object, separator, optional, target)
+            }
             (Type::Map(key, _), "keys") => {
                 arity(0)?;
                 let register = target.unwrap_or_else(|| self.temp());
@@ -2352,6 +2372,55 @@ impl<'p> FunctionCompiler<'p> {
             }
             _ => return Err(error(line, format!("{t} has no method {name}"))),
         })
+    }
+
+    /// `items.join(separator)`: the items that aren't nil or empty, with
+    /// `separator` between each two, in `target` or a new temporary. It's
+    /// the loop it stands for, so modules need no instruction for it.
+    fn join(
+        &mut self,
+        items: Reg,
+        separator: Reg,
+        optional: bool,
+        target: Option<Reg>,
+    ) -> (Reg, Type) {
+        // Its own registers: `target` may be the separator's variable.
+        let [out, empty, length, position, item, text, test] = std::array::from_fn(|_| self.temp());
+        let (start, first, end) = (self.label("join"), self.label("first"), self.label("end"));
+        self.emit(format!("(load_string r{out} \"\")"));
+        self.emit(format!("(load_string r{empty} \"\")"));
+        self.emit(format!("(length r{length} r{items})"));
+        self.emit(format!("(load_int r{position} 0)"));
+        self.place(&start);
+        self.emit(format!("(lt_int r{test} r{position} r{length})"));
+        self.emit(format!("(jump_unless r{test} {end})"));
+        self.emit(format!("(get r{item} r{items} r{position})"));
+        self.emit(format!("(add_int_const r{position} r{position} 1)"));
+        if optional {
+            let nil = self.temp();
+            self.emit(format!("(load_nil r{nil})"));
+            self.emit(format!("(eq r{test} r{item} r{nil})"));
+            self.emit(format!("(jump_if r{test} {start})"));
+            self.emit(format!("(unwrap r{text} r{item} str)"));
+        } else {
+            self.emit(format!("(move r{text} r{item})"));
+        }
+        self.emit(format!("(eq r{test} r{text} r{empty})"));
+        self.emit(format!("(jump_if r{test} {start})"));
+        self.emit(format!("(eq r{test} r{out} r{empty})"));
+        self.emit(format!("(jump_if r{test} {first})"));
+        self.emit(format!("(add r{out} r{out} r{separator})"));
+        self.place(&first);
+        self.emit(format!("(add r{out} r{out} r{text})"));
+        self.emit(format!("(jump {start})"));
+        self.place(&end);
+        match target {
+            Some(target) => {
+                self.emit(format!("(move r{target} r{out})"));
+                (target, Type::Str)
+            }
+            None => (out, Type::Str),
+        }
     }
 
     /// Whether `expr` names the math library, not a variable.
@@ -2630,5 +2699,14 @@ impl<'p> FunctionCompiler<'p> {
             args.len()
         ));
         Ok((register, result))
+    }
+}
+
+/// `str` or `str?`: what `join` joins.
+fn is_text(t: &Type) -> bool {
+    match t {
+        Type::Str => true,
+        Type::Optional(inner) => **inner == Type::Str,
+        _ => false,
     }
 }

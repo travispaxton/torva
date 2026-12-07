@@ -167,7 +167,7 @@ fn waits() -> int {
 def test_python_functions() -> None:
     program = torva.compile(HOST, PYTHON)
     assert program.to_text().startswith(
-        "(version 1)\n\n(import log (params str) (returns nil))\n(import double"
+        "(version 2)\n\n(import log (params str) (returns nil))\n(import double"
     )
 
     async def main() -> list[object]:
@@ -335,7 +335,7 @@ def test_declared_host_signatures() -> None:
         }
     """)
     assert program.to_text().startswith(
-        "(version 1)\n\n(import double (params int) (returns int))\n(import log (params str) (returns nil))"
+        "(version 2)\n\n(import double (params int) (returns int))\n(import log (params str) (returns nil))"
     )
 
     async def main() -> object:
@@ -682,8 +682,8 @@ def test_interrupt() -> None:
             "line 1: f can end without returning int",
         ),
         (
-            "fn f(b: bool) { if b { x = 1 } return x }",
-            "line 1: x might not be assigned yet",
+            "fn f(b: bool) { if b { x = 1 }\n return x }",
+            "line 2: x might not be assigned yet",
         ),
         ("fn f() -> int { return 1\n return 2 }", "line 2: unreachable code"),
         ("fn f() { throw 1 }", "line 1: can only throw errors, not int"),
@@ -958,7 +958,7 @@ def test_resolved_records() -> None:
     assert asked == ["User", "Point"]
     assert program.host_records == ["User", "Point"]
     assert program.to_text().startswith(
-        "(version 1)\n\n(host_record User (id int) (name str))\n(host_record Point"
+        "(version 2)\n\n(host_record User (id int) (name str))\n(host_record Point"
     )
     assert (
         "(import select[User] (params str str) (returns list[User]))"
@@ -1276,8 +1276,8 @@ def test_for_loops() -> None:
         ),
         # Its variables are its own, gone after it.
         (
-            "fn f(xs: list[int]) -> int { for x in xs { } return x }",
-            "line 1: undefined variable x",
+            "fn f(xs: list[int]) -> int { for x in xs { }\n return x }",
+            "line 2: undefined variable x",
         ),
         (
             'fn f(xs: list[int]) { x = "a"\n for x in xs { } }',
@@ -1292,8 +1292,8 @@ def test_for_loops() -> None:
             "line 1: x is already a variable",
         ),
         (
-            "fn f(xs: list[int]) { for i, x in xs { } return i }",
-            "line 1: undefined variable i",
+            "fn f(xs: list[int]) { for i, x in xs { }\n return i }",
+            "line 2: undefined variable i",
         ),
         ("fn f(xs: list[int]) { for x xs { } }", "line 1: expected 'in'"),
     ],
@@ -3303,3 +3303,571 @@ fn g() -> int {
     assert definitions[("total", nth("total", 4))] == nth("total", 3)
     # Not function or record names, which have their own.
     assert ("f", 3) not in definitions
+
+
+RECORD_AS_A_NAME = """
+record Contact { first_name: str, record: int }
+
+fn display(record: Contact) -> str {
+    return record.first_name + "${record.record}"
+}
+
+fn more() -> list[Contact] {
+    records: list[Contact] = []
+    for record in [Contact { first_name: "Bob", record: 2 }] {
+        records.append(record)
+    }
+    return records
+}
+
+fn f() -> str {
+    record = Contact { first_name: "Ada", record: 1 }
+    records = [record]
+    for r in more() {
+        records.append(r)
+    }
+    out = ""
+    for r in records {
+        out += display(r) + " "
+    }
+    return out
+}
+"""
+
+
+def test_record_is_a_name_but_where_it_declares_one() -> None:
+    module = torva.compile(RECORD_AS_A_NAME)
+    assert run(module, "f") == "Ada1 Bob2 "
+    # Its editor tree: `record` is a keyword only before a record's name.
+    analysis = torva.analyze(RECORD_AS_A_NAME)
+    assert analysis["errors"] == []
+    types = {
+        (t["start"], RECORD_AS_A_NAME[t["start"] : t["end"]]): t["type"]
+        for t in analysis["types"]
+    }
+    assert types[(RECORD_AS_A_NAME.index("record: Contact"), "record")] == "Contact"
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ("record", "line 1: expected a name"),
+        ("record {", "line 1: expected a name"),
+        ("fn f() { record Contact { } }", "line 1: expected"),
+    ],
+)
+def test_record_declarations_still_need_a_name(source: str, message: str) -> None:
+    with pytest.raises(torva.CompileError, match=re.escape(message)):
+        torva.compile(source)
+
+
+JOIN = """
+record Contact { first_name: str?, last_name: str? }
+
+fn display(c: Contact) -> str {
+    return [c.first_name, c.last_name].join(" ")
+}
+
+fn names() -> str {
+    out = ""
+    for c in [
+        Contact { first_name: "Ada", last_name: "Paxton" },
+        Contact { first_name: nil, last_name: "Smith" },
+        Contact { first_name: "", last_name: nil },
+        Contact { first_name: "Cy", last_name: "" },
+    ] {
+        out += "[" + display(c) + "]"
+    }
+    return out
+}
+
+fn words(separator: str) -> str {
+    // The separator's own variable can take the result.
+    separator = ["a", "", "b", "c"].join(separator)
+    return separator
+}
+
+fn none() -> str {
+    nothing: list[str] = []
+    return "[" + nothing.join(", ") + "]"
+}
+"""
+
+
+def test_join() -> None:
+    module = torva.Module.from_bytes(torva.compile(JOIN).to_bytes())
+    # Nil and empty items are left out, and so is their separator.
+    assert run(module, "names") == "[Ada Paxton][Smith][][Cy]"
+    assert run(module, "words", ", ") == "a, b, c"
+    assert run(module, "none") == "[]"
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ('fn f() -> str { return [1, 2].join(",") }', "list[int] has no method join"),
+        (
+            'fn f() -> str { return ["a"].join(1) }',
+            "the separator must be str, not int",
+        ),
+        ('fn f() -> str { return ["a"].join() }', "join takes 1 arguments, got 0"),
+    ],
+)
+def test_join_errors(source: str, message: str) -> None:
+    with pytest.raises(torva.CompileError, match=re.escape(message)):
+        torva.compile(source)
+
+
+def test_join_is_completed_on_lists_of_text() -> None:
+    def methods(source: str) -> list[str]:
+        found = torva.complete(source, len(source))
+        assert found is not None
+        return [m["name"] for m in found["members"]]
+
+    assert "join" in methods('fn f() { xs = ["a"]\n xs.')
+    assert "join" not in methods("fn f() { xs = [1]\n xs.")
+
+
+SALES = {
+    "sales.pricing": """\
+record Quote { item: str, price: float }
+
+fn discount(price: float, percent: int) -> float {
+    return price - price * float(percent) / 100.0
+}
+
+fn quote(item: str, price: float) -> Quote {
+    return Quote { item: item, price: rounded(price) }
+}
+
+fn rounded(x: float) -> float {
+    return float(int(x * 100.0)) / 100.0
+}
+""",
+    "sales.tax": """\
+from sales.pricing import rounded
+
+fn with_tax(price: float) -> float {
+    return rounded(price * 1.1)
+}
+""",
+}
+
+
+def torva_run(
+    program: torva.Module, function: str, functions: Mapping[str, Any]
+) -> object:
+    async def main() -> object:
+        return await torva.VirtualMachine(functions=functions).run(program, function)
+
+    return asyncio.run(main())
+
+
+def modules_of(sources: Mapping[str, str], asked: list[str] | None = None):
+    def modules(path: str) -> str | None:
+        if asked is not None:
+            asked.append(path)
+        return sources.get(path)
+
+    return modules
+
+
+def test_modules_link_into_the_program() -> None:
+    asked: list[str] = []
+    program = torva.compile(
+        """\
+from sales.pricing import discount, quote, Quote
+from sales import tax
+
+fn rounded(x: float) -> float {
+    return x
+}
+
+fn total(price: float) -> float {
+    q: Quote = quote("hat", discount(price, 10))
+    return tax.with_tax(q.price) + rounded(0.001)
+}
+""",
+        modules=modules_of(SALES, asked),
+    )
+    assert run(program, "total", 20.0) == pytest.approx(19.801)
+    # One module: the program's own functions keep their names, and the
+    # modules' get their own.
+    assert "total" in program.functions and "rounded" in program.functions
+    assert "sales__pricing__discount" in program.functions
+    assert "sales__tax__with_tax" in program.functions
+    # Asked about each path once, and never about the host's or Torva's.
+    assert sorted(asked) == sorted(set(asked))
+    assert not any(p.split(".")[0] in ("torva", "host") for p in asked)
+
+
+def test_modules_records_and_host_imports() -> None:
+    logged: list[str] = []
+
+    def shout(text: str) -> str:
+        logged.append(text)
+        return text.upper()
+
+    sources = {
+        "util": """\
+from host import shout
+
+record Pair { a: str, b: str }
+
+fn pair(a: str, b: str) -> Pair {
+    return Pair { a: shout(a), b: b }
+}
+""",
+    }
+    program = torva.compile(
+        """\
+from host import shout
+from util import pair, Pair as Two
+
+record Pair { x: int }
+
+fn main() -> str {
+    p: Two = pair("x", "y")
+    q = Pair { x: 1 }
+    return shout(p.a + p.b) + str(q.x)
+}
+""",
+        host={"shout": shout},
+        modules=modules_of(sources),
+    )
+    assert torva_run(program, "main", {"shout": shout}) == "XY1"
+    assert logged == ["x", "Xy"]
+
+
+def test_the_host_comes_first() -> None:
+    def query(sql: str) -> str:
+        return "host:" + sql
+
+    asked: list[str] = []
+    program = torva.compile(
+        'from db import query\nfn main() -> str { return query("x") }',
+        host={"db.query": query},
+        modules=modules_of({"db": "fn query(sql: str) -> str { return sql }"}, asked),
+    )
+    assert torva_run(program, "main", {"db.query": query}) == "host:x"
+    assert asked == []
+    with pytest.raises(
+        torva.CompileError,
+        match="db.helpers is the host's: its libraries are one level",
+    ):
+        torva.compile(
+            "from db.helpers import f\nfn main() { }",
+            host={"db.query": query},
+            modules=modules_of({"db.helpers": "fn f() { }"}),
+        )
+
+
+@pytest.mark.parametrize(
+    ("source", "sources", "message"),
+    [
+        (
+            "from nope import f\nfn main() { }",
+            {},
+            "line 1: unknown library nope",
+        ),
+        (
+            "from sales.pricing import nope\nfn main() { }",
+            SALES,
+            "line 1: module sales.pricing has no nope",
+        ),
+        (
+            "from a import f\nfn main() { }",
+            {"a": "from b import g\nfn f() { }", "b": "from a import f\nfn g() { }"},
+            "modules import each other: a -> b -> a",
+        ),
+        (
+            "from a import f\nfn main() { }",
+            {"a": "fn f() { return x }"},
+            "a: line 1: undefined variable x",
+        ),
+        (
+            "from a import f\nfn main() -> int { return f(1) }",
+            {"a": "fn f() -> int { return 1 }"},
+            "line 2: a.f takes 0 arguments, got 1",
+        ),
+        (
+            "from a import b\nfn main() { }",
+            {"a": "fn b() { }", "a.b": "fn c() { }"},
+            "a.b is ambiguous",
+        ),
+        (
+            "from a import m\nfn main() { m.nope() }",
+            {"a.m": "fn f() { }"},
+            "module m has no function nope",
+        ),
+        (
+            "from a import f(x: int)\nfn main() { }",
+            {"a": "fn f(x: int) { }"},
+            "only host functions declare a signature",
+        ),
+    ],
+)
+def test_module_errors(source: str, sources: dict[str, str], message: str) -> None:
+    with pytest.raises(torva.CompileError, match=re.escape(message)):
+        torva.compile(source, modules=modules_of(sources))
+
+
+def test_module_records_are_shown_by_path() -> None:
+    sources = {
+        "sales": "record Item { name: str }\nfn price(i: Item) -> float {\n    return 1.0\n}\n",
+        "stock": 'record Item { sku: str }\nfn item() -> Item {\n    return Item { sku: "h" }\n}\n',
+    }
+    program = torva.compile(
+        "from sales import Item as Sale\nfrom stock import item\n"
+        "record Item { x: int }\nfn main() -> str {\n    return item().sku\n}\n",
+        modules=modules_of(sources),
+    )
+    records = [l for l in program.to_text().splitlines() if l.startswith("(record")]
+    assert records == [
+        "(record Item (x int))",
+        "(record sales__Item (name str))",
+        "(record stock__Item (sku str))",
+    ]
+    assert run(program, "main") == "h"
+    with pytest.raises(
+        torva.CompileError,
+        match=r"argument i of sales\.price must be sales\.Item, not stock\.Item",
+    ):
+        torva.compile(
+            "from sales import price\nfrom stock import item\n"
+            "fn main() -> float {\n    return price(item())\n}\n",
+            modules=modules_of(sources),
+        )
+
+
+def test_analysis_with_modules() -> None:
+    source = """\
+from sales.pricing import quote, discount, Quote
+from sales.nothing import x
+fn main() -> str {
+    q: Quote = quote("hat", discount(1.0, "10"))
+    p: Quote = quote("cap", 2.0)
+    x()
+    return p.item
+}
+"""
+    found = torva.analyze(source, modules=SALES.get)
+    # Using the import that failed adds no error of its own.
+    assert [(e["line"], e["message"]) for e in found["errors"]] == [
+        (2, "unknown library sales.nothing"),
+        (4, "argument percent of sales.pricing.discount must be int, not str"),
+    ]
+    start = found["errors"][0]["start"]
+    assert source[start : found["errors"][0]["end"]] == "x"
+    hovers = {source[h["start"] : h["end"]]: h["hover"] for h in found["hovers"]}
+    assert hovers["quote"] == "fn quote(item: str, price: float) -> sales.pricing.Quote"
+    assert hovers["Quote"] == "record Quote { item: str, price: float }"
+    # In the import, by path.
+    imported = {
+        source[h["start"] : h["end"]]: h["hover"]
+        for h in found["hovers"]
+        if h["start"] < source.index("\n")
+    }
+    # So are their fields, read or set.
+    fields = """\
+from sales.pricing import Quote
+fn main() -> str {
+    q = Quote { item: "cap", price: 2.0 }
+    return q.item
+}
+"""
+    item = SALES["sales.pricing"].index("item")
+    field = {"start": item, "end": item + len("item"), "module": "sales.pricing"}
+    hovered = [
+        (h["hover"], h["definition"])
+        for h in torva.analyze(fields, modules=SALES)["hovers"]
+        if fields[h["start"] : h["end"]] == "item"
+    ]
+    assert hovered == [("sales.pricing.Quote.item: str", field)] * 2
+    # Records and functions imported by name are defined in the module too.
+    at = SALES["sales.pricing"].index("Quote")
+    assert next(
+        h["definition"]
+        for h in found["hovers"]
+        if source[h["start"] : h["end"]] == "Quote"
+    ) == {"start": at, "end": at + len("Quote"), "module": "sales.pricing"}
+    assert imported == {
+        "quote": "fn sales.pricing.quote(item: str, price: float) -> sales.pricing.Quote",
+        "discount": "fn sales.pricing.discount(price: float, percent: int) -> float",
+        "Quote": "record sales.pricing.Quote { item: str, price: float }",
+    }
+    assert "sales.pricing.Quote" in {t["type"] for t in found["types"]}
+    completion = torva.complete(source, source.index("p.item") + 2, modules=SALES.get)
+    assert completion is not None
+    assert completion["of"] == "sales.pricing.Quote"
+    assert [m["name"] for m in completion["members"]] == ["item", "price"]
+    # Without modules, they're unknown libraries.
+    assert torva.analyze(source)["errors"][0]["message"] == (
+        "unknown library sales.pricing"
+    )
+
+
+def test_imports_complete_to_modules() -> None:
+    def query(q: str) -> list[int]: ...
+
+    def names(source: str) -> list[str] | None:
+        found = torva.complete(
+            source, len(source), host={"db.query": query}, modules=SALES
+        )
+        return found and [m["name"] for m in found["members"]]
+
+    assert names("from ") == ["torva", "host", "db", "sales"]
+    assert names("from sales.") == ["pricing", "tax"]
+    assert names("from sales.ta") == ["pricing", "tax"]
+    assert names("from sales import ") == ["pricing", "tax"]
+    assert names("from sales.pricing import discount, ") == [
+        "Quote",
+        "quote",
+        "rounded",
+    ]
+    found = torva.complete("from sales.pricing import ", 26, modules=SALES)
+    assert found is not None
+    assert {m["name"]: (m["kind"], m["detail"]) for m in found["members"]}["quote"] == (
+        "function",
+        "fn quote(item: str, price: float) -> Quote",
+    )
+    # The host's libraries have no modules in them.
+    assert names("from db.") is None
+    # A function of the path can't list them.
+    assert names_of(torva.complete("from ", 5, modules=SALES.get)) == ["torva", "host"]
+    # A mapping works wherever a function does.
+    program = torva.compile(
+        "from sales.tax import with_tax\nfn main() -> float {\n"
+        "    return with_tax(10.0)\n}\n",
+        modules=SALES,
+    )
+    assert run(program, "main") == 11.0
+
+
+def test_module_imported_whole_completes() -> None:
+    source = """\
+from sales import pricing
+fn main() -> float {
+    return pricing.di
+}
+"""
+    at = source.index("pricing.di") + len("pricing.")
+    found = torva.complete(source, at, modules=SALES)
+    assert found is not None
+    assert found["of"] == "sales.pricing"
+    assert [(m["name"], m["detail"]) for m in found["members"]] == [
+        ("discount", "fn discount(price: float, percent: int) -> float"),
+        ("quote", "fn quote(item: str, price: float) -> Quote"),
+        ("rounded", "fn rounded(x: float) -> float"),
+    ]
+    # Hovering over the function names it by path.
+    hovers = {
+        (source[h["start"] : h["end"]], h["hover"])
+        for h in torva.analyze(source, modules=SALES)["hovers"]
+    }
+    assert (
+        "di",
+        "fn sales.pricing.discount(price: float, percent: int) -> float",
+    ) not in hovers
+    called = source.replace("pricing.di", "pricing.discount(1.0, 10)")
+    hovers = {
+        (called[h["start"] : h["end"]], h["hover"])
+        for h in torva.analyze(called, modules=SALES)["hovers"]
+    }
+    assert (
+        "discount",
+        "fn sales.pricing.discount(price: float, percent: int) -> float",
+    ) in hovers
+    # It's defined in the module, which go-to-definition can open.
+    pricing = SALES["sales.pricing"]
+    definitions = {
+        called[h["start"] : h["end"]]: h["definition"]
+        for h in torva.analyze(called, modules=SALES)["hovers"]
+    }
+    at = pricing.index("discount")
+    assert definitions["discount"] == {
+        "start": at,
+        "end": at + len("discount"),
+        "module": "sales.pricing",
+    }
+    assert definitions["pricing"] == {"start": 0, "end": 0, "module": "sales.pricing"}
+    # With the modules' sources, for an editor to show them.
+    assert torva.analyze(called, modules=SALES)["modules"] == {"sales.pricing": pricing}
+    assert torva.analyze("fn main() { }")["modules"] == {}
+    main = definitions["main"]
+    assert main is not None and main["module"] is None
+    # So does the module, where it's imported and used.
+    named = [
+        h["start"]
+        for h in torva.analyze(called, modules=SALES)["hovers"]
+        if h["hover"] == "module sales.pricing"
+    ]
+    assert named == [called.index("pricing"), called.index("pricing.")]
+    renamed = called.replace("import pricing", "import pricing as p").replace(
+        "pricing.discount", "p.discount"
+    )
+    found = torva.analyze(renamed, modules=SALES)
+    named = [
+        renamed[h["start"] : h["end"]]
+        for h in found["hovers"]
+        if h["hover"] == "module sales.pricing"
+    ]
+    assert named == ["pricing", "p", "p"]
+    # Mid-edit, right after the dot.
+    half = "from sales import pricing\nfn main() {\n    pricing.\n}\n"
+    found = torva.complete(half, half.index("pricing.\n") + 8, modules=SALES)
+    assert found is not None and found["of"] == "sales.pricing"
+    # A variable with its name is the variable.
+    shadowed = """\
+from sales import pricing
+fn main() -> str {
+    pricing = "x"
+    return pricing.
+}
+"""
+    found = torva.complete(shadowed, shadowed.rindex("pricing.") + 8, modules=SALES)
+    assert found is not None and found["of"] == "str"
+
+
+def names_of(found: object) -> list[str]:
+    assert isinstance(found, dict)
+    return [m["name"] for m in found["members"]]
+
+
+def test_runtime_errors_name_module_functions_by_path() -> None:
+    # A loop keeps it from being inlined, which would put the error in main.
+    sources = {
+        "a.b": """\
+fn first(xs: list[int]) -> int {
+    for x in xs { }
+    return xs[0]
+}
+"""
+    }
+    program = torva.compile(
+        "from a.b import first\nfn main() -> int {\n    return first([])\n}\n",
+        modules=modules_of(sources),
+    )
+    assert "(func a__b__first (shown a.b.first)" in program.to_text()
+    for loaded in (
+        program,
+        torva.Module.from_text(program.to_text()),
+        torva.Module.from_bytes(program.to_bytes()),
+    ):
+        with pytest.raises(RuntimeError, match=r"a\.b\.first line 3: "):
+            run(loaded, "main")
+
+
+def test_what_modules_raises_is_raised() -> None:
+    def modules(path: str) -> str | None:
+        raise KeyError(path)
+
+    with pytest.raises(KeyError, match="lib"):
+        torva.compile("from lib import f\nfn main() { }", modules=modules)
+
+
+def test_without_modules_imports_are_the_hosts() -> None:
+    with pytest.raises(
+        torva.CompileError, match="line 1: unknown library sales.pricing"
+    ):
+        torva.compile("from sales.pricing import discount\nfn main() { }")

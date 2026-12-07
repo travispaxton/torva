@@ -332,7 +332,7 @@ fn formats_round_trip() {
     assert_eq!(Module::from_bytes(&binary).unwrap().to_bytes(), binary);
     let text = program.to_text();
     assert!(
-        text.starts_with("(version 1)\n\n(record Point (x float) (y float))\n"),
+        text.starts_with("(version 2)\n\n(record Point (x float) (y float))\n"),
         "{text}"
     );
     assert!(text.contains("(new_map r4 str int r0 2)"), "{text}");

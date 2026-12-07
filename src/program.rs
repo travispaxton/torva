@@ -310,8 +310,9 @@ pub enum Type {
 }
 
 /// The module format this Torva writes and the newest it reads. It goes up
-/// when the format changes or an instruction's meaning does.
-pub(crate) const FORMAT: u64 = 1;
+/// when the format changes or an instruction's meaning does. Format 2 added
+/// functions' shown names.
+pub(crate) const FORMAT: u64 = 2;
 
 /// Checks a module's format version.
 pub(crate) fn check_format(version: u64) -> Result<(), String> {
@@ -631,6 +632,10 @@ pub struct Function {
     pub handlers: Vec<Handler>,
     /// Source lines, by first instruction, in increasing order of `start`.
     pub lines: Vec<Line>,
+    /// The name errors give it, if not its own: a function linked in from a
+    /// Torva module is `sales__pricing__discount`, shown as
+    /// `sales.pricing.discount`.
+    pub shown: Option<String>,
 }
 
 /// Instructions from `start` up to the next entry's come from source `line`.
@@ -644,9 +649,10 @@ impl Function {
     /// Where instruction `pc` is, for error messages: its source line if
     /// known, else its index.
     pub fn location(&self, pc: u32) -> String {
+        let name = self.shown.as_deref().unwrap_or(&self.name);
         match self.lines.partition_point(|l| l.start <= pc).checked_sub(1) {
-            Some(i) => format!("{} line {}", self.name, self.lines[i].line),
-            None => format!("{} instruction {pc}", self.name),
+            Some(i) => format!("{name} line {}", self.lines[i].line),
+            None => format!("{name} instruction {pc}"),
         }
     }
 
@@ -755,6 +761,11 @@ impl Module {
         for (index, function) in functions.iter().enumerate() {
             if !is_symbol(&function.name) {
                 return Err(format!("invalid function name {:?}", function.name));
+            }
+            if let Some(shown) = &function.shown
+                && !shown.split('.').all(is_symbol)
+            {
+                return Err(format!("{}: invalid shown name {shown:?}", function.name));
             }
             if names.insert(function.name.clone(), index as u32).is_some() {
                 return Err(format!("duplicate function {}", function.name));

@@ -18,7 +18,9 @@ fn centroid(points: list[Point]) -> Point {
 ```
 
 A program is a list of imports, records and functions. Line breaks end
-statements, and `//` starts a comment that runs to the end of the line.
+statements: two on one line need a `;` between them, as in `x = 1; y = 2`,
+though a block's `}` can end the line's last, as in `if x { return 1 }`.
+`//` starts a comment that runs to the end of the line.
 
 ## Types
 
@@ -160,6 +162,10 @@ A record literal gives every field. Records can also come from the host,
 which declares them for the program; see [Python](python.md#records-from-the-host)
 and [Rust](rust.md#records).
 
+`record` is a keyword only where it declares one, before the record's
+name; anywhere else it's a name like any other, so `fn show(record:
+Point)` and `record = points[0]` are fine.
+
 ## Control flow
 
 ```go
@@ -265,6 +271,45 @@ from search import query as find
 from torva import math as m
 ```
 
+### Modules
+
+A program can also import functions and records from other Torva source:
+modules, which the embedding program supplies by dotted path (in Python,
+`compile`'s `modules`).
+
+```go
+from sales.pricing import discount, quote, Quote
+from sales import tax
+
+fn main(price: float) -> float {
+    q: Quote = quote("hat", discount(price, 10))
+    return tax.with_tax(q.price)
+}
+```
+
+`from sales.pricing import discount` imports `discount` from the module
+`sales.pricing`. Importing a module itself, as in `from sales import tax`,
+calls its functions as `tax.with_tax(x)`. Modules import from each other
+and from the host, but not in a cycle.
+
+The host's libraries and `torva` come first: whoever owns a path's first
+name owns every path under it. When the host has `db.query`, there's no
+module `db`, and `from db.reports import x` is an error, not a module.
+
+Each module compiles on its own first, so its errors name its path:
+`sales.pricing: line 3: ...`. Then the modules are linked into the
+program, which is one ordinary module, so the VM needn't know about them.
+A module's functions and records are in it as their path and name joined
+by `__`, `sales__pricing__discount`, and errors, at compile time and when
+it runs, show them by path: `sales.pricing.discount`.
+
+A module's records come with it, whether or not the program imports them:
+it can take a `Quote` from `quote(...)` and read its fields. Importing one,
+`from sales.pricing import Quote`, names it, for types and record literals.
+Records are told apart by where they're defined, not their fields, so
+`Item` from `sales` and `Item` from `stock` are different records, and to
+use both by name the program imports one `as` another name.
+
 ## Built-ins
 
 | Function | Returns |
@@ -276,10 +321,15 @@ from torva import math as m
 | Type | Methods |
 |---|---|
 | `list[T]` | `append(item: T)`, `pop() -> T` |
+| `list[str]`, `list[str?]` | `join(separator: str) -> str` |
 | `map[K, V]` | `has(key: K) -> bool`, `keys() -> list[K]`, `remove(key: K)` |
 | `task[T]` | `wait() -> T` |
 
 Lists and maps index with `[]`: `xs[0]`, `counts["a"] = 1`.
+
+`join` leaves out nil and empty items, and their separators:
+`[first_name, last_name].join(" ")` is `"Ada Paxton"`, or `"Ada"` without a
+last name.
 
 `from torva import math` adds:
 
