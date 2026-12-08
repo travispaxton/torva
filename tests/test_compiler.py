@@ -3162,7 +3162,7 @@ def test_host_named_arguments() -> None:
 
     # Its annotations may name what only type checkers know.
     async def find_now[T: torva.Record](
-        record: type[T], text: str, **params: torva.Value
+        record: type[T], text: str, **params: "torva.Value"
     ) -> list[str]:
         return [text, *(f"{k}={v!r}" for k, v in params.items())]
 
