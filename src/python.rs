@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple, PyType};
 
 use crate::limits::{FuelMode, Limits};
-use crate::program::{RecordDef, Type, check_host_name};
+use crate::program::{Library, RecordDef, Type, check_libraries, is_symbol};
 use crate::value::{ErrorKind, RecordValue, Value};
 use crate::{fiber, scheduler, vm};
 
@@ -118,12 +118,12 @@ fn log_sender(logger: Py<PyAny>, closing: Arc<AtomicBool>) -> PyResult<LogSender
 #[pymethods]
 impl PyVirtualMachine {
     #[new]
-    /// Runs modules. `functions` provides the Python functions they may
-    /// import, by name. `logger`, a `logging.Logger`, gets what programs log
+    /// Runs modules. `bind` maps namespaces to what modules may import from
+    /// them: a dict of Python functions, or one of Torva's libraries. `logger`, a `logging.Logger`, gets what programs log
     /// with `log.info(...)` and the like; with `trace`, it also gets every
     /// instruction the VM runs, at DEBUG level.
     #[pyo3(signature = (
-        workers = None, functions = None, *,
+        workers = None, bind = None, *,
         fuel = None, fuel_mode = "instructions", time = None, memory = None, tasks = None, cores = None,
         host_time = None, host_times = None, logger = None, trace = false,
     ))]
@@ -131,7 +131,7 @@ impl PyVirtualMachine {
     fn new(
         py: Python<'_>,
         workers: Option<usize>,
-        functions: Option<&Bound<'_, PyDict>>,
+        bind: Option<&Bound<'_, PyDict>>,
         fuel: Option<u64>,
         fuel_mode: &str,
         time: Option<f64>,
@@ -173,7 +173,8 @@ impl PyVirtualMachine {
                 .map(|(name, s)| Ok((name, seconds(Some(s))?.unwrap_or_default())))
                 .collect::<PyResult<_>>()?,
         };
-        let given = |name: &String| functions.is_some_and(|f| f.contains(name).unwrap_or(false));
+        let (functions, libraries) = bound(py, bind)?;
+        let given = |name: &String| functions.contains(name).unwrap_or(false);
         if let Some(name) = limits.host_times.keys().find(|name| !given(name)) {
             return Err(PyValueError::new_err(format!(
                 "host_times names {name}, which is not a function given"
@@ -184,12 +185,18 @@ impl PyVirtualMachine {
         if workers == 0 {
             return Err(PyValueError::new_err("workers must be at least 1"));
         }
+        // Each function's signature, from its annotations, as `compile`
+        // reads them: the VM checks modules' imports against them.
+        let mut signatures = signatures(py, Some(&functions), &mut HostRecords::default())
+            .map_err(|e| PyValueError::new_err(e.value(py).to_string()))?;
         let (to_python, received) = mpsc::channel();
         let is_coroutine = py.import("inspect")?.getattr("iscoroutinefunction")?;
-        let mut hosts: HashMap<String, scheduler::Host> = HashMap::new();
-        for (name, function) in functions.into_iter().flat_map(|f| f.iter()) {
+        let mut hosts: HashMap<String, (crate::Signature, scheduler::Host)> = HashMap::new();
+        for (name, function) in functions.iter() {
             let name: String = name.extract()?;
-            check_host_name(&name).map_err(PyValueError::new_err)?;
+            let signature = signatures
+                .remove(&name)
+                .expect("each function has a signature");
             let is_async = is_coroutine.call1((&function,))?.is_truthy()?;
             let generic = function
                 .getattr("__type_params__")
@@ -211,7 +218,7 @@ impl PyVirtualMachine {
                 };
                 let _ = to_python.send(ToPython::Call(call));
             });
-            hosts.insert(name, host);
+            hosts.insert(name, (signature, host));
         }
         let resolve = wrap_pyfunction!(resolve, py)?.into_any().unbind();
         let dispatch = wrap_pyfunction!(dispatch, py)?.into_any().unbind();
@@ -231,7 +238,9 @@ impl PyVirtualMachine {
                 as scheduler::Logger
         });
         Ok(PyVirtualMachine {
-            core: vm::VirtualMachine::with_hosts(hosts, limits, fuel_mode, workers, tracer, logger),
+            core: vm::VirtualMachine::with_hosts(
+                hosts, libraries, limits, fuel_mode, workers, tracer, logger,
+            ),
             to_python,
             closing,
         })
@@ -780,23 +789,99 @@ fn to_py(py: Python<'_>, value: Value, classes: &Classes) -> PyResult<Py<PyAny>>
     }
 }
 
-/// Compiles Torva source. `host` maps the names of host functions to Python
-/// functions whose annotations give their types; `exports` does the same for
-/// the functions the program must define. The `Record` subclasses those
-/// annotations name, and any in `records`, are records the program can use
-/// without declaring them. `modules(path)` gives the source of the module
-/// a program imports by `path`, like `sales.pricing`, or None if there's no
-/// such module; it's never asked about the host's or Torva's libraries.
+/// One of Torva's libraries, `torva.task`, `torva.log` or `torva.math`,
+/// which `bind` binds to a namespace.
+#[pyclass(frozen, name = "Library")]
+pub struct PyLibrary {
+    library: Library,
+}
+
+#[pymethods]
+impl PyLibrary {
+    fn __repr__(&self) -> String {
+        format!("torva.{}", self.library.name())
+    }
+}
+
+/// A `bind` argument, split: the host's functions by their names in their
+/// namespaces, `host.log` for `log` in the dict bound to `host`, and
+/// Torva's libraries by their paths.
+fn bound<'py>(
+    py: Python<'py>,
+    bind: Option<&Bound<'py, PyDict>>,
+) -> PyResult<(Bound<'py, PyDict>, HashMap<String, Library>)> {
+    let functions = PyDict::new(py);
+    let mut libraries = HashMap::new();
+    if let Some(bind) = bind {
+        bind_names(bind, "", &functions, &mut libraries)?;
+    }
+    check_libraries(libraries.keys(), &|name| {
+        functions.contains(name).unwrap_or(false)
+    })
+    .map_err(PyValueError::new_err)?;
+    Ok((functions, libraries))
+}
+
+/// Flattens nested namespaces: `{"std": {"math": torva.math}}` binds the
+/// library at `std.math`, and `{"db": {"query": query}}` the function
+/// `db.query`.
+fn bind_names<'py>(
+    namespace: &Bound<'py, PyDict>,
+    prefix: &str,
+    functions: &Bound<'py, PyDict>,
+    libraries: &mut HashMap<String, Library>,
+) -> PyResult<()> {
+    for (name, value) in namespace.iter() {
+        let name: String = name.extract()?;
+        if !is_symbol(&name) {
+            let place = if prefix.is_empty() { "bind" } else { prefix };
+            return Err(PyValueError::new_err(format!(
+                "{name:?} in {place} is not a name; nest dicts for deeper namespaces"
+            )));
+        }
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}.{name}")
+        };
+        if let Ok(library) = value.cast::<PyLibrary>() {
+            libraries.insert(path, library.get().library);
+        } else if let Ok(inner) = value.cast::<PyDict>() {
+            bind_names(inner, &path, functions, libraries)?;
+        } else if prefix.is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "bind[{path:?}] must be a dict or a torva library"
+            )));
+        } else if value.is_callable() {
+            functions.set_item(path, value)?;
+        } else {
+            return Err(PyValueError::new_err(format!(
+                "{path} must be a function, a dict or a torva library"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Compiles Torva source. `bind` maps namespaces to what the host binds
+/// there: a dict of Python functions, whose annotations give their types,
+/// or one of Torva's libraries; `exports` maps the names of the functions
+/// the program must define to Python functions with their signatures. The
+/// `Record` subclasses those annotations name, and any in `records`, are
+/// records the program can use without declaring them. `modules(path)`
+/// gives the source of the module a program imports by `path`, like
+/// `sales.pricing`, or None if there's no such module; it's never asked
+/// about a namespace the host binds.
 #[pyfunction]
 #[pyo3(signature = (
-    source, host = None, exports = None, records = None, resolve = None, checks = None,
+    source, bind = None, exports = None, records = None, resolve = None, checks = None,
     modules = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile(
     py: Python<'_>,
     source: &str,
-    host: Option<&Bound<'_, PyDict>>,
+    bind: Option<&Bound<'_, PyDict>>,
     exports: Option<&Bound<'_, PyDict>>,
     records: Option<&Bound<'_, PyAny>>,
     resolve: Option<&Bound<'_, PyAny>>,
@@ -805,10 +890,8 @@ fn compile(
 ) -> PyResult<PyTorvaModule> {
     let mut found = HostRecords::default();
     found.add_all(records)?;
-    let hosts = signatures(py, host, &mut found)?;
-    for name in hosts.keys() {
-        check_host_name(name).map_err(PyValueError::new_err)?;
-    }
+    let (functions, libraries) = bound(py, bind)?;
+    let hosts = signatures(py, Some(&functions), &mut found)?;
     let exports = signatures(py, exports, &mut found)?;
     let checks: HashMap<String, Py<PyAny>> = match checks {
         Some(checks) => checks.extract()?,
@@ -827,23 +910,18 @@ fn compile(
     let mut check = host_check(&checks, found.classes());
     let mut sources = ModuleSources::new(modules);
     let compiled = py.detach(|| {
-        if !sources.given() {
-            return crate::compiler::compile_checked(
-                source,
-                &hosts,
-                &exports,
-                &found.defs,
-                &mut check,
-            );
-        }
+        let given = sources.given();
         let mut ask = |path: &str| sources.ask(path);
-        crate::compiler::compile_modules(
+        let modules: Option<&mut crate::Modules> = if given { Some(&mut ask) } else { None };
+        crate::compiler::compile_linked(
             source,
             &hosts,
+            &libraries,
             &exports,
             &found.defs,
             &mut check,
-            &mut ask,
+            true,
+            modules,
         )
     });
     sources.raised()?;
@@ -1030,17 +1108,15 @@ fn compile_error(py: Python<'_>, source: &str, error: crate::CompileError) -> Py
 fn for_editor<'py>(
     py: Python<'py>,
     source: &str,
-    host: Option<&Bound<'py, PyDict>>,
+    bind: Option<&Bound<'py, PyDict>>,
     exports: Option<&Bound<'py, PyDict>>,
     records: Option<&Bound<'py, PyAny>>,
     resolve: Option<&Bound<'py, PyAny>>,
-) -> PyResult<(HashMap<String, crate::Signature>, HostRecords)> {
+) -> PyResult<(Host, HostRecords)> {
     let mut found = HostRecords::default();
     found.add_all(records)?;
-    let hosts = signatures(py, host, &mut found)?;
-    for name in hosts.keys() {
-        check_host_name(name).map_err(PyValueError::new_err)?;
-    }
+    let (functions, libraries) = bound(py, bind)?;
+    let hosts = signatures(py, Some(&functions), &mut found)?;
     signatures(py, exports, &mut found)?;
     if let Some(resolve) = resolve
         && let Ok(wanted) = crate::compiler::wanted_records(source)
@@ -1051,8 +1127,11 @@ fn for_editor<'py>(
             }
         }
     }
-    Ok((hosts, found))
+    Ok(((hosts, libraries), found))
 }
+
+/// The host's function signatures and the libraries it binds, by path.
+type Host = (HashMap<String, crate::Signature>, HashMap<String, Library>);
 
 /// Everything wrong with `source`, which may be mid-edit, the type of each
 /// expression, and where to color the strings passed to functions `strings`
@@ -1064,14 +1143,14 @@ fn for_editor<'py>(
 /// `exports`, `records`, `resolve` and `checks` are as for `compile`.
 #[pyfunction]
 #[pyo3(signature = (
-    source, host = None, exports = None, records = None, resolve = None, checks = None,
+    source, bind = None, exports = None, records = None, resolve = None, checks = None,
     strings = None, modules = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn analyze<'py>(
     py: Python<'py>,
     source: &str,
-    host: Option<&Bound<'py, PyDict>>,
+    bind: Option<&Bound<'py, PyDict>>,
     exports: Option<&Bound<'py, PyDict>>,
     records: Option<&Bound<'py, PyAny>>,
     resolve: Option<&Bound<'py, PyAny>>,
@@ -1079,7 +1158,7 @@ fn analyze<'py>(
     strings: Option<&Bound<'py, PyDict>>,
     modules: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (hosts, found) = for_editor(py, source, host, exports, records, resolve)?;
+    let ((hosts, libraries), found) = for_editor(py, source, bind, exports, records, resolve)?;
     let languages: HashMap<String, Py<PyAny>> = match strings {
         Some(strings) => strings.extract()?,
         None => HashMap::new(),
@@ -1094,7 +1173,14 @@ fn analyze<'py>(
         let given = sources.given();
         let mut ask = |path: &str| sources.ask(path);
         let modules: Option<&mut crate::Modules> = if given { Some(&mut ask) } else { None };
-        crate::compiler::analyze(source, &hosts, &found.defs, Some(&mut check), modules)
+        crate::compiler::analyze_with(
+            source,
+            &hosts,
+            &libraries,
+            &found.defs,
+            Some(&mut check),
+            modules,
+        )
     });
     sources.raised()?;
     let chars = char_offsets(source);
@@ -1167,7 +1253,7 @@ fn analyze<'py>(
 /// index)` says what can go there, if `strings[f]` has `complete`.
 #[pyfunction]
 #[pyo3(signature = (
-    source, offset, host = None, exports = None, records = None, resolve = None, strings = None,
+    source, offset, bind = None, exports = None, records = None, resolve = None, strings = None,
     modules = None,
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1175,14 +1261,14 @@ fn complete<'py>(
     py: Python<'py>,
     source: &str,
     offset: usize,
-    host: Option<&Bound<'py, PyDict>>,
+    bind: Option<&Bound<'py, PyDict>>,
     exports: Option<&Bound<'py, PyDict>>,
     records: Option<&Bound<'py, PyAny>>,
     resolve: Option<&Bound<'py, PyAny>>,
     strings: Option<&Bound<'py, PyDict>>,
     modules: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let (hosts, found) = for_editor(py, source, host, exports, records, resolve)?;
+    let ((hosts, libraries), found) = for_editor(py, source, bind, exports, records, resolve)?;
     let languages: HashMap<String, Py<PyAny>> = match strings {
         Some(strings) => strings.extract()?,
         None => HashMap::new(),
@@ -1205,10 +1291,11 @@ fn complete<'py>(
         let given = sources.given();
         let mut source_of = |path: &str| sources.ask(path);
         let modules: Option<&mut crate::Modules> = if given { Some(&mut source_of) } else { None };
-        crate::compiler::complete(
+        crate::compiler::complete_with(
             source,
             offset,
             &hosts,
+            &libraries,
             &found.defs,
             &mut ask,
             modules,
@@ -1597,7 +1684,24 @@ fn signature(
         |message: String| CompileError::new_err(format!("python function {name} {message}"));
     let kwargs = PyDict::new(inspect.py());
     kwargs.set_item("eval_str", true)?;
-    let signature = inspect.call_method("signature", (function,), Some(&kwargs))?;
+    let signature = match inspect.call_method("signature", (function,), Some(&kwargs)) {
+        Ok(signature) => signature,
+        // An annotation only type checkers know, `**params: torva.Value`,
+        // which Torva doesn't read; any it reads fails as no Torva type.
+        // Python 3.14 evaluates annotations when they're asked for, so ask
+        // for forward references to those it can't; 3.13 keeps the strings.
+        Err(_) => match inspect.py().import("annotationlib") {
+            Ok(annotationlib) => {
+                let kwargs = PyDict::new(inspect.py());
+                kwargs.set_item(
+                    "annotation_format",
+                    annotationlib.getattr("Format")?.getattr("FORWARDREF")?,
+                )?;
+                inspect.call_method("signature", (function,), Some(&kwargs))?
+            }
+            Err(_) => inspect.call_method1("signature", (function,))?,
+        },
+    };
     let empty = inspect.getattr("Parameter")?.getattr("empty")?;
     // A generic function, `def query[T: Record](record: type[T], ...)`, takes
     // the record a use names: `query[Router](...)`.
@@ -2027,7 +2131,7 @@ mod torva {
     #[pymodule_export]
     use super::{CompileError, Deadlock, LimitExceeded};
     #[pymodule_export]
-    use super::{PyArg, PyFunction, PyTorvaModule, PyVirtualMachine};
+    use super::{PyArg, PyFunction, PyLibrary, PyTorvaModule, PyVirtualMachine};
     #[pymodule_export]
     use super::{analyze, charge, compile, complete, format, optional};
 
@@ -2038,6 +2142,10 @@ mod torva {
         let error = m.py().get_type::<super::CompileError>();
         for name in ["line", "start", "end"] {
             error.setattr(name, m.py().None())?;
+        }
+        for library in crate::program::Library::ALL {
+            let library = pyo3::Py::new(m.py(), super::PyLibrary { library })?;
+            m.add(library.get().library.name(), library)?;
         }
         let record = super::RECORD.get_or_try_init(m.py(), || super::make_record_class(m.py()))?;
         m.add("Record", record.bind(m.py()))

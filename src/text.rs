@@ -20,16 +20,16 @@
 //! Directives (`label`, `handler`, `line`) may appear anywhere in a function
 //! body. `(line N)` says the instructions after it come from source line N.
 //!
-//! A function errors name otherwise than its own name says so after it:
-//! `(func sales__pricing__discount (shown sales.pricing.discount) ...)`.
+//! A function or record from a Torva module is named by its path:
+//! `(func sales.pricing.discount ...)`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::sync::Arc;
 
 use crate::program::{
-    Arg, FORMAT, Function, Handler, Import, Kind, Line, Module, Op, RecordDef, Type, check_format,
-    is_import_name, is_symbol,
+    Arg, FORMAT, Function, Handler, Import, Kind, Library, Line, Module, Op, RecordDef, Type,
+    check_format, is_import_name, is_path, is_symbol,
 };
 use crate::value::{ErrorKind, Str, Value};
 
@@ -149,6 +149,11 @@ pub fn parse(text: &str) -> Result<Module, String> {
         .iter()
         .map(|form| record(form, &names))
         .collect::<Result<Vec<_>, _>>()?;
+    let libraries = forms
+        .iter()
+        .filter(|f| head(f) == Some("library"))
+        .map(library)
+        .collect::<Result<Vec<_>, _>>()?;
     let imports = forms
         .iter()
         .filter(|f| head(f) == Some("import"))
@@ -156,7 +161,12 @@ pub fn parse(text: &str) -> Result<Module, String> {
         .collect::<Result<Vec<_>, _>>()?;
     let headers = forms
         .iter()
-        .filter(|f| !matches!(head(f), Some("record" | "host_record" | "import")))
+        .filter(|f| {
+            !matches!(
+                head(f),
+                Some("library" | "record" | "host_record" | "import")
+            )
+        })
         .map(|form| header(form, &names))
         .collect::<Result<Vec<_>, _>>()?;
     for (index, i) in imports.iter().enumerate() {
@@ -184,16 +194,33 @@ pub fn parse(text: &str) -> Result<Module, String> {
             code,
             handlers,
             lines,
-            shown: h.shown,
         });
     }
     Module::new(
+        libraries,
         records,
         constants.types,
         imports,
         functions,
         constants.strings,
     )
+}
+
+/// `(library PATH NAME)`: the module uses library NAME, at PATH.
+fn library(form: &Sexp) -> Result<(String, Library), String> {
+    let line = form.line();
+    match form
+        .list()
+        .map(|l| l.iter().map(Sexp::atom).collect::<Vec<_>>())
+    {
+        Some(atoms) if atoms.len() == 3 => {
+            let (path, name) = (atoms[1].unwrap_or(""), atoms[2].unwrap_or(""));
+            let library = Library::from_name(name)
+                .ok_or_else(|| format!("line {line}: no library {name}"))?;
+            Ok((path.to_string(), library))
+        }
+        _ => Err(format!("line {line}: expected (library PATH NAME)")),
+    }
 }
 
 /// The keyword a top-level form starts with.
@@ -358,7 +385,6 @@ pub(crate) fn quote(out: &mut String, s: &str) {
 
 struct Header<'a> {
     name: &'a str,
-    shown: Option<String>,
     line: usize,
     params: Vec<Type>,
     defaults: Vec<Value>,
@@ -423,7 +449,7 @@ fn default_value(form: &Sexp) -> Option<Value> {
     })
 }
 
-/// `(func NAME [(shown NAME)] (params TYPE...) [(defaults VALUE...)]
+/// `(func NAME (params TYPE...) [(defaults VALUE...)]
 /// (returns TYPE) (registers N) BODY...)`
 fn header<'a>(form: &'a Sexp, names: &Names) -> Result<Header<'a>, String> {
     let line = form.line();
@@ -435,17 +461,6 @@ fn header<'a>(form: &'a Sexp, names: &Names) -> Result<Header<'a>, String> {
     let items = form.list().ok_or_else(expected)?;
     let [keyword, name, rest @ ..] = items else {
         return Err(expected());
-    };
-    let (shown, rest) = match rest {
-        [first, rest @ ..]
-            if first.list().and_then(|l| l.first()).and_then(Sexp::atom) == Some("shown") =>
-        {
-            let [shown] = clause(first, "shown", &expected)?[..] else {
-                return Err(expected());
-            };
-            (Some(shown.to_string()), rest)
-        }
-        _ => (None, rest),
     };
     let [params, rest @ ..] = rest else {
         return Err(expected());
@@ -468,7 +483,7 @@ fn header<'a>(form: &'a Sexp, names: &Names) -> Result<Header<'a>, String> {
     if keyword.atom() != Some("func") {
         return Err(expected());
     }
-    let name = name.atom().filter(|n| is_symbol(n)).ok_or_else(expected)?;
+    let name = name.atom().filter(|n| is_path(n)).ok_or_else(expected)?;
     let clause = |form, key| clause(form, key, &expected);
     let parse_type = |text: &str| names.type_(text, line);
     let params = clause(params, "params")?
@@ -483,7 +498,6 @@ fn header<'a>(form: &'a Sexp, names: &Names) -> Result<Header<'a>, String> {
     };
     Ok(Header {
         name,
-        shown,
         line,
         params,
         defaults,
@@ -680,6 +694,9 @@ pub(crate) fn write_op(out: &mut String, program: &Module, op: &Op) {
 
 pub fn print(program: &Module) -> String {
     let mut out = format!("(version {FORMAT})\n\n");
+    for (path, library) in &program.libraries {
+        let _ = writeln!(out, "(library {path} {})", library.name());
+    }
     let types = |types: &[Type]| -> String { types.iter().map(|t| format!(" {t}")).collect() };
     for record in &program.records {
         let fields: String = record
@@ -700,7 +717,11 @@ pub fn print(program: &Module) -> String {
         );
     }
     for (index, function) in program.functions.iter().enumerate() {
-        if index > 0 || !program.imports.is_empty() || !program.records.is_empty() {
+        if index > 0
+            || !program.libraries.is_empty()
+            || !program.imports.is_empty()
+            || !program.records.is_empty()
+        {
             out.push('\n');
         }
         let params: Vec<String> = function.params.iter().map(Type::to_string).collect();
@@ -710,13 +731,9 @@ pub fn print(program: &Module) -> String {
             let values: Vec<String> = function.defaults.iter().map(default_text).collect();
             format!(" (defaults {})", values.join(" "))
         };
-        let shown = match &function.shown {
-            Some(shown) => format!(" (shown {shown})"),
-            None => String::new(),
-        };
         let _ = write!(
             out,
-            "(func {}{shown} (params{}{}){defaults} (returns {}) (registers {})",
+            "(func {} (params{}{}){defaults} (returns {}) (registers {})",
             function.name,
             if params.is_empty() { "" } else { " " },
             params.join(" "),

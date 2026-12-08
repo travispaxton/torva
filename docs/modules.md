@@ -16,20 +16,21 @@ bytes that pass these checks will run.
 
 ## A module
 
-A module starts with its format version, then has records, imports and
-functions:
+A module starts with its format version, then has libraries, records,
+imports and functions:
 
 ```lisp
 ; a comment runs to the end of the line
-(version 1)
+(version 3)
 
+(library task task)
 (record Point (x float) (y float?))
-(import log (params str) (returns nil))
+(import host.log (params str) (returns nil))
 
 (func norm (params Point float) (defaults 1.0) (returns float) (registers 5)
   (line 5)
   (load_string r2 "norm")
-  (call_host r3 log r2 1)
+  (call_host r3 host.log r2 1)
   (label try)
   (line 6)
   (field r3 r0 0)
@@ -43,27 +44,32 @@ functions:
 ```
 
 - **`(version n)`** is the module's format version. Torva refuses a module
-  with no version or one newer than it reads. Format 1 is the first, read by
-  Torva 0.4 and on; format 2, written by Torva 0.5 and on, adds functions'
-  shown names. The version goes up when the format changes or an
-  instruction's meaning does.
+  with no version or a version other than the one it reads, format 3,
+  written by Torva 0.6 and on. The version goes up when the format changes
+  or an instruction's meaning does.
+- **`(library path name)`** says the module uses Torva's library `name`
+  (`task`, `math` or `log`) where the program imported it, at `path`. The
+  VM refuses the module unless it binds that library at that path. A module
+  that has `async` or `await` needs `task`, and one that has `log` needs
+  `log`.
 - **`(record Name (field type)...)`** declares a record and its fields, in
   order. A record the host declared is written `host_record`, so a host can
   [check](python.md#records-from-the-host) a loaded module against its own.
 - **`(import name (params type...) (returns type))`** declares a host
-  function, by the name the host gave it: `log`, or in a library, `db.query`.
+  function by the full path the program imported it at, such as `host.log`.
+  The VM refuses the module unless a function with those types is bound at
+  that path.
   A generic host function's uses are named with their record: `query[User]`.
 - **`(func name (params type...) (returns type) (registers n) ...)`**
   defines a function. Its parameters arrive in registers `r0`, `r1` and on;
   the rest of its `n` registers start as `nil`. `(defaults ...)` after
   `params` gives the last parameters' defaults: `nil`, `true`, `false`, a
-  number, a string, `list` (an empty list) or `map` (an empty map).
-  `(shown name)` right after the function's name gives the name errors
-  show for it, when that isn't its own: a function linked in from a Torva
-  module is `(func sales__pricing__discount (shown sales.pricing.discount)
-  ...)`.
+  number, a string, `list` (an empty list) or `map` (an empty map). A
+  function linked in from a Torva module is named by its path:
+  `(func sales.pricing.discount ...)`.
 
 Names start with a letter or `_` and go on with letters, digits and `_`.
+Paths are names joined by `.`.
 
 Types are written `int`, `float`, `bool`, `str`, `nil`, `error`, `any`,
 `list[T]`, `map[K,V]`, `task[T]`, `T?`, or a record's name. `any` appears
@@ -167,6 +173,7 @@ bytes; strings are a length and then UTF-8 bytes.
 ```text
 "TVM\0"
 version:   the format version
+libraries: count, then each library's path and name
 strings:   count, then each string
 records:   count, each record's name, then for each record:
            1 if the host declared it or else 0, field count,
@@ -174,9 +181,8 @@ records:   count, each record's name, then for each record:
 types:     count, then each type
 imports:   count, then each import's name, parameter count, parameter
            types and return type
-functions: count, then each function's name, shown name (empty if
-           it has none; not in format 1), parameter count, parameter
-           types, default count, defaults, return type, register count,
+functions: count, then each function's name, parameter count,
+           parameter types, default count, defaults, return type, register count,
            instruction count, instructions, handler count, handlers
            (start, end, target, register), line count, lines (start, line)
 ```

@@ -17,8 +17,8 @@ cores, for running code you didn't write inside a Python or Rust service.
   and formatting for the language, from the same compiler.
 
 ```go
-from host import log(message: str), fetch_price(item: str) -> float
-from torva import task
+from host import log, fetch_price
+import task
 
 fn total(a: str, b: str) -> float {
     log("pricing " + a + " and " + b)
@@ -43,15 +43,18 @@ async def fetch_price(item: str) -> float:
 
 
 async def main() -> None:
-    program = torva.compile(open("examples/host.tv").read())
-    vm = torva.VirtualMachine(functions={"log": log, "fetch_price": fetch_price})
+    bind = {"host": {"log": log, "fetch_price": fetch_price}, "task": torva.task}
+    program = torva.compile(open("examples/host.tv").read(), bind)
+    vm = torva.VirtualMachine(bind=bind)
     print(await vm.run(program, "total", "apple", "bread"))  # 2.75
 
 
 asyncio.run(main())
 ```
 
-The two prices are fetched at once, each in its own task.
+The program imports only what the VM binds: the functions grouped as `host`,
+whose annotations give their types, and Torva's task library at `task`. The two prices are fetched at once, each
+in its own task.
 
 ## Install
 
@@ -82,6 +85,27 @@ torva = { git = "https://github.com/travispaxton/torva" }
 
 [examples/](https://github.com/travispaxton/torva/tree/main/examples) has programs and hosts to run:
 `uv run examples/host.py` or `cargo run --example host`.
+
+## Upgrading from 0.5 to 0.6
+
+- Modules saved by 0.6 use module format 3. Recompile saved modules from
+  their Torva source; 0.6 doesn't load formats 1 and 2.
+- There are no built-in namespaces. Group host functions into modules and
+  bind each at a path, with Torva's libraries (`torva.task`, `torva.log`,
+  `torva.math`) wherever the program imports them:
+  `bind={"host": {"log": log}, "task": torva.task}`. In Python, `bind`
+  replaces `functions`, `host` and `libraries`; in Rust, `Builder::bind`
+  with a `HostModule` replaces `function` and `function_async`.
+- The host gives each function's signature: Python from its annotations,
+  Rust as a `Signature` in `HostModule::function`. Programs import host
+  functions without one, `from host import log`, and the VM refuses a
+  module whose imports don't match the functions it binds.
+- In Rust, the compile functions take the `HostModule` the VM will bind,
+  and `Builder::bind_all` binds the same one.
+- Host function names are dotted paths, such as `host.log`, in `checks`,
+  `host_times` and modules.
+- Import a library whole (`import task`, `import std.math as m`) or by
+  member (`from task import start`), instead of `from std import task`.
 
 ## Upgrading from 0.4 to 0.5
 
@@ -114,6 +138,9 @@ cargo test                # Rust tests
 
 Run `cargo test --all-features` with Python installed to test the Rust build
 with both the Python bindings and the `checked` feature enabled.
+
+[Releasing](https://github.com/travispaxton/torva/blob/main/docs/releasing.md)
+describes how a version goes out to GitHub and PyPI.
 
 ## License
 

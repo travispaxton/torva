@@ -110,14 +110,14 @@ fn wraps_errors() {
     assert_eq!(kinds, [SyntaxKind::Error, SyntaxKind::AssignStmt]);
 }
 
-const MESSY: &str = "\n\nfrom torva import log\nfrom torva import math\nrecord   Point{x:int,y :float?}\n// The length.\nfn length( p:Point )->float{\n    total=p.x*p.x+  -1\n        if total>0{log.info( \"big\" )}else{\n      return math.abs( total )   // negative  \n    }\n\n\n    xs=[1,2,\n3]\n    m:map[str,list[int]]={\"a\":[1],\"b\":[]}\n    n = total +\n        1\n    return(1.5)\n}\nfn other(){ }";
+const MESSY: &str = "\n\nfrom std import log\nfrom std import math\nrecord   Point{x:int,y :float?}\n// The length.\nfn length( p:Point )->float{\n    total=p.x*p.x+  -1\n        if total>0{log.info( \"big\" )}else{\n      return math.abs( total )   // negative  \n    }\n\n\n    xs=[1,2,\n3]\n    m:map[str,list[int]]={\"a\":[1],\"b\":[]}\n    n = total +\n        1\n    return(1.5)\n}\nfn other(){ }";
 
 #[test]
 fn formats() {
     assert_eq!(
         torva::format(MESSY).unwrap(),
-        "from torva import log
-from torva import math
+        "from std import log
+from std import math
 
 record Point { x: int, y: float? }
 

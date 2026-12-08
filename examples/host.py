@@ -23,8 +23,11 @@ async def fetch_price(item: str) -> float:
 
 
 async def main() -> None:
-    program = torva.compile((HERE / "host.tv").read_text())
-    vm = torva.VirtualMachine(functions={"log": log, "fetch_price": fetch_price})
+    # What host.tv imports: the functions above from host, and Torva's task
+    # library as task
+    bind = {"host": {"log": log, "fetch_price": fetch_price}, "task": torva.task}
+    program = torva.compile((HERE / "host.tv").read_text(), bind)
+    vm = torva.VirtualMachine(bind=bind)
     print(await vm.run(program, "total", "apple", "bread"))
 
 

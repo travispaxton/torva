@@ -13,10 +13,16 @@ import pytest
 import torva
 
 EXAMPLES = Path(__file__).parent.parent / "examples"
+# Torva's libraries, bound under std, where the tests import them from, and
+# task, where the examples do.
+STD = {
+    "std": {"task": torva.task, "log": torva.log, "math": torva.math},
+    "task": torva.task,
+}
 
 
 def example(name: str) -> torva.Module:
-    return torva.compile((EXAMPLES / name).read_text())
+    return torva.compile((EXAMPLES / name).read_text(), bind=STD)
 
 
 def run(
@@ -26,7 +32,8 @@ def run(
     workers: int | None = None,
 ) -> object:
     async def main() -> object:
-        return await torva.VirtualMachine(workers=workers).run(program, function, *args)
+        vm = torva.VirtualMachine(workers=workers, bind=STD)
+        return await vm.run(program, function, *args)
 
     return asyncio.run(main())
 
@@ -52,8 +59,9 @@ def test_collatz() -> None:
 
 
 def test_expressions() -> None:
-    program = torva.compile("""
-        from torva import task
+    program = torva.compile(
+        """
+        from std import task
 
         fn compare(a: int, b: int) -> bool {
             return (a < b) == true && a <= b && !(a > b) && !(a >= b) && a != b
@@ -67,7 +75,9 @@ def test_expressions() -> None:
             task.start(square, x)
             return t.wait()
         }
-    """)
+    """,
+        bind=STD,
+    )
     assert run(program, "compare", 1, 2) is True
     assert run(program, "compare", 2, 1) is False
     assert run(program, "math", 7) == -21
@@ -78,8 +88,9 @@ def test_expressions() -> None:
 
 
 def test_task_annotations() -> None:
-    program = torva.compile("""
-        from torva import task
+    program = torva.compile(
+        """
+        from std import task
 
         fn square(x: int) -> int { return x * x }
         fn collect(a: task[int], b: task[int]) -> int { return a.wait() + b.wait() }
@@ -87,7 +98,9 @@ def test_task_annotations() -> None:
             t: task[int] = task.start(square, x)
             return collect(t, task.start(square, x + 1))
         }
-    """)
+    """,
+        bind=STD,
+    )
     assert run(program, "main", 3) == 25
 
 
@@ -139,7 +152,7 @@ PYTHON = {
 }
 HOST = """
 from host import log, double, fail, wrong, forever
-from torva import task
+from std import task
 
 fn twice(x: int) -> int { return double(x) }
 fn main(x: int) -> int {
@@ -165,13 +178,13 @@ fn waits() -> int {
 
 
 def test_python_functions() -> None:
-    program = torva.compile(HOST, PYTHON)
+    program = torva.compile(HOST, {**STD, "host": PYTHON})
     assert program.to_text().startswith(
-        "(version 2)\n\n(import log (params str) (returns nil))\n(import double"
+        "(version 3)\n\n(library std.task task)\n(import host.log (params str) (returns nil))\n(import host.double"
     )
 
     async def main() -> list[object]:
-        vm = torva.VirtualMachine(functions=PYTHON)
+        vm = torva.VirtualMachine(bind={**STD, "host": PYTHON})
         results: list[object] = [
             await vm.run(program, "main", 5),
             await vm.run(program, "caught"),
@@ -192,8 +205,8 @@ def test_python_functions() -> None:
         22,
         -1,
         22,
-        "uncaught line 15: fail raised ValueError: bad 4",
-        "bad_type line 16: wrong returned str, not int",
+        "uncaught line 15: host.fail raised ValueError: bad 4",
+        "bad_type line 16: host.wrong returned str, not int",
         7,
     ]
     # Plain functions run in the event loop's thread pool, not on its thread.
@@ -201,23 +214,23 @@ def test_python_functions() -> None:
 
 
 def test_python_function_errors() -> None:
-    with pytest.raises(
-        torva.CompileError, match="line 1: host function log needs a signature"
-    ):
+    with pytest.raises(torva.CompileError, match="line 1: unknown library host"):
         torva.compile("from host import log")
 
     def untyped(x):
         return x
 
     with pytest.raises(torva.CompileError, match="needs parameter x annotated"):
-        torva.compile("from host import untyped", {"untyped": untyped})
-    with pytest.raises(ValueError, match="imports log, but no function was given"):
-        torva.VirtualMachine().function(torva.compile(HOST, PYTHON), "main")
+        torva.compile("from host import untyped", {"host": {"untyped": untyped}})
+    with pytest.raises(ValueError, match="imports host.log, but no function was given"):
+        torva.VirtualMachine(bind=STD).function(
+            torva.compile(HOST, {**STD, "host": PYTHON}), "main"
+        )
 
 
 LIMITED = """
-from host import double(x: int) -> int, sleepy(x: int) -> int
-from torva import task
+from host import double, sleepy
+from std import task
 
 fn spin() { while true { } }
 fn guarded() -> int {
@@ -244,11 +257,10 @@ async def sleepy(x: int) -> int:
 
 
 def test_host_functions_charge_fuel() -> None:
-    source = """from host import work(units: int) -> int, slow(units: int) -> int
+    source = """from host import work, slow
 fn main(units: int) -> int { return work(units) }
 fn later(units: int) -> int { return slow(units) }
 """
-    program = torva.compile(source)
     stopped: list[str] = []
 
     def work(units: int) -> int:
@@ -264,14 +276,20 @@ fn later(units: int) -> int { return slow(units) }
             stopped.append(str(error))
         return units
 
+    program = torva.compile(source, bind={**STD, "host": {"work": work, "slow": slow}})
+
     async def main() -> None:
-        vm = torva.VirtualMachine(functions={"work": work, "slow": slow}, fuel=1_000)
+        vm = torva.VirtualMachine(
+            bind={**STD, "host": {"work": work, "slow": slow}}, fuel=1_000
+        )
         assert await vm.run(program, "main", 900) == 900
         assert await vm.run(program, "later", 5) == 5
         for name, units in [("main", 2_000), ("later", 50)]:
             with pytest.raises(torva.LimitExceeded, match=r"\(1,000 of 1,000\)"):
                 await vm.run(program, name, units)
-        unlimited = torva.VirtualMachine(functions={"work": work, "slow": slow})
+        unlimited = torva.VirtualMachine(
+            bind={**STD, "host": {"work": work, "slow": slow}}
+        )
         assert await unlimited.run(program, "main", 10**12) == 10**12
 
     asyncio.run(main())
@@ -281,15 +299,17 @@ fn later(units: int) -> int { return slow(units) }
 
 
 def test_limits() -> None:
-    program = torva.compile(LIMITED)
+    program = torva.compile(
+        LIMITED, bind={**STD, "host": {"double": double, "sleepy": sleepy}}
+    )
 
     async def main() -> list[str]:
         vm = torva.VirtualMachine(
-            functions={"double": double, "sleepy": sleepy},
+            bind={**STD, "host": {"double": double, "sleepy": sleepy}},
             fuel=100_000,
             memory=1_000_000,
             tasks=10,
-            host_times={"sleepy": 0.05},
+            host_times={"host.sleepy": 0.05},
         )
         messages = []
         for name in ("spin", "guarded", "grow"):
@@ -307,10 +327,10 @@ def test_limits() -> None:
     assert re.fullmatch(
         r"memory limit exceeded \(1,\d{3},\d{3} of 1,000,000 bytes\)", grow
     )
-    with pytest.raises(ValueError, match="host_times names nope"):
+    with pytest.raises(ValueError, match="host_times names host.nope"):
         torva.VirtualMachine(
-            functions={"double": double, "sleepy": sleepy},
-            host_times={"nope": 1.0},
+            bind={**STD, "host": {"double": double, "sleepy": sleepy}},
+            host_times={"host.nope": 1.0},
         )
 
 
@@ -321,36 +341,60 @@ def test_time_limit() -> None:
         with pytest.raises(
             torva.LimitExceeded, match=r"time limit exceeded \(\d+ of \d+ ms\)"
         ):
-            await torva.VirtualMachine(time=0.05).run(program, "spin")
+            await torva.VirtualMachine(time=0.05, bind=STD).run(program, "spin")
 
     asyncio.run(main())
 
 
-def test_declared_host_signatures() -> None:
-    program = torva.compile("""
-        from host import double(x: int) -> int, log(message: str)
+def test_imports_take_the_hosts_signatures() -> None:
+    bind = {**STD, "host": {"double": double, "log": log}}
+    program = torva.compile(
+        """
+        from host import double, log
         fn main(x: int) -> int {
             log("doubling")
             return double(x) + 1
         }
-    """)
+        """,
+        bind,
+    )
     assert program.to_text().startswith(
-        "(version 2)\n\n(import double (params int) (returns int))\n(import log (params str) (returns nil))"
+        "(version 3)\n\n(import host.double (params int) (returns int))\n(import host.log (params str) (returns nil))"
     )
 
-    async def main() -> object:
-        vm = torva.VirtualMachine(functions={"double": double, "log": log})
+    async def main(bind: dict) -> object:
+        vm = torva.VirtualMachine(bind=bind)
         return await vm.run(program, "main", 20)
 
-    assert asyncio.run(main()) == 41
+    assert asyncio.run(main(bind)) == 41
+    # A program can't give an import a signature: the host gives it.
+    for source in [
+        "from host import double(x: int) -> int",
+        "from std import task(x: int)",
+    ]:
+        with pytest.raises(
+            torva.CompileError,
+            match="must be imported without a signature: the host gives it",
+        ):
+            torva.compile(source, bind)
+
+    # A VM whose function has another signature won't load the program.
+    def halve(x: float) -> float:
+        return x / 2
+
     with pytest.raises(
-        torva.CompileError, match="only host functions declare a signature"
+        ValueError,
+        match=r"the program imports host.double as \(int\) -> int, but it is "
+        r"\(float\) -> float; compile it again",
     ):
-        torva.compile("from torva import task(x: int)")
+        asyncio.run(main({**STD, "host": {"double": halve, "log": log}}))
+    # Nor bind a function whose annotations don't give a signature.
+    with pytest.raises(ValueError, match="python function host.shout"):
+        torva.VirtualMachine(bind={"host": {"shout": lambda text: text.upper()}})
 
 
 COLLECTIONS = """
-from torva import task
+from std import task
 
 record Point { x: float, y: float }
 
@@ -421,9 +465,7 @@ def test_signatures_set_by_the_host() -> None:
     def add(a: int, b: int) -> int:
         return a + b
 
-    torva.compile("from host import add(x: int, y: int) -> int", host={"add": add})
-    with pytest.raises(torva.CompileError, match="disagrees with the host's"):
-        torva.compile("from host import add(a: str, b: str) -> str", host={"add": add})
+    torva.compile("from host import add", bind={"host": {"add": add}})
     torva.compile(
         "fn add(a: int, b: int) -> int { return a + b }", exports={"add": add}
     )
@@ -445,7 +487,7 @@ def test_signatures_set_by_the_host() -> None:
     torva.Module.from_bytes(torva.compile(good).to_bytes()).check({"add": add})
 
     async def call() -> int:
-        vm = torva.VirtualMachine()
+        vm = torva.VirtualMachine(bind=STD)
         module = torva.compile(good)
 
         def wrong(a: float, b: float) -> float: ...
@@ -458,7 +500,7 @@ def test_signatures_set_by_the_host() -> None:
 
 
 def test_collections() -> None:
-    program = torva.compile(COLLECTIONS)
+    program = torva.compile(COLLECTIONS, bind=STD)
     assert run(program, "points") == [
         {"x": 10.0, "y": 1.0},
         {"x": 1.0, "y": 1.0},
@@ -525,7 +567,7 @@ def test_values() -> None:
 
 
 EXCEPTIONS = """
-from torva import task
+from std import task
 
 fn divide(a: int, b: int) -> int { return a / b }
 
@@ -586,7 +628,7 @@ fn parent() -> int {
 
 
 def test_exceptions() -> None:
-    program = torva.compile(EXCEPTIONS)
+    program = torva.compile(EXCEPTIONS, bind=STD)
     assert run(program, "guarded", 10, 2) == 500
     assert run(program, "guarded", 10, 0) == -100
     assert run(program, "kind", 1, 0) == "DivisionByZero"
@@ -600,7 +642,7 @@ def test_exceptions() -> None:
 
 def interrupted(program: torva.Module, function: str) -> object:
     async def main() -> object:
-        vm = torva.VirtualMachine()
+        vm = torva.VirtualMachine(bind=STD)
         future = vm.run(program, function)
         await asyncio.sleep(0.05)
         vm.interrupt()
@@ -610,7 +652,7 @@ def interrupted(program: torva.Module, function: str) -> object:
 
 
 def test_interrupt() -> None:
-    program = torva.compile(EXCEPTIONS)
+    program = torva.compile(EXCEPTIONS, bind=STD)
     assert interrupted(program, "main") == 7
     assert interrupted(program, "parent") == 50
     with pytest.raises(RuntimeError, match="interrupted"):
@@ -638,23 +680,23 @@ def test_interrupt() -> None:
             "line 1: Deadlock cannot be caught",
         ),
         (
-            "from torva import task\nfn f() { task.start(1) }",
+            "from std import task\nfn f() { task.start(1) }",
             "line 2: task.start takes a function name first",
         ),
         (
-            "from torva import task\nfn f() { task.start(g) }",
+            "from std import task\nfn f() { task.start(g) }",
             "line 2: task.start takes a function name first",
         ),
         ("fn f() { task.start(f) }", "line 1: undefined variable task"),
         (
-            "from torva import task\nfn f() { task = 1 }",
+            "from std import task\nfn f() { task = 1 }",
             "line 2: cannot assign to imported task",
         ),
         (
-            "from torva import task\nfn f() { return task }",
+            "from std import task\nfn f() { return task }",
             "line 2: task is a library, not a value",
         ),
-        ("from torva import thread", "line 1: torva has no thread"),
+        ("from std import thread", "line 1: std has no thread"),
         ("from os import task", "line 1: unknown library os"),
         ("fn f(t: int) { t.wait(1) }", "line 1: int has no method wait"),
         ("fn f(t: int) { t.cancel() }", "line 1: int has no method cancel"),
@@ -715,7 +757,7 @@ def test_interrupt() -> None:
         ("fn f(t: task[number]) { }", "line 1: expected a type"),
         (
             (
-                "from torva import task\n"
+                "from std import task\n"
                 "fn f(t: task[str]) { }\n"
                 "fn g(x: int) -> int { return x }\n"
                 "fn h() { f(task.start(g, 1)) }"
@@ -726,7 +768,7 @@ def test_interrupt() -> None:
 )
 def test_compile_errors(source: str, error: str) -> None:
     with pytest.raises(torva.CompileError, match=error):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
 
 
 @pytest.mark.skipif((os.cpu_count() or 1) < 4, reason="needs 4 cores")
@@ -736,9 +778,15 @@ def test_compile_errors(source: str, error: str) -> None:
 )
 def test_example_speedup(name: str, call: tuple[str, int, int]) -> None:
     program = example(name)
-    one, single = timed(program, *call, workers=1)
-    many, parallel = timed(program, *call, workers=4)
-    assert one == many
+    # Other load on a shared machine only slows a run down, so the fastest of
+    # a few, taken in turns, is the steadiest measure of each.
+    single = parallel = float("inf")
+    for _ in range(3):
+        one, seconds = timed(program, *call, workers=1)
+        single = min(single, seconds)
+        many, seconds = timed(program, *call, workers=4)
+        parallel = min(parallel, seconds)
+        assert one == many
     assert parallel < single * 0.6
 
 
@@ -817,11 +865,13 @@ def test_nested_host_records_reach_host_functions() -> None:
             return area(Shape { name: "tri", points: [Point { x: 0, y: 0 }, Point { x: 1, y: 0 }] })
         }
         """,
-        host={"area": area},
+        bind={"host": {"area": area}},
     )
 
     async def main() -> object:
-        return await torva.VirtualMachine(functions={"area": area}).run(program, "main")
+        return await torva.VirtualMachine(bind={**STD, "host": {"area": area}}).run(
+            program, "main"
+        )
 
     assert asyncio.run(main()) == 2.0
     [shape] = seen
@@ -852,7 +902,7 @@ def test_host_record_errors() -> None:
     with pytest.raises(
         torva.CompileError, match="record Bad field when needs a Torva type"
     ):
-        torva.compile("", host={"takes_bad": takes_bad})
+        torva.compile("", bind={"host": {"takes_bad": takes_bad}})
 
     class OtherResponse(torva.Record):
         code: int
@@ -864,7 +914,7 @@ def test_host_record_errors() -> None:
     with pytest.raises(
         torva.CompileError, match="two record classes are named Response"
     ):
-        torva.compile(ROUTER, exports={"route": route}, host={"other": other})
+        torva.compile(ROUTER, exports={"route": route}, bind={"host": {"other": other}})
     with pytest.raises(TypeError, match="records must be Record subclasses"):
         torva.compile("", records=[int])  # pyrefly: ignore[bad-argument-type]
 
@@ -939,7 +989,7 @@ fn make() -> User { return User { id: 2, name: "bo" } }
 
 def run_selects(program: torva.Module, function: str) -> object:
     async def main() -> object:
-        return await torva.VirtualMachine(functions={"select": select}).run(
+        return await torva.VirtualMachine(bind={**STD, "host": {"select": select}}).run(
             program, function
         )
 
@@ -953,15 +1003,15 @@ def test_resolved_records() -> None:
         asked.append(name)
         return find(name)
 
-    program = torva.compile(SELECTS, host={"select": select}, resolve=resolve)
+    program = torva.compile(SELECTS, bind={"host": {"select": select}}, resolve=resolve)
     # Only names used as records are asked about, each once.
     assert asked == ["User", "Point"]
     assert program.host_records == ["User", "Point"]
     assert program.to_text().startswith(
-        "(version 2)\n\n(host_record User (id int) (name str))\n(host_record Point"
+        "(version 3)\n\n(host_record User (id int) (name str))\n(host_record Point"
     )
     assert (
-        "(import select[User] (params str str) (returns list[User]))"
+        "(import host.select[User] (params str str) (returns list[User]))"
         in program.to_text()
     )
     made = run_selects(program, "make")
@@ -970,15 +1020,23 @@ def test_resolved_records() -> None:
     with pytest.raises(
         torva.CompileError, match="line 4: select\\[User\\]: unknown record User"
     ):
-        torva.compile(SELECTS, host={"select": select}, resolve=lambda name: None)
+        torva.compile(
+            SELECTS, bind={"host": {"select": select}}, resolve=lambda name: None
+        )
     with pytest.raises(TypeError, match="must return a Record subclass or None"):
-        torva.compile(SELECTS, host={"select": select}, resolve=lambda name: int)  # pyrefly: ignore[bad-argument-type]
+        torva.compile(
+            SELECTS,
+            bind={"host": {"select": select}},
+            resolve=lambda name: int,  # pyrefly: ignore[bad-argument-type]
+        )
     with pytest.raises(TypeError, match='resolve\\("User"\\) returned record Point'):
-        torva.compile(SELECTS, host={"select": select}, resolve=lambda name: Point)
+        torva.compile(
+            SELECTS, bind={"host": {"select": select}}, resolve=lambda name: Point
+        )
 
 
 def test_generic_host_functions() -> None:
-    program = torva.compile(SELECTS, host={"select": select}, resolve=find)
+    program = torva.compile(SELECTS, bind={"host": {"select": select}}, resolve=find)
     seen: list[object] = []
 
     def recording[T: torva.Record](record: type[T], where: str) -> list[T]:
@@ -986,7 +1044,7 @@ def test_generic_host_functions() -> None:
         return select(record, where)
 
     async def main() -> list[object]:
-        vm = torva.VirtualMachine(functions={"select": recording})
+        vm = torva.VirtualMachine(bind={**STD, "host": {"select": recording}})
         return [await vm.run(program, "main"), await vm.run(program, "origin")]
 
     result, origin = asyncio.run(main())
@@ -1001,12 +1059,14 @@ def test_generic_host_function_errors() -> None:
     with pytest.raises(
         torva.CompileError, match="first parameter must be annotated type\\[T\\]"
     ):
-        torva.compile("", host={"untyped": untyped})
+        torva.compile("", bind={"host": {"untyped": untyped}})
     with pytest.raises(
-        torva.CompileError, match="is generic; import it without a signature"
+        torva.CompileError,
+        match="select must be imported without a signature: the host gives it",
     ):
         torva.compile(
-            "from host import select(where: str) -> int", host={"select": select}
+            "from host import select(where: str) -> int",
+            bind={"host": {"select": select}},
         )
 
     def plain(where: str) -> int: ...
@@ -1019,7 +1079,7 @@ def test_generic_host_function_errors() -> None:
             "from host import plain\nfn f() { return plain[Point]('') }".replace(
                 "'", '"'
             ),
-            host={"plain": plain},
+            bind={"host": {"plain": plain}},
             records=[Point],
         )
     with pytest.raises(
@@ -1027,7 +1087,7 @@ def test_generic_host_function_errors() -> None:
     ):
         torva.compile(
             'from host import select\nfn f() { return select[Nope]("") }',
-            host={"select": select},
+            bind={"host": {"select": select}},
         )
 
 
@@ -1049,7 +1109,7 @@ def test_generic_host_functions_with_declared_records() -> None:
         checked.append(record)
 
     program = torva.compile(
-        LOCALS, host={"fetch": fetch}, checks={"fetch": check_fetch}
+        LOCALS, bind={"host": {"fetch": fetch}}, checks={"host.fetch": check_fetch}
     )
     # Checks get a class for a record the source declares, with its fields.
     [local] = checked
@@ -1067,7 +1127,7 @@ def test_generic_host_functions_with_declared_records() -> None:
         return fetch(record, where)
 
     async def main(module: torva.Module) -> object:
-        vm = torva.VirtualMachine(functions={"fetch": recording})
+        vm = torva.VirtualMachine(bind={**STD, "host": {"fetch": recording}})
         return await vm.run(module, "main")
 
     assert asyncio.run(main(program)) == 7
@@ -1077,7 +1137,9 @@ def test_generic_host_functions_with_declared_records() -> None:
 
 
 def test_checking_resolved_records() -> None:
-    data = torva.compile(SELECTS, host={"select": select}, resolve=find).to_bytes()
+    data = torva.compile(
+        SELECTS, bind={"host": {"select": select}}, resolve=find
+    ).to_bytes()
     loaded = torva.Module.from_bytes(data)
     assert loaded.host_records == ["User", "Point"]
     loaded.check({}, resolve=find)
@@ -1124,9 +1186,9 @@ fn main(name: str) -> int {
     host = {"select": select, "log": log}
     torva.compile(
         source,
-        host=host,
+        bind={**STD, "host": host},
         resolve=find,
-        checks={"select": check_select, "log": check_log},
+        checks={"host.select": check_select, "host.log": check_log},
     )
     # Each call, in source order, with each argument's type and any literal.
     assert seen == [
@@ -1141,22 +1203,23 @@ fn main(name: str) -> int {
         (User, "str", "ann"),
     ]
     with pytest.raises(
-        torva.CompileError, match=r"line 4: select\[User\]: where must be a literal"
+        torva.CompileError,
+        match=r"line 4: host.select\[User\]: where must be a literal",
     ):
         torva.compile(
             "from host import select\nfn f(w: str) -> int {\n\n    return len(select[User](w)) }",
-            host=host,
+            bind={"host": host},
             resolve=find,
-            checks={"select": check_select},
+            checks={"host.select": check_select},
         )
     with pytest.raises(
-        torva.CompileError, match=r"line 2: select\[User\]: refused 'drop'"
+        torva.CompileError, match=r"line 2: host.select\[User\]: refused 'drop'"
     ):
         torva.compile(
             'from host import select\nfn f() -> int { return len(select[User]("drop")) }',
-            host=host,
+            bind={"host": host},
             resolve=find,
-            checks={"select": check_select},
+            checks={"host.select": check_select},
         )
 
 
@@ -1173,14 +1236,14 @@ def test_functions_cannot_take_an_imports_name() -> None:
         with pytest.raises(
             torva.CompileError, match="line 2: function (log|select) already defined"
         ):
-            torva.compile(source, host=host, resolve=find)
+            torva.compile(source, bind={**STD, "host": host}, resolve=find)
 
     for source in [
         "from host import log, log",
         "from host import log\nfrom host import log",
     ]:
         with pytest.raises(torva.CompileError, match="log is already imported"):
-            torva.compile(source, host=host)
+            torva.compile(source, bind={**STD, "host": host})
 
 
 FOR_LOOPS = """
@@ -1300,7 +1363,7 @@ def test_for_loops() -> None:
 )
 def test_for_loop_errors(source: str, message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
 
 
 SCOPES = """
@@ -1343,7 +1406,7 @@ def test_loop_and_catch_variables_are_their_blocks_own() -> None:
 def test_catch_variables_never_hide_another() -> None:
     source = "fn f() { e = 1\n try { throw Overflow } catch e { } }"
     with pytest.raises(torva.CompileError, match="line 2: e is already a variable"):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
     after = "fn f() { try { throw Overflow } catch e { }\n return e }"
     with pytest.raises(torva.CompileError, match="line 2: undefined variable e"):
         torva.compile(after)
@@ -1417,11 +1480,11 @@ def test_break_and_continue() -> None:
         logs.append(message)
 
     module = torva.Module.from_bytes(
-        torva.compile(BREAK_CONTINUE, host={"log": log}).to_bytes()
+        torva.compile(BREAK_CONTINUE, bind={"host": {"log": log}}).to_bytes()
     )
 
     async def main() -> list[object]:
-        vm = torva.VirtualMachine(1, {"log": log})
+        vm = torva.VirtualMachine(1, {**STD, "host": {"log": log}})
         return [
             await vm.run(module, "first_negative", [3, -2, -5]),
             await vm.run(module, "first_negative", [1]),
@@ -1461,10 +1524,10 @@ fn run() -> int {{
     return 0
 }}
 """
-    module = torva.compile(source, host={"log": log})
+    module = torva.compile(source, bind={**STD, "host": {"log": log}})
 
     async def main() -> None:
-        vm = torva.VirtualMachine(1, {"log": log})
+        vm = torva.VirtualMachine(1, {**STD, "host": {"log": log}})
         with pytest.raises(RuntimeError, match="division by zero"):
             await vm.run(module, "run")
 
@@ -1499,10 +1562,10 @@ fn run() -> int {
     }
 }
 """
-    module = torva.compile(source, host={"log": log})
+    module = torva.compile(source, bind={**STD, "host": {"log": log}})
 
     async def main() -> object:
-        vm = torva.VirtualMachine(1, {"log": log})
+        vm = torva.VirtualMachine(1, {**STD, "host": {"log": log}})
         return await vm.run(module, "run")
 
     assert asyncio.run(main()) == 42
@@ -1510,7 +1573,7 @@ fn run() -> int {
 
 
 MATH = """
-from torva import math
+from std import math
 
 fn abs_int(x: int) -> int { return math.abs(x) }
 fn abs_float(x: float) -> float { return math.abs(x) }
@@ -1580,14 +1643,14 @@ fn smallest(xs: list[float]) -> float {
     ],
 )
 def test_math(function: str, args: "tuple[torva.Value, ...]", result: object) -> None:
-    module = torva.Module.from_bytes(torva.compile(MATH).to_bytes())
+    module = torva.Module.from_bytes(torva.compile(MATH, bind=STD).to_bytes())
     assert run(module, function, *args) == result
 
 
 @pytest.mark.parametrize("function", ["min_float", "max_float"])
 @pytest.mark.parametrize(("a", "b"), [(float("nan"), 1.0), (1.0, float("nan"))])
 def test_math_min_max_propagate_nan(function: str, a: float, b: float) -> None:
-    result = run(torva.compile(MATH), function, a, b)
+    result = run(torva.compile(MATH, bind=STD), function, a, b)
     assert isinstance(result, float) and math.isnan(result)
 
 
@@ -1612,7 +1675,7 @@ def test_float_comparisons(a: float, b: float, expected: list[bool]) -> None:
 
 def test_math_round_overflow() -> None:
     with pytest.raises(RuntimeError, match="cannot convert"):
-        run(torva.compile(MATH), "round", 1e300)
+        run(torva.compile(MATH, bind=STD), "round", 1e300)
 
 
 @pytest.mark.parametrize(
@@ -1625,40 +1688,40 @@ def test_math_round_overflow() -> None:
             "line 2: unreachable code",
         ),
         (
-            "from torva import math\nfn f() -> int { return math.sqrt(4) }",
+            "from std import math\nfn f() -> int { return math.sqrt(4) }",
             "line 2: math has no function sqrt",
         ),
         (
-            "from torva import math\nfn f() -> int { return math.min(1) }",
+            "from std import math\nfn f() -> int { return math.min(1) }",
             "line 2: math.min takes 2 arguments, got 1",
         ),
         (
-            'from torva import math\nfn f() -> int { return math.abs("a") }',
+            'from std import math\nfn f() -> int { return math.abs("a") }',
             "line 2: math.abs takes numbers, not str",
         ),
         ("fn f() -> int { return math.abs(1) }", "line 1: undefined variable math"),
         (
-            "from torva import math\nfn f() -> float { return math.tau }",
+            "from std import math\nfn f() -> float { return math.tau }",
             "line 2: math has no constant tau",
         ),
         (
-            "from torva import math\nfn f() -> float { return math.pi() }",
+            "from std import math\nfn f() -> float { return math.pi() }",
             "line 2: math has no function pi",
         ),
         (
-            'from torva import math\nfn f() -> bool { return math.is_nan("x") }',
+            'from std import math\nfn f() -> bool { return math.is_nan("x") }',
             "line 2: math.is_nan takes numbers, not str",
         ),
     ],
 )
 def test_break_continue_and_math_errors(source: str, message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
 
 
 DEFAULTS = """
 from host import log
-from torva import task
+from std import task
 
 fn greet(name: str, greeting: str = "hello", times: int = 1, ratio: float = 2, xs: list[int] = [], neg: int = -3) -> str {
     out = ""
@@ -1689,10 +1752,14 @@ def test_default_params() -> None:
     def check_log(message: torva.Arg, level: torva.Arg, tag: torva.Arg) -> None:
         checked.append([message.value, level.value, tag.value])
 
-    module = torva.compile(DEFAULTS, host={"log": log}, checks={"log": check_log})
+    module = torva.compile(
+        DEFAULTS, bind={**STD, "host": {"log": log}}, checks={"host.log": check_log}
+    )
 
     async def main() -> object:
-        return await torva.VirtualMachine(1, {"log": log}).run(module, "main")
+        return await torva.VirtualMachine(1, {**STD, "host": {"log": log}}).run(
+            module, "main"
+        )
 
     assert (
         asyncio.run(main())
@@ -1709,7 +1776,9 @@ def test_default_param_errors() -> None:
     with pytest.raises(
         torva.CompileError, match=re.escape("has a default for x Torva cannot use")
     ):
-        torva.compile("from host import bad_default", host={"bad_default": bad_default})
+        torva.compile(
+            "from host import bad_default", bind={"host": {"bad_default": bad_default}}
+        )
 
 
 @pytest.mark.parametrize(
@@ -1734,7 +1803,7 @@ def test_default_param_errors() -> None:
 )
 def test_default_param_compile_errors(source: str, message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
 
 
 def test_hosts_can_leave_out_defaulted_arguments() -> None:
@@ -1742,11 +1811,16 @@ def test_hosts_can_leave_out_defaulted_arguments() -> None:
     source += (
         '    return greeting + " " + name + " " + str(ratio) + " " + str(len(xs))\n}'
     )
-    compiled = torva.compile(source)
+    compiled = torva.compile(source, bind=STD)
     assert '(defaults "hi" 2.0 list)' in compiled.to_text()
 
     async def main() -> list[object]:
-        vm = torva.VirtualMachine(1, {})
+        vm = torva.VirtualMachine(
+            1,
+            {
+                **STD,
+            },
+        )
         results: list[object] = []
         for module in [
             compiled,
@@ -1772,7 +1846,9 @@ def test_host_call_checks_see_map_literals() -> None:
         seen.append([(k.value, v.type, v.literal, v.value) for k, v in entries])
 
     source = 'from host import put\nfn f(name: str) {\n put({"name": name, "n": 1})\n put({})\n}'
-    torva.compile(source, host={"put": put}, checks={"put": check_put})
+    torva.compile(
+        source, bind={**STD, "host": {"put": put}}, checks={"host.put": check_put}
+    )
     assert seen == [[("name", "str", False, None), ("n", "int", True, 1)], []]
 
 
@@ -1856,7 +1932,7 @@ def test_compound_assignment() -> None:
 )
 def test_compound_assignment_errors(source: str, message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
 
 
 BITWISE = """
@@ -1988,7 +2064,7 @@ def test_negative_shifts_raise(function: str) -> None:
 
 
 def test_negative_constant_shifts_are_refused_on_load() -> None:
-    text = "(version 1) (func f (params int) (returns int) (registers 1)\n  (shr_int_const r0 r0 -1)\n  (ret r0))"
+    text = "(version 3) (func f (params int) (returns int) (registers 1)\n  (shr_int_const r0 r0 -1)\n  (ret r0))"
     with pytest.raises(ValueError, match="shifts by a negative constant"):
         torva.Module.from_text(text)
 
@@ -2008,7 +2084,7 @@ def test_negative_constant_shifts_are_refused_on_load() -> None:
 )
 def test_bitwise_errors(source: str, message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
 
 
 def test_bitwise_format() -> None:
@@ -2128,7 +2204,7 @@ def test_optional_types() -> None:
 )
 def test_optional_type_errors(source: str, message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
 
 
 def test_records_compare_with_nil() -> None:
@@ -2140,10 +2216,10 @@ def test_records_compare_with_nil() -> None:
 
 
 def test_unwrap_is_verified() -> None:
-    text = "(version 1) (func f (params str?) (returns int) (registers 2)\n  (unwrap r1 r0 int)\n  (ret r1))"
+    text = "(version 3) (func f (params str?) (returns int) (registers 2)\n  (unwrap r1 r0 int)\n  (ret r1))"
     with pytest.raises(ValueError, match="r0 is str\\?, not int or nil"):
         torva.Module.from_text(text)
-    text = "(version 1) (func f (params str?) (returns str) (registers 2)\n  (unwrap r1 r0 str)\n  (ret r1))"
+    text = "(version 3) (func f (params str?) (returns str) (registers 2)\n  (unwrap r1 r0 str)\n  (ret r1))"
     module = torva.Module.from_text(text)
     assert run(module, "f", "a") == "a"
     with pytest.raises(RuntimeError, match="the value is nil"):
@@ -2163,12 +2239,14 @@ def test_optional_host_types() -> None:
         "from host import find\n"
         'fn f(p: Person) -> str { return (p.email ?? "-") + (find() ?? "!") + (find("y") ?? "?") }'
     )
-    module = torva.compile(source, host={"find": find}, records=[Person])
+    module = torva.compile(
+        source, bind={**STD, "host": {"find": find}}, records=[Person]
+    )
     assert "(email str?)" in module.to_text()
-    assert "(import find (params str?) (returns str?))" in module.to_text()
+    assert "(import host.find (params str?) (returns str?))" in module.to_text()
 
     async def main() -> object:
-        vm = torva.VirtualMachine(functions={"find": find})
+        vm = torva.VirtualMachine(bind={**STD, "host": {"find": find}})
         return await vm.run(module, "f", Person(name="a", email=None))
 
     assert asyncio.run(main()) == "-!y"
@@ -2179,14 +2257,14 @@ def test_optional_host_types() -> None:
 
     torva.compile(
         "from host import fetch\nrecord Row { a: str?, b: list[int?] }\nfn f() { rows = fetch[Row]() }",
-        host={"fetch": fetch},
-        checks={"fetch": checked.append},
+        bind={"host": {"fetch": fetch}},
+        checks={"host.fetch": checked.append},
     )
     assert checked[0].__annotations__ == {"a": str | None, "b": list[int | None]}
 
 
 COMPLETING = """
-from torva import log
+from std import log
 
 record Point { x: int, y: int }
 
@@ -2216,7 +2294,7 @@ def test_complete() -> None:
     def at(n: int) -> "torva.Completion | None":
         parts = COMPLETING.split("@")
         text = "".join(parts[: n + 1]) + "".join(parts[n + 1 :])
-        return torva.complete(text, len("".join(parts[: n + 1])))
+        return torva.complete(text, len("".join(parts[: n + 1])), bind=STD)
 
     def names(n: int) -> tuple[str, list[str]] | None:
         found = at(n)
@@ -2229,7 +2307,7 @@ def test_complete() -> None:
     assert names(0) == ("Point", ["x", "y"])
     # The name being typed is replaced: `q.x` offers all of q's fields.
     assert names(1) == ("Point", ["x", "y"])
-    assert names(2) == ("torva.log", ["debug", "info", "warning", "error"])
+    assert names(2) == ("std.log", ["debug", "info", "warning", "error"])
     assert names(3) == ("map[str,Point]", ["has", "keys", "remove"])
     assert names(4) == ("Point", ["x", "y"])
     # In a statement that doesn't parse yet.
@@ -2271,7 +2349,9 @@ def test_complete_host_records() -> None:
     def hook(new: list[Account]) -> None: ...
 
     source = "fn hook(new: list[Account]) {\n    new[0].\n}"
-    found = torva.complete(source, source.index(".") + 1, exports={"hook": hook})
+    found = torva.complete(
+        source, source.index(".") + 1, exports={"hook": hook}, bind=STD
+    )
     assert found is not None
     assert [(m["name"], m["detail"]) for m in found["members"]] == [
         ("id", "int?"),
@@ -2280,7 +2360,7 @@ def test_complete_host_records() -> None:
 
 
 def test_analyze_finds_every_error() -> None:
-    source = """from torva import nothing
+    source = """from std import nothing
 
 fn f() -> int {
     x = 1 + )
@@ -2295,9 +2375,9 @@ fn g() {
     undefined()
 }
 """
-    found = torva.analyze(source)
+    found = torva.analyze(source, bind=STD)
     assert [(e["line"], e["message"]) for e in found["errors"]] == [
-        (1, "torva has no nothing"),
+        (1, "std has no nothing"),
         (4, "expected an expression, found ')'"),
         (5, "cannot subtract str and int"),
         (10, "z must be int, not str"),
@@ -2310,14 +2390,14 @@ fn g() {
 def test_analyze_errors_match_compile() -> None:
     source = "fn f() -> int {\n    return 1 + true\n}"
     with pytest.raises(torva.CompileError) as raised:
-        torva.compile(source)
-    [error] = torva.analyze(source)["errors"]
+        torva.compile(source, bind=STD)
+    [error] = torva.analyze(source, bind=STD)["errors"]
     assert f"line {error['line']}: {error['message']}" == str(raised.value)
 
 
 def test_analyze_types() -> None:
     source = 'record P { x: int }\nfn f(p: P) -> str {\n    n = [2.5, p.x]\n    return "é" + str(n[0])\n}'
-    found = torva.analyze(source)
+    found = torva.analyze(source, bind=STD)
     assert found["errors"] == []
     typed = {source[t["start"] : t["end"]]: t["type"] for t in found["types"]}
     assert typed["p"] == "P"
@@ -2338,7 +2418,7 @@ def test_format() -> None:
 
 
 def test_errors_say_where() -> None:
-    source = """from torva import nothing
+    source = """from std import nothing
 
 fn f() {
     x = 1 + )
@@ -2353,7 +2433,7 @@ fn g() -> int { }
 """
     found = [
         (e["line"], source[e["start"] : e["end"]])
-        for e in torva.analyze(source)["errors"]
+        for e in torva.analyze(source, bind=STD)["errors"]
         if e["start"] is not None
     ]
     assert found == [
@@ -2371,7 +2451,7 @@ fn g() -> int { }
 def test_compile_error_says_where() -> None:
     source = "fn f() {\n    x: int = true\n}"
     with pytest.raises(torva.CompileError) as raised:
-        torva.compile(source)
+        torva.compile(source, bind=STD)
     error = raised.value
     assert (error.line, source[error.start : error.end]) == (2, "true")
     assert torva.CompileError("made").start is None
@@ -2385,7 +2465,9 @@ def test_complete_imports() -> None:
     host = {"add_error": add_error, "query": query}
 
     def names(source: str) -> tuple[str, list[tuple[str, str]]] | None:
-        found = torva.complete(source.replace("@", ""), source.index("@"), host=host)
+        found = torva.complete(
+            source.replace("@", ""), source.index("@"), bind={**STD, "host": host}
+        )
         return found and (
             found["of"],
             [(m["name"], m["detail"]) for m in found["members"]],
@@ -2393,11 +2475,19 @@ def test_complete_imports() -> None:
 
     assert names("from @") == (
         "libraries",
-        [("torva", "Torva's libraries"), ("host", "the host's functions")],
+        [
+            ("host", "namespace host"),
+            ("std", "namespace std"),
+            ("task", "namespace task"),
+        ],
     )
-    assert names("from torva import @") == (
-        "torva",
-        [("task", "torva.task"), ("math", "torva.math"), ("log", "torva.log")],
+    assert names("from std import @") == (
+        "std",
+        [
+            ("log", "library std.log (log)"),
+            ("math", "library std.math (math)"),
+            ("task", "library std.task (task)"),
+        ],
     )
     assert names("from host import @") == (
         "host",
@@ -2406,14 +2496,32 @@ def test_complete_imports() -> None:
             ("query", "query[T](sql: str) -> list[T]"),
         ],
     )
-    # What's imported already, here or in another import, isn't offered.
-    assert names("from torva import log\nfrom torva import math, @") == (
-        "torva",
-        [("task", "torva.task")],
+    # A library's members, for importing them by name.
+    assert names("from std.task import @") == (
+        "std.task",
+        [("start", "start(function, ...args) -> task[T]")],
     )
-    assert names("from host import add_error(i: int, m: str), qu@") == (
+    # What's imported already, here or in another import, isn't offered.
+    assert names("from std import log\nfrom std import math, @") == (
+        "std",
+        [("task", "library std.task (task)")],
+    )
+    assert names("from host import add_error, qu@") == (
         "host",
         [("query", "query[T](sql: str) -> list[T]")],
+    )
+    # A whole import offers only libraries, and the namespaces they're in.
+    assert names("import @") == (
+        "libraries",
+        [("std", "namespace std"), ("task", "library task (task)")],
+    )
+    assert names("import std.ma@") == (
+        "std",
+        [
+            ("log", "library std.log (log)"),
+            ("math", "library std.math (math)"),
+            ("task", "library std.task (task)"),
+        ],
     )
 
 
@@ -2422,9 +2530,12 @@ def test_complete_imports() -> None:
     [
         "from@",  # still the keyword
         "from torva @",  # wants `import`
-        "from host import add_error(@",  # a parameter
+        "from host import add_error(@",  # a signature, which the host gives
         "from nope import @",  # no such library
-        "from torva import log\n@",  # past the import
+        "from std import log\n@",  # past the import
+        "import@",  # still the keyword
+        "import task as @",  # a new name
+        "import task\n@",  # past the import
     ],
 )
 def test_complete_imports_nothing(source: str) -> None:
@@ -2471,7 +2582,7 @@ def test_complete_strings() -> None:
         found = torva.complete(
             source.replace("@", ""),
             source.index("@"),
-            host={"find": find},
+            bind={"host": {"find": find}},
             strings={"find": Words()},
         )
         return found and (found["of"], [m["name"] for m in found["members"]])
@@ -2509,7 +2620,7 @@ def test_complete_strings_nothing(source: str) -> None:
 
 def test_highlight() -> None:
     source = 'fn f() {\n    query[Account]("é alpha beta alpha")\n    other("alpha")\n}'
-    found = torva.analyze(source, strings={"query": Words()})["highlights"]
+    found = torva.analyze(source, strings={"query": Words()}, bind=STD)["highlights"]
     assert [(source[h["start"] : h["end"]], h["kind"]) for h in found] == [
         ("alpha", "keyword"),
         ("alpha", "keyword"),
@@ -2542,10 +2653,10 @@ def test_host_libraries() -> None:
     def select[T: torva.Record](record: type[T], sql: str) -> list[T]:
         return []
 
-    host = {"db.query": query, "db.select": select, "search.query": search}
+    host = {"db": {"query": query, "select": select}, "search": {"query": search}}
     source = """from db import query, select as pick
 from search import query as find
-from torva import math as m
+from std import math as m
 
 record Row { name: str }
 
@@ -2553,14 +2664,14 @@ fn main() -> int {
     return query("abc") + find("ab") + len(pick[Row]("x")) + m.abs(-1)
 }
 """
-    program = torva.compile(source, host)
+    program = torva.compile(source, {**STD, **host})
     text = program.to_text()
     assert "(import db.query (params str) (returns int))" in text
     assert "(import search.query (params str) (returns int))" in text
     assert "(import db.select[Row] (params str str) (returns list[Row]))" in text
 
     async def main() -> "torva.Value":
-        return await torva.VirtualMachine(functions=host).run(program, "main")
+        return await torva.VirtualMachine(bind={**STD, **host}).run(program, "main")
 
     assert asyncio.run(main()) == 2
     assert torva.format(source) == source
@@ -2571,7 +2682,7 @@ fn main() -> int {
         assert isinstance(sql.value, str)
         checked.append(sql.value)
 
-    torva.compile(source, host, checks={"search.query": check})
+    torva.compile(source, {**STD, **host}, checks={"search.query": check})
     assert checked == ["ab"]
 
     class Language:
@@ -2586,19 +2697,16 @@ fn main() -> int {
             return [{"name": "from-search", "detail": "", "kind": "keyword"}]
 
     at = source.index('find("') + 6
-    found = torva.complete(source, at, host=host, strings={"search.query": Language()})
+    found = torva.complete(
+        source, at, bind={**STD, **host}, strings={"search.query": Language()}
+    )
     assert found is not None
     assert [m["name"] for m in found["members"]] == ["from-search"]
 
-    libraries = torva.complete("from ", 5, host=host)
+    libraries = torva.complete("from ", 5, bind=host)
     assert libraries is not None
-    assert [m["name"] for m in libraries["members"]] == [
-        "torva",
-        "host",
-        "db",
-        "search",
-    ]
-    imported = torva.complete("from db import query\nfrom db import ", 36, host=host)
+    assert [m["name"] for m in libraries["members"]] == ["db", "search"]
+    imported = torva.complete("from db import query\nfrom db import ", 36, bind=host)
     assert imported is not None
     assert [m["name"] for m in imported["members"]] == ["select"]
 
@@ -2612,44 +2720,175 @@ fn main() -> int {
             "line 2: query is already imported",
         ),
         ("from db import query as len", "line 1: len is a built-in function"),
-        ("from db import nope", "line 1: host function db.nope needs a signature"),
+        ("from db import nope", "line 1: db has no nope"),
         (
             "from db import query(sql: int) -> int",
-            r"line 1: db.query\(int\) -> int disagrees with the host's db.query\(str\) -> int",
+            "line 1: query must be imported without a signature: the host gives it",
         ),
     ],
 )
 def test_host_library_errors(source: str, error: str) -> None:
     def query(sql: str) -> int: ...
 
-    host = {"db.query": query, "search.query": query}
+    host = {"db": {"query": query}, "search": {"query": query}}
     with pytest.raises(torva.CompileError, match=error):
-        torva.compile(source, host)
+        torva.compile(source, {**STD, **host})
 
 
 @pytest.mark.parametrize(
-    ("name", "error"),
+    ("namespace", "name", "error"),
     [
-        ("torva.foo", "in library torva, which the host can't add to"),
-        ("host.foo", "in library host, which the host can't add to"),
-        ("a.b.c", "is not a host function name"),
-        ("db.", "is not a host function name"),
-        ("my-query", "is not a host function name"),
+        ("db", "a.b", '"a.b" in db is not a name'),
+        ("db", "my-query", '"my-query" in db is not a name'),
+        ("db.", "foo", '"db." in bind is not a name'),
+        ("", "foo", '"" in bind is not a name'),
     ],
 )
-def test_host_function_names(name: str, error: str) -> None:
+def test_host_function_names(namespace: str, name: str, error: str) -> None:
     def foo(x: int) -> int:
         return x
 
+    bind = {namespace: {name: foo}}
     with pytest.raises(ValueError, match=error):
-        torva.VirtualMachine(functions={name: foo})
+        torva.VirtualMachine(bind=bind)
     with pytest.raises(ValueError, match=error):
-        torva.compile("fn f() { }", {name: foo})
+        torva.compile("fn f() { }", bind)
     with pytest.raises(ValueError, match=error):
-        torva.analyze("fn f() { }", host={name: foo})
-    imported = f"(version 1) (import {name} (params int) (returns int))"
-    with pytest.raises(ValueError, match=r"line 1: expected \(import NAME"):
-        torva.Module.from_text(imported)
+        torva.analyze("fn f() { }", bind=bind)
+    # In a module, a name that isn't a namespace and a name is refused too;
+    # `db.a.b` is `b` in namespace `db.a`.
+    full = f"{namespace}.{name}"
+    if full != "db.a.b":
+        imported = f"(version 3) (import {full} (params int) (returns int))"
+        with pytest.raises(ValueError, match=r"line 1: expected \(import NAME"):
+            torva.Module.from_text(imported)
+
+
+def test_bind_nests_namespaces() -> None:
+    def discount(price: float) -> float:
+        return price * 0.9
+
+    bind = {"sales": {"pricing": {"discount": discount}, "m": torva.math}}
+    source = (
+        "from sales.pricing import discount\nimport sales.m\n"
+        "fn f(p: float) -> int {\n    return m.floor(discount(p))\n}"
+    )
+    program = torva.compile(source, bind)
+
+    async def main() -> object:
+        return await torva.VirtualMachine(bind=bind).run(program, "f", 10.0)
+
+    assert asyncio.run(main()) == 9
+
+
+@pytest.mark.parametrize(
+    ("bind", "error"),
+    [
+        (
+            {"std": {"math": 1}},
+            "std.math must be a function, a dict or a torva library",
+        ),
+        ({"log": print}, 'bind\\["log"\\] must be a dict or a torva library'),
+    ],
+)
+def test_bind_values(bind: dict[str, object], error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        torva.VirtualMachine(bind=bind)  # pyrefly: ignore[bad-argument-type]
+
+
+def run_bound(
+    source: str,
+    bind: "Mapping[str, torva.Namespace | torva.Library]",
+    modules: "Mapping[str, str] | None" = None,
+) -> object:
+    async def main() -> object:
+        program = torva.compile(source, bind, modules=modules and modules.get)
+        return await torva.VirtualMachine(bind=bind).run(program, "f")
+
+    return asyncio.run(main())
+
+
+def test_modules_share_host_imports() -> None:
+    def query(sql: str) -> int:
+        return len(sql)
+
+    bind = {"db": {"query": query}}
+    modules = {"sales": 'from db import query\nfn p() -> int { return query("ab") }'}
+    # The module's `query` is renamed past the program's own.
+    own = "from sales import p\nfn query() -> int { return 10 }\n"
+    assert (
+        run_bound(own + "fn f() -> int { return p() + query() }", bind, modules) == 12
+    )
+    # The program imports the same host function by another name.
+    alias = "from sales import p\nfrom db import query as find\n"
+    assert (
+        run_bound(alias + 'fn f() -> int { return p() + find("abc") }', bind, modules)
+        == 5
+    )
+
+
+def test_library_at_two_paths() -> None:
+    bind = {"task": torva.task, "std": {"task": torva.task}}
+    source = (
+        "import task\nfrom std.task import start\nfn one() -> int { return 1 }\n"
+        "fn f() -> int { return task.start(one).wait() + start(one).wait() }"
+    )
+    assert run_bound(source, bind) == 2
+
+
+def test_library_member_is_not_redefined() -> None:
+    with pytest.raises(
+        torva.CompileError, match="line 2: function start already defined"
+    ):
+        torva.compile(
+            "from std.task import start\nfn start(x: int) -> int { return x }", STD
+        )
+
+
+def test_module_errors_have_no_span() -> None:
+    modules = {
+        "a": "from sales import pricing\n\n\n\nfn g() -> int { return pricing.nope() }",
+        "sales.pricing": "fn p() -> int { return 1 }",
+    }
+    errors = torva.analyze("from a import g", modules=modules.get)["errors"]
+    assert errors[0] == {
+        "line": None,
+        "message": "a: line 5: module pricing has no function nope",
+        "start": None,
+        "end": None,
+    }
+
+
+def test_nested_namespaces_in_editors() -> None:
+    def query(sql: str) -> int: ...
+
+    bind = {"acme": {"db": {"query": query}}, "std": {"task": torva.task}}
+    source = 'from acme.db import query\nfrom std.task import start\nfn f() -> int { return query("alpha") }'
+    found = torva.analyze(source, bind=bind, strings={"acme.db.query": Words()})
+    assert found["highlights"]
+    hovers = {h["hover"] for h in found["hovers"]}
+    assert "acme.db.query(sql: str) -> int" in hovers
+    assert "start(function, ...args) -> task[T]" in hovers
+
+
+def test_generic_optional_return() -> None:
+    class User(torva.Record):
+        name: str
+
+    def get[T: torva.Record](record: type[T], id: int) -> T | None:
+        return None
+
+    bind = {"db": {"get": get}}
+    source = (
+        "from db import get\nfn f() -> str {\n"
+        '    if get[User](1) == nil { return "none" }\n    return "some"\n}'
+    )
+
+    async def main() -> object:
+        program = torva.compile(source, bind, records=[User])
+        return await torva.VirtualMachine(bind=bind).run(program, "f")
+
+    assert asyncio.run(main()) == "none"
 
 
 def test_analyze_runs_checks() -> None:
@@ -2660,10 +2899,10 @@ def test_analyze_runs_checks() -> None:
             raise ValueError("not ok")
 
     source = 'from host import find\nfn f() -> int {\n    return find("no")\n}'
-    [error] = torva.analyze(source, host={"find": find}, checks={"find": check})[
-        "errors"
-    ]
-    assert (error["line"], error["message"]) == (3, "find: not ok")
+    [error] = torva.analyze(
+        source, bind={**STD, "host": {"find": find}}, checks={"host.find": check}
+    )["errors"]
+    assert (error["line"], error["message"]) == (3, "host.find: not ok")
     assert source[error["start"] : error["end"]] == 'find("no")'
 
 
@@ -2687,7 +2926,7 @@ lines`
     return s + 1
 }
 """
-    errors = torva.analyze(source)["errors"]
+    errors = torva.analyze(source, bind=STD)["errors"]
     # Lines after a string that spans them still count.
     assert [(e["line"], source[e["start"] : e["end"]]) for e in errors] == [
         (17, "s + 1")
@@ -2705,7 +2944,7 @@ lines`
 
 def test_backtick_strings_unterminated() -> None:
     source = "fn f() -> str {\n    return `open\n}\n"
-    errors = torva.analyze(source)["errors"]
+    errors = torva.analyze(source, bind=STD)["errors"]
     assert (2, "unterminated string") in [(e["line"], e["message"]) for e in errors]
     # Not that the `}` it runs past is missing.
     assert all("found 'end of file'" not in e["message"] for e in errors)
@@ -2718,7 +2957,7 @@ def test_complete_backtick_strings() -> None:
         found = torva.complete(
             source.replace("@", ""),
             source.index("@"),
-            host={"find": find},
+            bind={"host": {"find": find}},
             strings={"find": Words()},
         )
         return found and [m["name"] for m in found["members"]]
@@ -2727,7 +2966,7 @@ def test_complete_backtick_strings() -> None:
     # Not closed yet, to the end of the source.
     assert names("fn f() {\n    find(`\n        be@") == ["beta"]
     source = "fn f() {\n    find(`\n  é alpha beta\n`)\n}"
-    found = torva.analyze(source, strings={"find": Words()})["highlights"]
+    found = torva.analyze(source, strings={"find": Words()}, bind=STD)["highlights"]
     assert [source[h["start"] : h["end"]] for h in found] == ["alpha"]
 
 
@@ -2753,7 +2992,7 @@ fn raw(rows: list[str]) -> str {
 
 fn braces() -> str { return "${{"a": 1}["a"]}" }
 """
-    program = torva.compile(source)
+    program = torva.compile(source, bind=STD)
     assert run(program, "plain", "ann", 2) == "hi ann, 3!"
     assert run(program, "nested", "x") == "a b x c d"
     assert run(program, "escaped") == "costs ${1} or $5 {}"
@@ -2763,7 +3002,8 @@ fn braces() -> str { return "${{"a": 1}["a"]}" }
     assert torva.format(source) == source
     # Each piece of code has its type, for hover.
     types = {
-        source[t["start"] : t["end"]]: t["type"] for t in torva.analyze(source)["types"]
+        source[t["start"] : t["end"]]: t["type"]
+        for t in torva.analyze(source, bind=STD)["types"]
     }
     assert types["name"] == "str"
     assert types["n + 1"] == "int"
@@ -2799,10 +3039,17 @@ def test_interpolated_strings_have_no_language() -> None:
     def find(record: str, text: str, n: int) -> list[str]: ...
 
     source = 'fn f(x: int) { find("alpha ${x} alpha") }'
-    assert torva.analyze(source, strings={"find": Words()})["highlights"] == []
+    assert (
+        torva.analyze(source, strings={"find": Words()}, bind=STD)["highlights"] == []
+    )
     offset = source.index("alpha") + 2
     assert (
-        torva.complete(source, offset, host={"find": find}, strings={"find": Words()})
+        torva.complete(
+            source,
+            offset,
+            bind={**STD, "host": {"find": find}},
+            strings={"find": Words()},
+        )
         is None
     )
 
@@ -2818,7 +3065,7 @@ def test_types_of_bound_names() -> None:
     return total
 }
 """
-    types = torva.analyze(source)["types"]
+    types = torva.analyze(source, bind=STD)["types"]
     found: dict[tuple[str, int], str] = {
         (source[t["start"] : t["end"]], t["start"]): t["type"] for t in types
     }
@@ -2852,7 +3099,7 @@ fn all() -> list[str] {
     ]
 }
 """
-    program = torva.compile(source)
+    program = torva.compile(source, bind=STD)
     assert run(program, "all") == ["hello ann!", "hello bob!", "hello cy?", "hey di."]
 
 
@@ -2869,10 +3116,12 @@ fn pair(a: int, b: int) -> int { return a * 10 + b }
 
 fn f() -> int { return pair(b: noted(1), a: noted(2)) }
 """
-    program = torva.compile(source, host={"noted": noted})
+    program = torva.compile(source, bind={**STD, "host": {"noted": noted}})
 
     async def main() -> object:
-        return await torva.VirtualMachine(functions={"noted": noted}).run(program, "f")
+        return await torva.VirtualMachine(bind={**STD, "host": {"noted": noted}}).run(
+            program, "f"
+        )
 
     assert asyncio.run(main()) == 21
     assert seen == [1, 2]
@@ -2902,7 +3151,7 @@ fn f() {{
     x = {call}
 }}
 """
-    errors = [e["message"] for e in torva.analyze(source)["errors"]]
+    errors = [e["message"] for e in torva.analyze(source, bind=STD)["errors"]]
     assert message in errors, errors
 
 
@@ -2913,7 +3162,7 @@ def test_host_named_arguments() -> None:
 
     # Its annotations may name what only type checkers know.
     async def find_now[T: torva.Record](
-        record: type[T], text: str, **params: "torva.Value"
+        record: type[T], text: str, **params: torva.Value
     ) -> list[str]:
         return [text, *(f"{k}={v!r}" for k, v in params.items())]
 
@@ -2939,7 +3188,10 @@ fn f(ids: list[int]) -> list[str] {
 }
 """
     program = torva.compile(
-        source, host={"find": find}, records=[Row], checks={"find": check}
+        source,
+        bind={**STD, "host": {"find": find}},
+        records=[Row],
+        checks={"host.find": check},
     )
     assert checked == [
         ("Row", "x", {"least": "int", "ids": "list[int]", "name": "nil"}),
@@ -2947,17 +3199,22 @@ fn f(ids: list[int]) -> list[str] {
     ]
 
     async def main() -> object:
-        vm = torva.VirtualMachine(functions={"find": find_now})
+        vm = torva.VirtualMachine(bind={**STD, "host": {"find": find_now}})
         return await vm.run(program, "f", [1, 2])
 
     assert asyncio.run(main()) == ["x", "least=1", "ids=[1, 2]", "name=None", "y"]
     # The check's errors are the call's.
     bad = source.replace("name: nil", "bad: 1")
     with pytest.raises(torva.CompileError, match="find\\[Row\\]: no bad"):
-        torva.compile(bad, host={"find": find}, records=[Row], checks={"find": check})
+        torva.compile(
+            bad,
+            bind={"host": {"find": find}},
+            records=[Row],
+            checks={"host.find": check},
+        )
     # Only with a check, and only for a host function.
     with pytest.raises(torva.CompileError, match="so checks needs one for it"):
-        torva.compile(source, host={"find": find}, records=[Row])
+        torva.compile(source, bind={**STD, "host": {"find": find}}, records=[Row])
 
     def export(x: int, **params: Any) -> int: ...
 
@@ -2966,7 +3223,7 @@ fn f(ids: list[int]) -> list[str] {
             "fn export(x: int) -> int { return x }", exports={"export": export}
         )
     # Completion shows it.
-    found = torva.complete("from host import ", 17, host={"find": find})
+    found = torva.complete("from host import ", 17, bind={"host": {"find": find}})
     assert found is not None
     assert [m["detail"] for m in found["members"]] == [
         "find[T](text: str, **params) -> list[str]"
@@ -2980,7 +3237,7 @@ def test_complete_strings_sees_named_arguments() -> None:
         found = torva.complete(
             source.replace("@", ""),
             source.index("@"),
-            host={"find": find},
+            bind={"host": {"find": find}},
             strings={"find": Words()},
         )
         return found and [m["name"] for m in found["members"]]
@@ -3006,9 +3263,9 @@ def test_highlight_hover() -> None:
     def find(text: str, **params: Any) -> list[str]: ...
 
     source = 'from host import find\nfn f(ids: list[int]) { find("alpha id ids", id: 1 + 2, ids: ids, broken: nope) }'
-    found = torva.analyze(source, host={"find": find}, strings={"find": Words()})[
-        "highlights"
-    ]
+    found = torva.analyze(
+        source, bind={**STD, "host": {"find": find}}, strings={"host.find": Words()}
+    )["highlights"]
     # Each named argument's type, None where it has none.
     assert [(source[h["start"] : h["end"]], h.get("hover")) for h in found] == [
         ("alpha", None),
@@ -3035,8 +3292,8 @@ def test_complete_strings_gets_named_types() -> None:
     found = torva.complete(
         source.replace("@", ""),
         source.index("@"),
-        host={"find": find},
-        strings={"find": Types()},
+        bind={"host": {"find": find}},
+        strings={"host.find": Types()},
     )
     assert found is not None
     assert [m["name"] for m in found["members"]] == [
@@ -3061,12 +3318,14 @@ def test_nested_finally_shares_all_cleanup_paths() -> None:
         )
     source = "from host import note\nfn f(stop: int) -> int { " + body + "; return 99 }"
     host = {"note": note}
-    program = torva.compile(source, host=host, checks={"note": checked.append})
+    program = torva.compile(
+        source, bind={**STD, "host": host}, checks={"host.note": checked.append}
+    )
     assert len(program.to_bytes()) < 5_000
     assert len(checked) == 19
 
     async def main() -> None:
-        vm = torva.VirtualMachine(1, host)
+        vm = torva.VirtualMachine(1, {**STD, "host": host})
         assert await vm.run(program, "f", -1) == 99
         assert seen == [42, *range(18)]
         seen.clear()
@@ -3086,7 +3345,9 @@ def test_host_checks_run_once_even_during_type_inference() -> None:
         checked.append(value.value)
 
     source = "from host import note\nfn f() { xs = [note(1), note(2)] }"
-    torva.compile(source, host={"note": note}, checks={"note": check})
+    torva.compile(
+        source, bind={**STD, "host": {"note": note}}, checks={"host.note": check}
+    )
     assert checked == [1, 2]
 
 
@@ -3105,10 +3366,12 @@ def test_host_keywords_interleave_with_declared_arguments() -> None:
 from host import note, sink
 fn f() -> int { return sink(first: note(1), a: note(2)) }
 """
-    program = torva.compile(source, host=host, checks={"sink": lambda *a, **kw: None})
+    program = torva.compile(
+        source, bind={**STD, "host": host}, checks={"host.sink": lambda *a, **kw: None}
+    )
 
     async def main() -> object:
-        return await torva.VirtualMachine(1, host).run(program, "f")
+        return await torva.VirtualMachine(1, {**STD, "host": host}).run(program, "f")
 
     assert asyncio.run(main()) == 3
     assert seen == [1, 2]
@@ -3154,10 +3417,13 @@ fn f(accounts: list[Account]) -> Row {
 fn broken() { x = nope }
 """
     found = torva.analyze(
-        source, host={"query": query}, records=[Account], checks={"query": check}
+        source,
+        bind={**STD, "host": {"query": query}},
+        records=[Account],
+        checks={"host.query": check},
     )["hovers"]
     hovers = [(source[h["start"] : h["end"]], h["hover"]) for h in found if h["hover"]]
-    host_query = "query[T](text: str, **params) -> list[T]"
+    host_query = "host.query[T](text: str, **params) -> list[T]"
     account = "record Account { id: int?, name: str }"
     row = "record Row { name: str }"
     helper = 'fn helper(x: int, label: str = "a", n: float = -1.5) -> Row'
@@ -3184,7 +3450,7 @@ def test_hovers_after_dots() -> None:
         id: int | None
         name: str
 
-    source = """from torva import log
+    source = """from std import log
 record Row { label: str, n: int }
 
 fn f(accounts: list[Account], counts: map[str, int]) {
@@ -3198,13 +3464,14 @@ fn f(accounts: list[Account], counts: map[str, int]) {
     }
 }
 """
-    found = torva.analyze(source, records=[Account])["hovers"]
+    found = torva.analyze(source, records=[Account], bind=STD)["hovers"]
     hovers = [
         (source[h["start"] : h["end"]], h["hover"])
         for h in found
         if h["hover"] and not h["hover"].startswith(("record", "fn"))
     ]
     assert hovers == [
+        ("log", "library std.log (log)"),
         ("label", "Row.label: str"),
         ("n", "Row.n: int"),
         ("name", "Account.name: str"),
@@ -3215,7 +3482,7 @@ fn f(accounts: list[Account], counts: map[str, int]) {
         ("label", "Row.label: str"),
         ("append", "append(item: Account)"),
         ("keys", "keys() -> list[str]"),
-        ("info", "torva.log.info(value)"),
+        ("info", "std.log.info(value)"),
         ("n", "Row.n: int"),
     ]
 
@@ -3234,7 +3501,7 @@ fn f(account: Account) -> str {
     return make(account).name
 }
 """
-    found = torva.analyze(source, records=[Account])["hovers"]
+    found = torva.analyze(source, records=[Account], bind=STD)["hovers"]
     definitions = [
         (
             source[h["start"] : h["end"]],
@@ -3281,7 +3548,7 @@ fn g() -> int {
     def nth(name: str, n: int) -> int:
         return [m.start() for m in re.finditer(rf"\b{name}\b", source)][n]
 
-    found = torva.analyze(source)["hovers"]
+    found = torva.analyze(source, bind=STD)["hovers"]
     definitions: dict[tuple[str, int], int] = {
         (source[h["start"] : h["end"]], h["start"]): h["definition"]["start"]
         for h in found
@@ -3358,7 +3625,7 @@ def test_record_is_a_name_but_where_it_declares_one() -> None:
 )
 def test_record_declarations_still_need_a_name(source: str, message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
 
 
 JOIN = """
@@ -3415,12 +3682,12 @@ def test_join() -> None:
 )
 def test_join_errors(source: str, message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
 
 
 def test_join_is_completed_on_lists_of_text() -> None:
     def methods(source: str) -> list[str]:
-        found = torva.complete(source, len(source))
+        found = torva.complete(source, len(source), bind=STD)
         assert found is not None
         return [m["name"] for m in found["members"]]
 
@@ -3454,11 +3721,9 @@ fn with_tax(price: float) -> float {
 }
 
 
-def torva_run(
-    program: torva.Module, function: str, functions: Mapping[str, Any]
-) -> object:
+def torva_run(program: torva.Module, function: str, bind: Mapping[str, Any]) -> object:
     async def main() -> object:
-        return await torva.VirtualMachine(functions=functions).run(program, function)
+        return await torva.VirtualMachine(bind={**STD, **bind}).run(program, function)
 
     return asyncio.run(main())
 
@@ -3492,10 +3757,10 @@ fn total(price: float) -> float {
     )
     assert run(program, "total", 20.0) == pytest.approx(19.801)
     # One module: the program's own functions keep their names, and the
-    # modules' get their own.
+    # modules' are named by their paths.
     assert "total" in program.functions and "rounded" in program.functions
-    assert "sales__pricing__discount" in program.functions
-    assert "sales__tax__with_tax" in program.functions
+    assert "sales.pricing.discount" in program.functions
+    assert "sales.tax.with_tax" in program.functions
     # Asked about each path once, and never about the host's or Torva's.
     assert sorted(asked) == sorted(set(asked))
     assert not any(p.split(".")[0] in ("torva", "host") for p in asked)
@@ -3532,10 +3797,10 @@ fn main() -> str {
     return shout(p.a + p.b) + str(q.x)
 }
 """,
-        host={"shout": shout},
+        bind={"host": {"shout": shout}},
         modules=modules_of(sources),
     )
-    assert torva_run(program, "main", {"shout": shout}) == "XY1"
+    assert torva_run(program, "main", {"host": {"shout": shout}}) == "XY1"
     assert logged == ["x", "Xy"]
 
 
@@ -3546,18 +3811,18 @@ def test_the_host_comes_first() -> None:
     asked: list[str] = []
     program = torva.compile(
         'from db import query\nfn main() -> str { return query("x") }',
-        host={"db.query": query},
+        bind={"db": {"query": query}},
         modules=modules_of({"db": "fn query(sql: str) -> str { return sql }"}, asked),
     )
-    assert torva_run(program, "main", {"db.query": query}) == "host:x"
+    assert torva_run(program, "main", {"db": {"query": query}}) == "host:x"
     assert asked == []
     with pytest.raises(
         torva.CompileError,
-        match="db.helpers is the host's: its libraries are one level",
+        match="line 1: unknown library db.helpers",
     ):
         torva.compile(
             "from db.helpers import f\nfn main() { }",
-            host={"db.query": query},
+            bind={"db": {"query": query}},
             modules=modules_of({"db.helpers": "fn f() { }"}),
         )
 
@@ -3603,13 +3868,13 @@ def test_the_host_comes_first() -> None:
         (
             "from a import f(x: int)\nfn main() { }",
             {"a": "fn f(x: int) { }"},
-            "only host functions declare a signature",
+            "f must be imported without a signature: the host gives it",
         ),
     ],
 )
 def test_module_errors(source: str, sources: dict[str, str], message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
-        torva.compile(source, modules=modules_of(sources))
+        torva.compile(source, modules=modules_of(sources), bind=STD)
 
 
 def test_module_records_are_shown_by_path() -> None:
@@ -3625,8 +3890,8 @@ def test_module_records_are_shown_by_path() -> None:
     records = [l for l in program.to_text().splitlines() if l.startswith("(record")]
     assert records == [
         "(record Item (x int))",
-        "(record sales__Item (name str))",
-        "(record stock__Item (sku str))",
+        "(record sales.Item (name str))",
+        "(record stock.Item (sku str))",
     ]
     assert run(program, "main") == "h"
     with pytest.raises(
@@ -3651,7 +3916,7 @@ fn main() -> str {
     return p.item
 }
 """
-    found = torva.analyze(source, modules=SALES.get)
+    found = torva.analyze(source, modules=SALES.get, bind=STD)
     # Using the import that failed adds no error of its own.
     assert [(e["line"], e["message"]) for e in found["errors"]] == [
         (2, "unknown library sales.nothing"),
@@ -3697,12 +3962,14 @@ fn main() -> str {
         "Quote": "record sales.pricing.Quote { item: str, price: float }",
     }
     assert "sales.pricing.Quote" in {t["type"] for t in found["types"]}
-    completion = torva.complete(source, source.index("p.item") + 2, modules=SALES.get)
+    completion = torva.complete(
+        source, source.index("p.item") + 2, modules=SALES.get, bind=STD
+    )
     assert completion is not None
     assert completion["of"] == "sales.pricing.Quote"
     assert [m["name"] for m in completion["members"]] == ["item", "price"]
     # Without modules, they're unknown libraries.
-    assert torva.analyze(source)["errors"][0]["message"] == (
+    assert torva.analyze(source, bind=STD)["errors"][0]["message"] == (
         "unknown library sales.pricing"
     )
 
@@ -3712,11 +3979,11 @@ def test_imports_complete_to_modules() -> None:
 
     def names(source: str) -> list[str] | None:
         found = torva.complete(
-            source, len(source), host={"db.query": query}, modules=SALES
+            source, len(source), bind={**STD, "db": {"query": query}}, modules=SALES
         )
         return found and [m["name"] for m in found["members"]]
 
-    assert names("from ") == ["torva", "host", "db", "sales"]
+    assert names("from ") == ["db", "std", "task", "sales"]
     assert names("from sales.") == ["pricing", "tax"]
     assert names("from sales.ta") == ["pricing", "tax"]
     assert names("from sales import ") == ["pricing", "tax"]
@@ -3734,7 +4001,7 @@ def test_imports_complete_to_modules() -> None:
     # The host's libraries have no modules in them.
     assert names("from db.") is None
     # A function of the path can't list them.
-    assert names_of(torva.complete("from ", 5, modules=SALES.get)) == ["torva", "host"]
+    assert names_of(torva.complete("from ", 5, modules=SALES.get)) == []
     # A mapping works wherever a function does.
     program = torva.compile(
         "from sales.tax import with_tax\nfn main() -> float {\n"
@@ -3752,7 +4019,7 @@ fn main() -> float {
 }
 """
     at = source.index("pricing.di") + len("pricing.")
-    found = torva.complete(source, at, modules=SALES)
+    found = torva.complete(source, at, modules=SALES, bind=STD)
     assert found is not None
     assert found["of"] == "sales.pricing"
     assert [(m["name"], m["detail"]) for m in found["members"]] == [
@@ -3763,7 +4030,7 @@ fn main() -> float {
     # Hovering over the function names it by path.
     hovers = {
         (source[h["start"] : h["end"]], h["hover"])
-        for h in torva.analyze(source, modules=SALES)["hovers"]
+        for h in torva.analyze(source, modules=SALES, bind=STD)["hovers"]
     }
     assert (
         "di",
@@ -3848,7 +4115,7 @@ fn first(xs: list[int]) -> int {
         "from a.b import first\nfn main() -> int {\n    return first([])\n}\n",
         modules=modules_of(sources),
     )
-    assert "(func a__b__first (shown a.b.first)" in program.to_text()
+    assert "(func a.b.first (params" in program.to_text()
     for loaded in (
         program,
         torva.Module.from_text(program.to_text()),

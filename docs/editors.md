@@ -17,12 +17,13 @@ torva.complete("fn f(p: Point) {\n    p.", 23, records=[Point])
 ```
 
 After a record, it offers its fields; after a list, map or task, its methods;
-after `log.`, `math.` or `task.`, the library's functions, and `math`'s
-constants. In an import, it
-offers the libraries after `from`, the host's included, and after
-`from torva import`, `from host import` or a host library's import (or a
-comma), what they have that isn't imported yet: the host's functions come
-with their signatures. What doesn't parse or compile is
+after a library imported whole, such as `task.` or `math.`, its functions,
+and the math library's constants. In an import, it offers the namespaces
+the host binds after `from`, and after `from host import`, or a
+library's `from task import` (or a comma), what they have that isn't
+imported yet: the host's functions come with their signatures. After
+`import`, and each `.` in its path, it offers the libraries and the
+namespaces they're in. What doesn't parse or compile is
 skipped, and the function may not be closed yet. It returns None if there's
 no `.` there, or the value before it can't be typed.
 
@@ -63,7 +64,7 @@ their errors on the call.
 
 A host function can give the strings passed to it a language of its own,
 like the SQL in `query[Account]("SELECT name FROM Account")`. Pass
-`strings={"query": language}` to `complete`, and to `analyze`, whose
+`strings={"host.query": language}`, by the function's full name, to `complete`, and to `analyze`, whose
 `highlights` say where to color them. The language is any object with either
 or both of:
 
@@ -95,7 +96,7 @@ class Sql:
         return [(0, 6, "keyword")] if text.startswith("SELECT") else []
 
 
-torva.analyze(source, host={"query": query}, strings={"query": Sql()})
+torva.analyze(source, bind={"host": {"query": query}}, strings={"host.query": Sql()})
 ```
 
 ## Formatting

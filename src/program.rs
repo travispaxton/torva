@@ -309,18 +309,17 @@ pub enum Type {
     Optional(Box<Type>),
 }
 
-/// The module format this Torva writes and the newest it reads. It goes up
-/// when the format changes or an instruction's meaning does. Format 2 added
-/// functions' shown names.
-pub(crate) const FORMAT: u64 = 2;
+/// The module format this Torva writes and reads. It goes up when the
+/// format changes or an instruction's meaning does.
+pub(crate) const FORMAT: u64 = 3;
 
 /// Checks a module's format version.
 pub(crate) fn check_format(version: u64) -> Result<(), String> {
-    if (1..=FORMAT).contains(&version) {
+    if version == FORMAT {
         Ok(())
     } else {
         Err(format!(
-            "module format {version} is not one this Torva reads (1 to {FORMAT})"
+            "module format {version} is not the one this Torva reads, {FORMAT}; compile it again"
         ))
     }
 }
@@ -609,8 +608,60 @@ pub struct RecordDef {
     pub host: bool,
 }
 
+/// A library Torva provides, which a host enables at a path it chooses,
+/// such as `std.task`, and a module declares at the path it uses.
+/// `async` needs `task` declared, and `log` needs `log`; `math` compiles to
+/// ordinary instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Library {
+    Task,
+    Log,
+    Math,
+}
+
+impl Library {
+    pub const ALL: [Library; 3] = [Library::Task, Library::Log, Library::Math];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Library::Task => "task",
+            Library::Log => "log",
+            Library::Math => "math",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Library> {
+        Library::ALL.into_iter().find(|l| l.name() == name)
+    }
+}
+
+/// Checks a library's path: names joined by dots, `task` or `std.task`.
+pub(crate) fn check_library_path(path: &str) -> Result<(), String> {
+    if is_path(path) {
+        Ok(())
+    } else {
+        Err(format!("{path:?} is not a library path, like std.task"))
+    }
+}
+
+/// Checks the libraries a host enables, by path, given its functions'
+/// names: each path is a library path that names no host function.
+pub(crate) fn check_libraries<'a>(
+    paths: impl IntoIterator<Item = &'a String>,
+    functions: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
+    for path in paths {
+        check_library_path(path)?;
+        if functions(path) {
+            return Err(format!("{path} is both a library and a host function"));
+        }
+    }
+    Ok(())
+}
+
 /// What instructions refer to by index, for validating and verifying them.
 pub struct Tables<'a> {
+    pub libraries: &'a [(String, Library)],
     pub imports: &'a [Import],
     pub functions: &'a [Function],
     pub records: &'a [RecordDef],
@@ -632,10 +683,6 @@ pub struct Function {
     pub handlers: Vec<Handler>,
     /// Source lines, by first instruction, in increasing order of `start`.
     pub lines: Vec<Line>,
-    /// The name errors give it, if not its own: a function linked in from a
-    /// Torva module is `sales__pricing__discount`, shown as
-    /// `sales.pricing.discount`.
-    pub shown: Option<String>,
 }
 
 /// Instructions from `start` up to the next entry's come from source `line`.
@@ -649,7 +696,7 @@ impl Function {
     /// Where instruction `pc` is, for error messages: its source line if
     /// known, else its index.
     pub fn location(&self, pc: u32) -> String {
-        let name = self.shown.as_deref().unwrap_or(&self.name);
+        let name = &self.name;
         match self.lines.partition_point(|l| l.start <= pc).checked_sub(1) {
             Some(i) => format!("{name} line {}", self.lines[i].line),
             None => format!("{name} instruction {pc}"),
@@ -702,6 +749,8 @@ pub struct Module(Arc<ModuleData>);
 
 /// A module's contents, which `Module` derefs to within the crate.
 pub struct ModuleData {
+    /// The libraries it uses, each at the path it imports it from.
+    pub(crate) libraries: Vec<(String, Library)>,
     pub(crate) records: Vec<RecordDef>,
     /// Types instructions refer to, such as a new list's item type.
     pub(crate) types: Vec<Type>,
@@ -722,16 +771,23 @@ impl std::ops::Deref for Module {
 
 impl Module {
     pub(crate) fn new(
+        libraries: Vec<(String, Library)>,
         records: Vec<RecordDef>,
         types: Vec<Type>,
         imports: Vec<Import>,
         functions: Vec<Function>,
         strings: Vec<Str>,
     ) -> Result<Module, String> {
+        for (index, (path, library)) in libraries.iter().enumerate() {
+            check_library_path(path)?;
+            if libraries[..index].iter().any(|(p, _)| p == path) {
+                return Err(format!("duplicate library {path} ({})", library.name()));
+            }
+        }
         let mut record_names = std::collections::HashSet::new();
         for record in &records {
             let mut fields = std::collections::HashSet::new();
-            if !is_symbol(&record.name) || !record_names.insert(&record.name) {
+            if !is_path(&record.name) || !record_names.insert(&record.name) {
                 return Err(format!("invalid or duplicate record {:?}", record.name));
             }
             for (field, t) in &record.fields {
@@ -759,19 +815,15 @@ impl Module {
         }
         let mut names = HashMap::new();
         for (index, function) in functions.iter().enumerate() {
-            if !is_symbol(&function.name) {
+            if !is_path(&function.name) {
                 return Err(format!("invalid function name {:?}", function.name));
-            }
-            if let Some(shown) = &function.shown
-                && !shown.split('.').all(is_symbol)
-            {
-                return Err(format!("{}: invalid shown name {shown:?}", function.name));
             }
             if names.insert(function.name.clone(), index as u32).is_some() {
                 return Err(format!("duplicate function {}", function.name));
             }
         }
         let tables = Tables {
+            libraries: &libraries,
             imports: &imports,
             functions: &functions,
             records: &records,
@@ -784,6 +836,7 @@ impl Module {
                 .map_err(|e| format!("{}: {e}", function.name))?;
         }
         Ok(Module(Arc::new(ModuleData {
+            libraries,
             records,
             types,
             imports,
@@ -809,6 +862,12 @@ impl Module {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         crate::binary::encode(self)
+    }
+
+    /// The libraries it uses, each with the path it expects the host to
+    /// enable it at.
+    pub fn libraries(&self) -> &[(String, Library)] {
+        &self.libraries
     }
 
     /// Its record types, the host's included.
@@ -841,33 +900,31 @@ pub fn is_import_name(name: &str) -> bool {
         Some(None) => return false,
         None => (name, None),
     };
-    check_host_name(function).is_ok() && record.is_none_or(is_symbol)
+    check_host_name(function).is_ok() && record.is_none_or(is_path)
 }
 
-/// Checks a host function's name: `query`, or in a library, `db.query`.
-/// Torva's own library, `torva`, and `host`, which holds the host's
-/// functions named without a library, can't be added to.
+/// Checks a host function's name: a namespace the host chooses and the
+/// function's name, `db.query`, which programs import as `from db import
+/// query`.
 pub(crate) fn check_host_name(name: &str) -> Result<(), String> {
-    let (library, function) = match name.split_once('.') {
-        Some((library, function)) => (Some(library), function),
-        None => (None, name),
-    };
-    if !is_symbol(function) || library.is_some_and(|l| !is_symbol(l)) {
-        return Err(format!(
-            "{name:?} is not a host function name, like query or db.query"
-        ));
-    }
-    match library {
-        Some(library @ ("torva" | "host")) => Err(format!(
-            "{name:?} is in library {library}, which the host can't add to"
-        )),
-        _ => Ok(()),
+    if name.contains('.') && is_path(name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name:?} is not a host function name, like db.query"
+        ))
     }
 }
 
 /// The host function an import names: `db.query` for `db.query[Router]`.
 pub fn import_base(name: &str) -> &str {
     name.split_once('[').map_or(name, |(base, _)| base)
+}
+
+/// A function's or record's name: a symbol, or for one from a Torva module,
+/// its path and name, `sales.pricing.discount`.
+pub fn is_path(name: &str) -> bool {
+    name.split('.').all(is_symbol)
 }
 
 /// A name the text format can write back unchanged.
@@ -938,6 +995,19 @@ fn check(t: &Tables, function: &Function, op: &Op) -> Result<(), String> {
             }
             _ => {}
         }
+    }
+    let needs = match op {
+        Op::Async { .. } => Some(Library::Task),
+        Op::Log { .. } => Some(Library::Log),
+        _ => None,
+    };
+    if let Some(library) = needs
+        && !t.libraries.iter().any(|(_, l)| *l == library)
+    {
+        return Err(format!(
+            "needs library {}, which isn't declared",
+            library.name()
+        ));
     }
     if let Op::DivIntConst { value: 0, .. } | Op::RemIntConst { value: 0, .. } = op {
         return Err("divides by the constant 0".into());

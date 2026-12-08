@@ -1,5 +1,5 @@
-from host import log(message: str), fetch_price(item: str) -> float
-from torva import task
+from host import log, fetch_price
+import task
 
 fn total(a: str, b: str) -> float {
     log("pricing " + a + " and " + b)

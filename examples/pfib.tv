@@ -1,6 +1,6 @@
 // Fibonacci, split into parallel tasks down to `depth` levels.
 
-from torva import task
+import task
 
 fn fib(n: int) -> int {
     if n < 2 { return n }

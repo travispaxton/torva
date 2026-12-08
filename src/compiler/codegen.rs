@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use super::syntax::{Catch, Expr, Function, Param, Span, Stmt};
 use super::{CompileError, Result, error};
-use crate::program::{MAX_TYPE_DEPTH, Type};
+use crate::program::{Library, MAX_TYPE_DEPTH, Type};
 use crate::text::{default_text, quote};
 use crate::value::{ErrorKind, Value};
 
@@ -361,8 +361,8 @@ pub struct Completion {
 }
 
 /// A library's functions, for completion after `log.` and the like.
-pub fn library_members(library: &str) -> Vec<Member> {
-    if library == "torva.math" {
+pub fn library_members(library: Library) -> Vec<Member> {
+    if library == Library::Math {
         let constants = MATH_CONSTANTS.iter().map(|(name, _)| Member {
             name: name.to_string(),
             detail: "float".into(),
@@ -371,14 +371,14 @@ pub fn library_members(library: &str) -> Vec<Member> {
         return constants.chain(functions(&MATH_FUNCTIONS)).collect();
     }
     let functions_of: &[(&str, &str)] = match library {
-        "torva.task" => &[("start", "start(function, ...args) -> task[T]")],
-        "torva.log" => &[
+        Library::Task => &[("start", "start(function, ...args) -> task[T]")],
+        Library::Math => &[],
+        Library::Log => &[
             ("debug", "debug(value)"),
             ("info", "info(value)"),
             ("warning", "warning(value)"),
             ("error", "error(value)"),
         ],
-        _ => &[],
     };
     functions(functions_of).collect()
 }
@@ -413,8 +413,13 @@ fn functions<'a>(list: &'a [(&str, &str)]) -> impl Iterator<Item = Member> + 'a 
 pub struct ProgramCompiler {
     pub functions: HashMap<String, Rc<Function>>,
     pub hosts: HashMap<String, Rc<Function>>,
-    /// Imported library names, like `task`, and what they refer to.
-    pub imports: HashMap<String, String>,
+    /// Imported libraries, by the names the program uses, like `task`: the
+    /// paths it imports them from, like `std.task`, and what they are.
+    pub imports: HashMap<String, (String, Library)>,
+    /// Members imported from libraries, by the names the program uses, like
+    /// `start` in `from std.task import start`: the name `imports` has
+    /// their library by, and their names in it.
+    pub members: HashMap<String, (String, String)>,
     pub records: HashMap<String, Record>,
     pub wrappers: Vec<String>,
     /// What each function returns: nil for one that declares no return type.
@@ -440,12 +445,14 @@ pub struct ProgramCompiler {
     /// Whether to fold constants, fuse comparisons into branches and test
     /// loops at the bottom. Off only to check that these change no result.
     pub optimize: bool,
-    /// The name errors give each function linked in from a module, by its
-    /// own: `sales.pricing.discount` for `sales__pricing__discount`.
-    pub shown: HashMap<String, String>,
 }
 
 impl ProgramCompiler {
+    /// The library the program imports as `local`, if it does.
+    pub fn library(&self, local: &str) -> Option<Library> {
+        self.imports.get(local).map(|(_, library)| *library)
+    }
+
     /// The module's name for a host function the program calls by `local`:
     /// `db.query`, or for a generic one's use with a record, `db.query[Router]`.
     pub fn import_name(&self, local: &str) -> String {
@@ -457,7 +464,7 @@ impl ProgramCompiler {
 
     pub fn new(
         functions: Vec<Function>,
-        imports: HashMap<String, String>,
+        imports: HashMap<String, (String, Library)>,
         hosts: HashMap<String, Rc<Function>>,
         records: HashMap<String, Record>,
     ) -> ProgramCompiler {
@@ -472,6 +479,7 @@ impl ProgramCompiler {
                 .collect(),
             hosts,
             imports,
+            members: HashMap::new(),
             records,
             wrappers: Vec::new(),
             host_calls: Vec::new(),
@@ -484,7 +492,6 @@ impl ProgramCompiler {
             host_names: HashMap::new(),
             silenced: false,
             optimize: true,
-            shown: HashMap::new(),
         }
     }
 
@@ -726,12 +733,8 @@ impl<'p> FunctionCompiler<'p> {
         } else {
             format!(" (defaults {})", defaults.join(" "))
         };
-        let shown = match self.program.shown.get(&f.name) {
-            Some(shown) => format!(" (shown {shown})"),
-            None => String::new(),
-        };
         let mut out = format!(
-            "(func {}{shown} (params{params}){defaults} (returns {}) (registers {})",
+            "(func {} (params{params}){defaults} (returns {}) (registers {})",
             f.name, self.return_type, self.registers
         );
         for line in self.lines.iter().chain(&self.handlers) {
@@ -1109,6 +1112,11 @@ impl<'p> FunctionCompiler<'p> {
                 match expr {
                     Expr::Method(receiver, name, args, line) => {
                         self.method(receiver, name, args, line.line, None, false)?;
+                    }
+                    Expr::Call(name, args, at) if self.program.members.contains_key(name) => {
+                        let (library, member) = self.program.members[name].clone();
+                        let receiver = Expr::Name(library, *at);
+                        self.method(&receiver, &member, args, at.line, None, false)?;
                     }
                     _ => {
                         self.expr(expr, None, None)?;
@@ -1791,6 +1799,13 @@ impl<'p> FunctionCompiler<'p> {
                 self.emit(format!("(load_error r{register} {name})"));
                 (register, Type::Error)
             }
+            Expr::Name(name, at)
+                if self.program.members.contains_key(name) && !self.locals.contains_key(name) =>
+            {
+                let (library, member) = self.program.members[name].clone();
+                let field = Expr::Field(Box::new(Expr::Name(library, *at)), member, *at);
+                return self.expr(&field, target, expected);
+            }
             Expr::Name(name, line) => self.variable(name, line.line, target)?,
             Expr::Named(name, _, at) => {
                 return Err(error(
@@ -1878,6 +1893,11 @@ impl<'p> FunctionCompiler<'p> {
                 let register = dst(self);
                 self.emit(format!("({instruction} r{register} r{value})"));
                 (register, result.clone())
+            }
+            Expr::Call(name, args, at) if self.program.members.contains_key(name) => {
+                let (library, member) = self.program.members[name].clone();
+                let receiver = Expr::Name(library, *at);
+                self.method(&receiver, &member, args, at.line, target, true)?
             }
             Expr::Call(name, args, at) => self.call(name, args, *at, target, "call")?,
             Expr::List(items, line) => {
@@ -2246,7 +2266,7 @@ impl<'p> FunctionCompiler<'p> {
         needs_value: bool,
     ) -> Result<(Reg, Type)> {
         if let Expr::Name(library, _) = receiver
-            && self.program.imports.get(library).map(String::as_str) == Some("torva.task")
+            && self.program.library(library) == Some(Library::Task)
             && !self.locals.contains_key(library)
         {
             if name != "start" {
@@ -2266,7 +2286,7 @@ impl<'p> FunctionCompiler<'p> {
             return Ok((register, Type::Task(Box::new(result))));
         }
         if let Expr::Name(library, _) = receiver
-            && self.program.imports.get(library).map(String::as_str) == Some("torva.log")
+            && self.program.library(library) == Some(Library::Log)
             && !self.locals.contains_key(library)
         {
             let Some(level) = ["debug", "info", "warning", "error"]
@@ -2426,7 +2446,7 @@ impl<'p> FunctionCompiler<'p> {
     /// Whether `expr` names the math library, not a variable.
     fn is_math(&self, expr: &Expr) -> bool {
         matches!(expr, Expr::Name(library, _)
-            if self.program.imports.get(library).map(String::as_str) == Some("torva.math")
+            if self.program.library(library) == Some(Library::Math)
                 && !self.locals.contains_key(library))
     }
 

@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
-use torva::{ErrorKind, Exception, Limits, Module, RecordValue, Value, VirtualMachine};
+use torva::{
+    ErrorKind, Exception, HostModule, Library, Limits, Module, RecordValue, Signature, Type, Value,
+    VirtualMachine,
+};
 
 const PROGRAM: &str = r#"
-(version 1)
+(version 3)
+(library std.task task)
 (record Point (x float) (y float))
-(import summarize (params list[int]) (returns map[str,int]))
+(import host.summarize (params list[int]) (returns map[str,int]))
 
 (func lists (params) (returns list[int]) (registers 6)
   (load_int r0 1)
@@ -151,7 +155,7 @@ const PROGRAM: &str = r#"
   (ret r0))
 
 (func sum_up (params list[int]) (returns map[str,int]) (registers 2)
-  (call_host r1 summarize r0 1)
+  (call_host r1 host.summarize r0 1)
   (ret r1))
 "#;
 
@@ -164,22 +168,33 @@ fn loaded(vm: VirtualMachine, module: Module) -> Loaded {
 
 fn vm(limits: Limits) -> Loaded {
     let vm = VirtualMachine::builder()
-        .function("summarize", |_, args| match args {
-            [Value::List(items)] => {
-                let total = items
-                    .iter()
-                    .map(|v| match v {
-                        Value::Int(n) => *n,
-                        _ => 0,
-                    })
-                    .sum();
-                Ok(Value::Map(Arc::new(vec![
-                    (Value::from("count"), Value::Int(items.len() as i64)),
-                    (Value::from("sum"), Value::Int(total)),
-                ])))
-            }
-            _ => unreachable!("the verifier checked the argument type"),
-        })
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new().function(
+                "summarize",
+                Signature::new(
+                    [("values", Type::List(Box::new(Type::Int)))],
+                    Type::Map(Box::new(Type::Str), Box::new(Type::Int)),
+                ),
+                |_, args| match args {
+                    [Value::List(items)] => {
+                        let total = items
+                            .iter()
+                            .map(|v| match v {
+                                Value::Int(n) => *n,
+                                _ => 0,
+                            })
+                            .sum();
+                        Ok(Value::Map(Arc::new(vec![
+                            (Value::from("count"), Value::Int(items.len() as i64)),
+                            (Value::from("sum"), Value::Int(total)),
+                        ])))
+                    }
+                    _ => unreachable!("the verifier checked the argument type"),
+                },
+            ),
+        )
         .limits(limits)
         .build()
         .unwrap();
@@ -332,7 +347,9 @@ fn formats_round_trip() {
     assert_eq!(Module::from_bytes(&binary).unwrap().to_bytes(), binary);
     let text = program.to_text();
     assert!(
-        text.starts_with("(version 2)\n\n(record Point (x float) (y float))\n"),
+        text.starts_with(
+            "(version 3)\n\n(library std.task task)\n(record Point (x float) (y float))\n"
+        ),
         "{text}"
     );
     assert!(text.contains("(new_map r4 str int r0 2)"), "{text}");
@@ -348,27 +365,27 @@ fn verifier_rejects_unsound_heap_use() {
     // Through `any`, an append could put a str in a list[int].
     assert!(
         error(
-            "(version 1) (func f (params any) (returns nil) (registers 2)
+            "(version 3) (func f (params any) (returns nil) (registers 2)
                (load_int r1 1) (append r0 r1) (load_nil r0) (ret r0))"
         )
         .contains("r0 is any, not a list, map or record of known type")
     );
     assert!(
         error(
-            "(version 1) (func f (params) (returns nil) (registers 2)
+            "(version 3) (func f (params) (returns nil) (registers 2)
                (load_string r0 \"x\") (new_list r1 int r0 1) (load_nil r0) (ret r0))"
         )
         .contains("r0 is str, not int")
     );
     assert!(
         error(
-            "(version 1) (func f (params map[float,int]) (returns nil) (registers 1) (load_nil r0) (ret r0))"
+            "(version 3) (func f (params map[float,int]) (returns nil) (registers 1) (load_nil r0) (ret r0))"
         )
         .contains("invalid map key")
     );
     assert!(
         error(
-            "(version 1) (record P (x int))
+            "(version 3) (record P (x int))
              (func f (params P) (returns nil) (registers 2)
                (load_string r1 \"s\") (set_field r0 0 r1) (load_nil r0) (ret r0))"
         )
@@ -383,7 +400,18 @@ fn memory_limit_covers_tasks() {
     // One worker runs the tasks in the order they start, so every unclaimed
     // result is stored before the caller resumes.
     let vm = VirtualMachine::builder()
-        .function("summarize", |_, _| Ok(Value::Nil))
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new().function(
+                "summarize",
+                Signature::new(
+                    [("values", Type::List(Box::new(Type::Int)))],
+                    Type::Map(Box::new(Type::Str), Box::new(Type::Int)),
+                ),
+                |_, _| Ok(Value::Nil),
+            ),
+        )
         .limits(Limits {
             memory: Some(1 << 20),
             ..Limits::default()

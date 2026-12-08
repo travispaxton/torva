@@ -19,8 +19,9 @@ async def fetch_price(item: str) -> float:
 
 
 async def main() -> None:
-    program = torva.compile(open("examples/host.tv").read())
-    vm = torva.VirtualMachine(functions={"log": log, "fetch_price": fetch_price})
+    bind = {"host": {"log": log, "fetch_price": fetch_price}, "task": torva.task}
+    program = torva.compile(open("examples/host.tv").read(), bind)
+    vm = torva.VirtualMachine(bind=bind)
     print(await vm.run(program, "total", "apple", "bread"))
 
 
@@ -35,12 +36,20 @@ $ uv run examples/host.py
 
 ## Running programs
 
-`torva.VirtualMachine(workers=None, functions=None, ...)` starts a VM with a
-worker thread per core, or `workers` of them. `functions` are the Python
-functions programs may import, by name; a name like `"db.query"` puts one in
-a library, which programs import with `from db import query`. Any other kind
-of name, or one in the libraries `torva` or `host`, raises `ValueError`. The [limits](sandboxing.md) and
-`logger` are keyword arguments.
+`torva.VirtualMachine(workers=None, bind=None, ...)` starts a VM with a
+worker thread per core, or `workers` of them. `bind` is everything programs
+may import, by namespace; no namespace is built in. Each namespace gets a
+dict, of Python functions and nested namespaces, or one of Torva's libraries:
+`torva.task`, `torva.math` or `torva.log`.
+
+```python
+bind = {"db": {"query": query}, "std": {"math": torva.math}, "task": torva.task}
+```
+
+Programs import `from db import query`, `import std.math as m` or
+`from task import start`. A key that isn't a plain name, such as `"std.math"`,
+or a value that isn't a function, dict or library, raises `ValueError`. The
+[limits](sandboxing.md) and `logger` are keyword arguments.
 
 - One VM runs any number of modules, side by side: pass the module to
   `vm.run(module, ...)` or `vm.function(module, ...)`. The VM's functions are
@@ -51,8 +60,8 @@ of name, or one in the libraries `torva` or `host`, raises `ValueError`. The [li
   the module loaded once: `await vm.function(module, "add")(2, 3)`. Given a
   stub as a third argument, it checks the program's function against the
   stub's annotations and takes its type, for type checkers.
-- Both raise `ValueError` if the module imports a function the VM wasn't
-  given.
+- Both raise `ValueError` if the module imports a function the VM doesn't
+  bind, or one whose annotations give other types, or uses a library the VM doesn't bind at the same path.
 - `vm.interrupt()` raises `Interrupted` in fibers started by `run` and
   `Cancelled` in their tasks, at each one's next jump, call or wait.
 
@@ -87,9 +96,11 @@ raises `LimitExceeded` and a deadlock `Deadlock`, both `RuntimeError`s.
   function that takes longer than its `host_time`.
 - A value of the wrong type returned to the program raises `TypeError` in it.
 
-A host can leave the types out of the program (`from host import
-fetch_price`) and pass the functions to the compiler instead, which reads
-their annotations: `torva.compile(source, {"fetch_price": fetch_price})`.
+Programs import host functions without types (`from host import
+fetch_price`): the compiler reads them from the functions' annotations, so
+pass it the same `bind` as the VM:
+`torva.compile(source, {"host": {"fetch_price": fetch_price}})`. The VM
+checks a module's imports against those types when it loads it.
 Their parameters' defaults (None, a bool, int, float or str, `[]` or `{}`)
 are defaults in Torva too.
 
@@ -224,13 +235,13 @@ def query[T: torva.Record](record: type[T], sql: str) -> list[T]: ...
 
 module = torva.compile(
     'from host import query\nfn names() -> list[User] { return query[User]("...") }',
-    host={"query": query},
+    bind={"host": {"query": query}},
     resolve=lambda name: ALLOWED.get(name),
 )
 ```
 
 `record` is the class the program named. Each use becomes its own import,
-`query[User]`, typed `(str, str) -> list[User]`, which the VM runs with the
+`host.query[User]`, typed `(str, str) -> list[User]`, which the VM runs with the
 host's `query`. The record can be the host's or one the program declares
 (`record Row { name: str }`). For a declared record the host function gets a
 class Torva makes, a `Record` subclass whose annotations are the record's
@@ -238,7 +249,7 @@ fields: `Row.__annotations__ == {"name": str}`.
 
 ## Checking host calls
 
-`checks` maps host function names to functions the compiler calls for each
+`checks` maps host functions' full names, such as `"host.query"`, to functions the compiler calls for each
 call of that host function, so a host can reject arguments before the program
 runs. Each gets the record class (for a generic function), then a `torva.Arg`
 for each argument: its `type` in the source, its `value` if it's a `literal`,
@@ -264,7 +275,9 @@ def check_query(
     types = {name: arg.type for name, arg in params.items()}  # {"id": "int"}
 
 
-torva.compile(source, host={"query": query}, checks={"query": check_query})
+torva.compile(
+    source, bind={"host": {"query": query}}, checks={"host.query": check_query}
+)
 # query[User]("SELECT name FROM User WHERE id = :id", id: user_id)
 # CompileError: line 3: query[User]: the SQL must be a string literal
 ```

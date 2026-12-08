@@ -3,7 +3,21 @@ import logging
 from collections.abc import Callable, Iterable, Mapping
 from typing import Literal, NotRequired, Protocol, Required, TypedDict, overload
 
+type Namespace = Mapping[str, Callable[..., object] | Library | Namespace]
+"""Functions by name, Torva's libraries, and namespaces nested in it."""
 type Value = int | float | bool | str | None | list[Value] | dict[Value, Value] | Record
+
+class Library:
+    """One of Torva's libraries, which a host binds to a namespace with
+    `bind`: `torva.task`, `torva.log` or `torva.math`."""
+
+task: Library
+"""`start(function, ...args)` runs a function in a new task."""
+log: Library
+"""`debug`, `info`, `warning` and `error` hand a value to the VM's logger."""
+math: Library
+"""`abs`, `min`, `max`, `round`, `floor`, `ceil`, `trunc`, `is_nan`,
+`is_finite`, and the constants `inf`, `pi` and `e`."""
 
 class CompileError(Exception):
     """Raised for source code that does not compile."""
@@ -101,7 +115,7 @@ class VirtualMachine:
     def __init__(
         self,
         workers: int | None = None,
-        functions: Mapping[str, Callable[..., object]] | None = None,
+        bind: Mapping[str, Namespace | Library] | None = None,
         *,
         fuel: int | None = None,
         fuel_mode: Literal["instructions", "control_flow"] = "instructions",
@@ -114,8 +128,15 @@ class VirtualMachine:
         logger: logging.Logger | None = None,
         trace: bool = False,
     ) -> None:
-        """Runs modules, any number of them at once. `functions` provides the
-        Python functions they may import, by name.
+        """Runs modules, any number of them at once. `bind` maps namespaces to
+        what modules may import from them: a dict of Python functions by name,
+        `{"host": {"log": log}}`, which `from host import log` imports, or one
+        of Torva's libraries, `{"task": torva.task}`, which `import task` or
+        `from task import start` imports. Dicts nest namespaces:
+        `{"std": {"math": torva.math}}` is imported with `import std.math`.
+        A module that imports anything the
+        VM doesn't bind fails to load. Host function names elsewhere, as in
+        `host_times`, are full: `"host.log"`.
         `async def` functions run on the event loop of the `run` call that led
         to them; plain functions run in that loop's default thread pool. Both
         run in a copy of the `contextvars` the `run` call was made in, so a
@@ -138,8 +159,8 @@ class VirtualMachine:
 
         `logger` gets what programs log, as `str()` shows it, at the level
         they log it:
-        `log.debug`, `log.info`, `log.warning` and `log.error` after `from
-        torva import log`. Without a logger, logging does nothing.
+        `log.debug`, `log.info`, `log.warning` and `log.error` from the
+        `torva.log` library. Without a logger, logging does nothing.
 
         With `trace`, `logger` also gets every instruction the VM runs, at
         DEBUG level, as `[task 2] add 0: add_int r2 r0 r1 ; r0=2 r1=3`: the
@@ -148,8 +169,8 @@ class VirtualMachine:
         Tracing slows the VM down; without it, it costs nothing."""
     def run(self, module: Module, function: str, *args: Value) -> asyncio.Future[Value]:
         """Runs `module`'s `function` in a new fiber; the future resolves to
-        its result. Raises ValueError if the module imports a function the VM
-        wasn't given.
+        its result. Raises ValueError if the module imports anything the VM
+        doesn't bind.
 
         Results that are error kinds (such as a caught `DivisionByZero`) come
         back as their name."""
@@ -162,8 +183,8 @@ class VirtualMachine:
         """`module`'s function `name`, to call like a Python function:
         `await vm.function(module, "add")(2, 3)` is
         `await vm.run(module, "add", 2, 3)`, with the module loaded once.
-        Raises ValueError if the module has no such function, or imports a
-        function the VM wasn't given.
+        Raises ValueError if the module has no such function, or imports
+        anything the VM doesn't bind.
 
         `signature` is a Python function, usually a stub, whose annotations
         the program's function must match (raising ValueError if it does
@@ -190,8 +211,8 @@ class Member(TypedDict):
 
 class Completion(TypedDict):
     of: str
-    """The type of the value before the dot, or the library: `torva.log`; in
-    an import, `libraries`, `torva` or `host`."""
+    """The type of the value before the dot, or the library's path:
+    `std.log`; in an import, `libraries`, or the namespace imported from."""
     members: list[Member]
 
 class Suggestion(TypedDict, total=False):
@@ -233,7 +254,7 @@ value's type, or None if it has none: `{"id": "int"}` for
 def complete(
     source: str,
     offset: int,
-    host: Mapping[str, Callable[..., object]] | None = None,
+    bind: Mapping[str, Namespace | Library] | None = None,
     exports: Mapping[str, Callable[..., object]] | None = None,
     records: Iterable[type[Record]] | None = None,
     resolve: Callable[[str], type[Record] | None] | None = None,
@@ -248,7 +269,7 @@ def complete(
     isn't imported yet; in a string passed to host function `f`, what
     `strings[f].complete` says. The source may be mid-edit: what doesn't
     parse or compile is skipped. None if there's no `.` there, or the value
-    before it can't be typed. `host`, `exports`, `records`, `resolve` and
+    before it can't be typed. `bind`, `exports`, `records`, `resolve` and
     `modules` are as for `compile`. With `modules` a mapping, an import's
     path completes to its paths: after `from` and each `.`, their next
     names; and after `from sales.pricing import`, what the module defines,
@@ -316,7 +337,7 @@ class Analysis(TypedDict):
 
 def analyze(
     source: str,
-    host: Mapping[str, Callable[..., object]] | None = None,
+    bind: Mapping[str, Namespace | Library] | None = None,
     exports: Mapping[str, Callable[..., object]] | None = None,
     records: Iterable[type[Record]] | None = None,
     resolve: Callable[[str], type[Record] | None] | None = None,
@@ -329,7 +350,7 @@ def analyze(
     type of each expression that compiles. `checks` run on the host calls in
     the functions that compile; their errors are about the whole call.
     `strings` gives the languages of strings passed to host functions, which
-    say where to color them. `host`, `exports`, `records`, `resolve`,
+    say where to color them. `bind`, `exports`, `records`, `resolve`,
     `checks` and `modules` are as for `compile`. With `modules`, only the
     program's own functions are analyzed: an import that can't be loaded is
     an error where it's imported, and what comes from modules is named by
@@ -357,7 +378,7 @@ def optional[F: Callable[..., object]](function: F) -> F:
 
 def compile(
     source: str,
-    host: Mapping[str, Callable[..., object]] | None = None,
+    bind: Mapping[str, Namespace | Library] | None = None,
     exports: Mapping[str, Callable[..., object]] | None = None,
     records: Iterable[type[Record]] | None = None,
     resolve: Callable[[str], type[Record] | None] | None = None,
@@ -365,10 +386,11 @@ def compile(
     modules: Callable[[str], str | None] | Mapping[str, str] | None = None,
 ) -> Module:
     """Compiles Torva source; raises CompileError if it does not compile.
-    `host` maps the names of host functions to Python functions whose
-    annotations give their types; a signature written in the source must
-    agree. A name like "db.query" puts a function in a library, imported
-    with `from db import query`. Their parameters' defaults (None, a bool, int, float or str, []
+    `bind` maps namespaces to what the host binds there, as for
+    `VirtualMachine`: dicts of Python functions, whose annotations give their
+    types, and Torva's libraries. `{"db": {"query": query}}` binds `db.query`,
+    imported with `from db import query`, without a signature: the
+    annotations are its signature. A function's parameters' defaults (None, a bool, int, float or str, []
     or {}) are defaults in Torva too: calls may leave those arguments out.
     `exports` maps the names of functions the program must define to
     Python functions whose annotations give the signatures they must have.
@@ -393,7 +415,8 @@ def compile(
     passed to a `list[Any]` or `dict[K, Any]`. A value the host gives as
     `Any` can only be passed on: to `str`, to `log`, or to another `Any`.
 
-    `checks` maps host function names to functions called once for each call
+    `checks` maps host functions' full names, `"db.query"`, to functions
+    called once for each call
     of that host function in the source, in source order. Each gets the
     record class first if the host function is generic, then an `Arg` for
     each of the call's arguments: its type, its value if it's a literal, its
@@ -412,8 +435,8 @@ def compile(
     import discount` asks for "sales.pricing" (and "sales.pricing.discount",
     in case that's a module), and `from sales import pricing`, a module,
     lets the program call `pricing.discount(x)`. Modules import records by
-    name too, and import each other, but not in a cycle. The host's and
-    Torva's libraries come first: `modules` is never asked about them, or
-    any path under them. Each module compiles on its own, its errors naming
+    name too, and import each other, but not in a cycle. What the host binds
+    comes first: `modules` is never asked about a namespace whose first name
+    the host binds anything under. Each module compiles on its own, its errors naming
     its path, then into the program, which is one ordinary module. What
     `modules` raises is raised from `compile`."""

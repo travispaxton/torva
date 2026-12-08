@@ -6,9 +6,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Poll, Waker};
 use std::thread::{self, JoinHandle};
 
+use crate::compiler::Signature;
 use crate::fiber::{Context, OnExit, Outcome};
 use crate::limits::{FuelMode, Limits};
-use crate::program::{Module, check_host_name};
+use crate::program::{Library, Module, check_libraries, is_symbol};
 use crate::scheduler::{self, Caller, Host, Level, Loaded, Logger, Reply, Shared, Tracer};
 use crate::value::{ErrorKind, Exception, Value};
 
@@ -62,11 +63,11 @@ impl Function<'_> {
 }
 
 impl VirtualMachine {
-    /// Starts configuring a VM: the host functions modules may import, its
-    /// limits and its workers.
+    /// Starts configuring a VM: the modules programs may import, its limits
+    /// and its workers.
     pub fn builder() -> Builder {
         Builder {
-            functions: HashMap::new(),
+            root: HostModule::new(),
             workers: None,
             limits: Limits::default(),
             fuel_mode: FuelMode::default(),
@@ -75,21 +76,27 @@ impl VirtualMachine {
         }
     }
 
-    /// `hosts` are the host functions, by name.
+    /// `hosts` are the host functions, with their signatures, by name, and
+    /// `libraries` the libraries modules may use, by path.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_hosts(
-        hosts: HashMap<String, Host>,
+        hosts: HashMap<String, (Signature, Host)>,
+        libraries: HashMap<String, Library>,
         limits: Limits,
         fuel_mode: FuelMode,
         workers: usize,
         trace: Option<Tracer>,
         logger: Option<Logger>,
     ) -> VirtualMachine {
-        let (shared, threads) = scheduler::start(hosts, limits, fuel_mode, workers, trace, logger);
+        let (shared, threads) =
+            scheduler::start(hosts, libraries, limits, fuel_mode, workers, trace, logger);
         VirtualMachine { shared, threads }
     }
 
     /// Resolves `module`'s imports to the VM's host functions. Fails if it
-    /// imports a function the VM wasn't given.
+    /// imports a function the VM wasn't given, or with types other than the
+    /// function's signature, or uses a library the VM doesn't enable at the
+    /// path it uses.
     pub(crate) fn load(&self, module: &Module) -> Result<Program, String> {
         self.shared.load(module.clone()).map(Program)
     }
@@ -205,10 +212,173 @@ impl Drop for VirtualMachine {
     }
 }
 
-/// Configures a `VirtualMachine`: the functions programs may import, and how
-/// many worker threads run their fibers.
+/// What a `HostModule` binds, for the compiler: the signatures of its
+/// functions, by their full paths (`db.query`), and its libraries, by their
+/// paths (`std.task`).
+pub(crate) type Interface = (HashMap<String, Signature>, HashMap<String, Library>);
+
+/// Functions a host provides as a module, which `Builder::bind` binds to a
+/// namespace: bound to `host`, its function `log` is `host.log`, which
+/// programs import with `from host import log`. Modules and libraries bound
+/// in it are namespaces nested in it. Each function has its signature,
+/// which the compiler checks calls against, and the VM checks the program's
+/// imports against when it loads it: programs can't declare their own.
+#[derive(Default)]
+pub struct HostModule {
+    functions: Vec<(String, (Signature, Host))>,
+    modules: Vec<(String, Binding)>,
+}
+
+impl HostModule {
+    pub fn new() -> HostModule {
+        HostModule::default()
+    }
+
+    /// Provides function `name`, with `signature`, run on the worker thread
+    /// that calls it. That worker runs no other fiber until it returns, so
+    /// keep it quick; use `function_async` for anything that waits. It gets
+    /// the `Caller`, for the run's context and fuel, and the arguments, of
+    /// its parameters' types; `Err` raises a `HostError` in the caller.
+    pub fn function(
+        self,
+        name: &str,
+        signature: Signature,
+        f: impl Fn(&Caller, &[Value]) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> HostModule {
+        self.function_async(name, signature, move |args, reply| {
+            let result = f(reply.caller(), &args);
+            reply.send(result)
+        })
+    }
+
+    /// Provides function `name`, with `signature`, which must return
+    /// promptly and answer later, from any thread, through the `Reply`,
+    /// whose `caller` gives the run's context and fuel. The calling fiber
+    /// waits without holding a worker.
+    pub fn function_async(
+        mut self,
+        name: &str,
+        signature: Signature,
+        f: impl Fn(Vec<Value>, Reply) + Send + Sync + 'static,
+    ) -> HostModule {
+        self.functions
+            .push((name.to_string(), (signature, Box::new(f))));
+        self
+    }
+
+    /// Binds a module or library to namespace `name` in this one: in a
+    /// module bound to `std`, `bind("math", Library::Math)` is `std.math`.
+    pub fn bind(mut self, name: &str, binding: impl Into<Binding>) -> HostModule {
+        self.modules.push((name.to_string(), binding.into()));
+        self
+    }
+
+    /// What programs may import from it, for the compiler: its functions'
+    /// signatures and its libraries, each by its full path. Fails as
+    /// `Builder::build` does, if a name is bound twice or isn't a name.
+    pub(crate) fn interface(&self) -> Result<Interface, String> {
+        let mut signatures = HashMap::new();
+        let mut libraries = HashMap::new();
+        self.describe("", &mut signatures, &mut libraries)?;
+        check_libraries(libraries.keys(), &|name| signatures.contains_key(name))?;
+        Ok((signatures, libraries))
+    }
+
+    fn describe(
+        &self,
+        prefix: &str,
+        signatures: &mut HashMap<String, Signature>,
+        libraries: &mut HashMap<String, Library>,
+    ) -> Result<(), String> {
+        let mut paths = Paths::new(prefix);
+        for (name, (signature, _)) in &self.functions {
+            signatures.insert(paths.function(name)?, signature.clone());
+        }
+        for (name, binding) in &self.modules {
+            let path = paths.path(name)?;
+            match binding {
+                Binding::Library(library) => {
+                    libraries.insert(path, *library);
+                }
+                Binding::Functions(module) => module.describe(&path, signatures, libraries)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The full paths of the names bound in one namespace, each checked to be a
+/// name and bound once.
+struct Paths<'a> {
+    prefix: &'a str,
+    seen: std::collections::HashSet<String>,
+}
+
+impl<'a> Paths<'a> {
+    fn new(prefix: &'a str) -> Paths<'a> {
+        Paths {
+            prefix,
+            seen: std::collections::HashSet::new(),
+        }
+    }
+
+    /// A function's path: one in a namespace, so programs can import it.
+    fn function(&mut self, name: &str) -> Result<String, String> {
+        if self.prefix.is_empty() {
+            return Err(format!(
+                "function {name} is in no namespace; bind a module with it"
+            ));
+        }
+        self.path(name)
+    }
+
+    fn path(&mut self, name: &str) -> Result<String, String> {
+        if !is_symbol(name) {
+            let place = if self.prefix.is_empty() {
+                "bind"
+            } else {
+                self.prefix
+            };
+            return Err(format!(
+                "{name:?} in {place} is not a name; nest modules for deeper namespaces"
+            ));
+        }
+        let path = if self.prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}.{name}", self.prefix)
+        };
+        if !self.seen.insert(name.to_string()) {
+            return Err(format!("{path} is bound twice"));
+        }
+        Ok(path)
+    }
+}
+
+/// What `Builder::bind` binds to a namespace: the host's functions, or one
+/// of Torva's libraries.
+pub enum Binding {
+    Functions(HostModule),
+    Library(Library),
+}
+
+impl From<HostModule> for Binding {
+    fn from(module: HostModule) -> Binding {
+        Binding::Functions(module)
+    }
+}
+
+impl From<Library> for Binding {
+    fn from(library: Library) -> Binding {
+        Binding::Library(library)
+    }
+}
+
+/// Configures a `VirtualMachine`: the modules programs may import, by the
+/// namespaces they're bound to, and how many worker threads run their
+/// fibers.
 pub struct Builder {
-    functions: HashMap<String, Host>,
+    root: HostModule,
     workers: Option<usize>,
     limits: Limits,
     fuel_mode: FuelMode,
@@ -217,33 +387,21 @@ pub struct Builder {
 }
 
 impl Builder {
-    /// Provides imported function `name`, run on the worker thread that calls
-    /// it. A `name` like `db.query` puts it in a library, `db`. That worker
-    /// runs no other fiber until it returns, so keep it quick; use
-    /// `function_async` for anything that waits. It gets the `Caller`, for
-    /// the run's context and fuel, and the arguments, with the import's
-    /// parameter types; `Err` raises a `HostError` in the caller.
-    pub fn function(
-        self,
-        name: &str,
-        f: impl Fn(&Caller, &[Value]) -> Result<Value, String> + Send + Sync + 'static,
-    ) -> Builder {
-        self.function_async(name, move |args, reply| {
-            let result = f(reply.caller(), &args);
-            reply.send(result)
-        })
+    /// Binds a module to namespace `name`: the host's functions, which
+    /// programs import `from name import ...`, or one of Torva's libraries,
+    /// which they import with `import name`. Deeper namespaces nest in a
+    /// `HostModule`. A module that imports anything the VM doesn't bind
+    /// there fails to load.
+    pub fn bind(mut self, name: &str, binding: impl Into<Binding>) -> Builder {
+        self.root = self.root.bind(name, binding);
+        self
     }
 
-    /// Provides imported function `name`, which must return promptly and
-    /// answer later, from any thread, through the `Reply`, whose `caller`
-    /// gives the run's context and fuel. The calling fiber waits without
-    /// holding a worker.
-    pub fn function_async(
-        mut self,
-        name: &str,
-        f: impl Fn(Vec<Value>, Reply) + Send + Sync + 'static,
-    ) -> Builder {
-        self.functions.insert(name.to_string(), Box::new(f));
+    /// Binds everything `module` binds, at the same namespaces: what a
+    /// program compiled with `compile_with(source, &module, ...)` imports.
+    pub fn bind_all(mut self, module: HostModule) -> Builder {
+        self.root.functions.extend(module.functions);
+        self.root.modules.extend(module.modules);
         self
     }
 
@@ -283,17 +441,18 @@ impl Builder {
         self
     }
 
-    /// Fails if `host_times` names a function the VM isn't given, or there
-    /// are no workers.
+    /// Fails if a name is bound twice or isn't a name, `host_times` names a
+    /// function the VM isn't given, or there are no workers.
     pub fn build(self) -> Result<VirtualMachine, String> {
-        for name in self.functions.keys() {
-            check_host_name(name)?;
-        }
+        let mut functions = HashMap::new();
+        let mut libraries = HashMap::new();
+        flatten("", self.root, &mut functions, &mut libraries)?;
+        check_libraries(libraries.keys(), &|name| functions.contains_key(name))?;
         if let Some(name) = self
             .limits
             .host_times
             .keys()
-            .find(|name| !self.functions.contains_key(*name))
+            .find(|name| !functions.contains_key(*name))
         {
             return Err(format!(
                 "host_times names {name}, which is not a function given"
@@ -306,7 +465,8 @@ impl Builder {
             return Err("workers must be at least 1".into());
         }
         Ok(VirtualMachine::with_hosts(
-            self.functions,
+            functions,
+            libraries,
             self.limits,
             self.fuel_mode,
             workers,
@@ -314,6 +474,30 @@ impl Builder {
             self.logger,
         ))
     }
+}
+
+/// Adds the functions and libraries bound in `module`, at namespace
+/// `prefix`, by their full paths.
+fn flatten(
+    prefix: &str,
+    module: HostModule,
+    functions: &mut HashMap<String, (Signature, Host)>,
+    libraries: &mut HashMap<String, Library>,
+) -> Result<(), String> {
+    let mut paths = Paths::new(prefix);
+    for (name, f) in module.functions {
+        functions.insert(paths.function(&name)?, f);
+    }
+    for (name, binding) in module.modules {
+        let path = paths.path(&name)?;
+        match binding {
+            Binding::Library(library) => {
+                libraries.insert(path, library);
+            }
+            Binding::Functions(module) => flatten(&path, module, functions, libraries)?,
+        }
+    }
+    Ok(())
 }
 
 /// A running call from `VirtualMachine::run`: block on it with `wait`, or

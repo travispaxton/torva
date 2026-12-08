@@ -228,7 +228,7 @@ function and line it came from.
 ## Tasks
 
 ```go
-from torva import task
+import task
 
 fn pfib(n: int, depth: int) -> int {
     if depth == 0 { return fib(n) }
@@ -241,25 +241,32 @@ fn pfib(n: int, depth: int) -> int {
 `task.start(f, args...)` runs a function in a new fiber, on any core, and
 returns a `task[T]`. `.wait()` returns its result or raises its error, once.
 Fibers are preempted, so a busy one can't starve the others. A task can start
-a host function too.
+a host function too. The task library is there when the VM binds
+`torva.task`; here it's bound at `task`.
 
 ## Imports
 
 ```go
-from host import log(message: str) as write_log, fetch_price(item: str) -> float
-from torva import task, math, log
+from host import log as write_log, fetch_price
+import task
+from std.math import floor, pi
 ```
 
-`from host import` declares functions the embedding program supplies. The
-compiler checks calls against the import signatures and compares those
-signatures with any the host supplied. If the host supplies a signature,
-the import can leave it out, as in `from host import fetch_price`. When the
-VM loads the module, it resolves imports to registered functions by name.
+A program imports only what the VM binds. The embedding program groups its
+functions into modules and binds each at a path of its choosing, and binds
+Torva's libraries (task, math and log) the same way, at any path or not at
+all. No namespace is built in: `host`, `task` and `std` above are whatever
+the VM was given.
 
-A host can also group its functions into libraries by naming them
-`library.function`: a function the host names `db.query` is imported with
-`from db import query`. `torva` is Torva's own library, and `host` holds the
-host's functions named without one; a host can't add to either.
+`from host import` imports functions bound at `host`. The host gives each
+one's signature, and the compiler checks calls against it; a program can't
+write its own. The module names each import by its full path,
+`host.fetch_price`, with the types it was compiled with, and the VM refuses
+to load a module whose imports aren't bound to functions of those types.
+
+A library is imported whole, `import task` or `import std.math as m`, and
+used as `task.start(...)`, or by member, `from std.math import floor`, used
+as `floor(x)`.
 
 `as` renames an import, so two with the same name can be used together. The
 import names `len`, `str`, `int` and `float` are reserved for built-in
@@ -268,7 +275,7 @@ functions.
 ```go
 from db import query
 from search import query as find
-from torva import math as m
+import std.math as m
 ```
 
 ### Modules
@@ -292,16 +299,16 @@ fn main(price: float) -> float {
 calls its functions as `tax.with_tax(x)`. Modules import from each other
 and from the host, but not in a cycle.
 
-The host's libraries and `torva` come first: whoever owns a path's first
-name owns every path under it. When the host has `db.query`, there's no
-module `db`, and `from db.reports import x` is an error, not a module.
+What the VM binds comes first: whoever owns a path's first name owns every
+path under it. When the VM binds `db`, there's no module `db`, and
+`from db.reports import x` is an error, not a module.
 
 Each module compiles on its own first, so its errors name its path:
 `sales.pricing: line 3: ...`. Then the modules are linked into the
 program, which is one ordinary module, so the VM needn't know about them.
-A module's functions and records are in it as their path and name joined
-by `__`, `sales__pricing__discount`, and errors, at compile time and when
-it runs, show them by path: `sales.pricing.discount`.
+A module's functions and records are in it by path and name,
+`sales.pricing.discount`, and errors show them that way, at compile time and
+when it runs.
 
 A module's records come with it, whether or not the program imports them:
 it can take a `Quote` from `quote(...)` and read its fields. Importing one,
@@ -331,7 +338,7 @@ Lists and maps index with `[]`: `xs[0]`, `counts["a"] = 1`.
 `[first_name, last_name].join(" ")` is `"Ada Paxton"`, or `"Ada"` without a
 last name.
 
-`from torva import math` adds:
+The math library, `torva.math`, bound here at `math`, adds:
 
 | Function | Returns |
 |---|---|
@@ -349,7 +356,7 @@ infinity or a `float` too large for one.
 and the `float` constants `math.inf` (infinity), `math.pi` and `math.e`.
 `best = math.inf` starts a search for the smallest value.
 
-`from torva import log` adds `log.debug`, `log.info`, `log.warning` and
+The log library, `torva.log`, bound here at `log`, adds `log.debug`, `log.info`, `log.warning` and
 `log.error`, which each take a value of any type and hand it to the VM's
 logger at that level, as `str` would show it. Without a logger, they do
 nothing.

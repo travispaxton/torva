@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use torva::{
-    Arg, Module, RecordDef, Signature, TYPE_PARAM, Type, Value, VirtualMachine, compile,
-    compile_checked, compile_with, wanted_records,
+    Arg, HostModule, Module, RecordDef, Signature, TYPE_PARAM, Type, Value, VirtualMachine,
+    compile, compile_checked, compile_with, wanted_records,
 };
 
 #[test]
@@ -38,43 +38,69 @@ fn compiles_and_runs() {
     assert_eq!(result, Ok(Value::from("bun")));
 }
 
+/// Binds `host.scale`, which doubles a float, with `signature`.
+fn scale(signature: Signature) -> HostModule {
+    HostModule::new().bind(
+        "host",
+        HostModule::new().function("scale", signature, |_, args| match args {
+            [Value::Float(x)] => Ok(Value::Float(x * 2.0)),
+            [Value::Int(x)] => Ok(Value::Int(x * 2)),
+            _ => unreachable!(),
+        }),
+    )
+}
+
 #[test]
-fn host_signatures_can_come_from_the_host() {
+fn host_functions_have_the_hosts_signatures() {
     let source = "from host import scale\nfn main() -> float { return scale(2.5) }";
     assert_eq!(
         compile(source).err().unwrap().message,
-        "line 1: host function scale needs a signature, like scale(x: int) -> int"
+        "line 1: unknown library host"
     );
-    let signatures = HashMap::from([(
-        "scale".to_string(),
-        Signature {
-            params: vec![("x".into(), Type::Float)],
-            returns: Type::Float,
-            generic: false,
-            optional: false,
-            named: false,
-            defaults: vec![],
-        },
-    )]);
-    let vm = VirtualMachine::builder()
-        .function("scale", |_, args| match args {
-            [Value::Float(x)] => Ok(Value::Float(x * 2.0)),
-            _ => unreachable!(),
-        })
-        .build()
-        .unwrap();
-    let program = compile_with(source, &signatures, &HashMap::new(), &[]).unwrap();
+    let floats = || Signature::new([("x", Type::Float)], Type::Float);
+    let bind = scale(floats());
+    let program = compile_with(source, &bind, &HashMap::new(), &[]).unwrap();
+    let vm = VirtualMachine::builder().bind_all(bind).build().unwrap();
     assert_eq!(
         vm.run(&program, "main", vec![]).unwrap().wait(),
         Ok(Value::Float(5.0))
     );
+    // The program can't give it a signature of its own.
+    let declared = "from host import scale(x: int) -> int\nfn main() { }";
+    assert_eq!(
+        compile_with(declared, &scale(floats()), &HashMap::new(), &[])
+            .err()
+            .unwrap()
+            .message,
+        "line 1: scale must be imported without a signature: the host gives it"
+    );
+    // Nor import what the host doesn't bind.
+    let missing = "from host import shrink\nfn main() { }";
+    assert_eq!(
+        compile_with(missing, &scale(floats()), &HashMap::new(), &[])
+            .err()
+            .unwrap()
+            .message,
+        "line 1: host has no shrink"
+    );
+    // A VM whose function has another signature won't load the program,
+    // as compiled for the first.
+    let ints = VirtualMachine::builder()
+        .bind_all(scale(Signature::new([("x", Type::Int)], Type::Int)))
+        .build()
+        .unwrap();
+    assert_eq!(
+        ints.run(&program, "main", vec![]).err().unwrap(),
+        "the program imports host.scale as (float) -> float, but it is (int) -> int; \
+         compile it again"
+    );
 }
 
 #[test]
-fn checks_signatures_against_the_host() {
-    let add = || {
+fn checks_exports_against_the_host() {
+    let named = |name: &str| {
         HashMap::from([(
-            "add".to_string(),
+            name.to_string(),
             Signature {
                 params: vec![("a".into(), Type::Int), ("b".into(), Type::Int)],
                 returns: Type::Int,
@@ -85,45 +111,29 @@ fn checks_signatures_against_the_host() {
             },
         )])
     };
-    let none = HashMap::new();
-    let error = |source: &str, hosts: &HashMap<_, _>, exports: &HashMap<_, _>| {
-        compile_with(source, hosts, exports, &[])
+    let add = || named("add");
+    let error = |source: &str, exports: &HashMap<_, _>| {
+        compile_with(source, &HostModule::new(), exports, &[])
             .err()
             .unwrap()
             .message
     };
-    // A signature in the source must agree with the host's.
-    let call = "fn main() -> int { return add(1, 2) }";
-    let declared = format!("from host import add(a: int, b: int) -> int\n{call}");
-    assert!(compile_with(&declared, &add(), &none, &[]).is_ok());
-    assert_eq!(
-        error(
-            &format!("from host import add(a: float, b: int) -> float\n{call}"),
-            &add(),
-            &none
-        ),
-        "line 1: add(float, int) -> float disagrees with the host's add(int, int) -> int"
-    );
     // Exports must be defined, with the signature the host requires.
     assert!(
         compile_with(
             "fn add(a: int, b: int) -> int { return a + b }",
-            &none,
+            &HostModule::new(),
             &add(),
             &[]
         )
         .is_ok()
     );
     assert_eq!(
-        error("fn main() { }", &none, &add()),
+        error("fn main() { }", &add()),
         "the host requires a function add(int, int) -> int"
     );
     assert_eq!(
-        error(
-            "fn add(a: int, b: float) -> float { return 1.5 }",
-            &none,
-            &add()
-        ),
+        error("fn add(a: int, b: float) -> float { return 1.5 }", &add()),
         "add must be add(int, int) -> int, not add(int, float) -> float"
     );
     // A module loaded from bytes is checked the same way.
@@ -166,7 +176,7 @@ fn records_can_come_from_the_host() {
         },
     )]);
     let source = "fn start(line: Line) -> Point { return Point { x: line.a.x, y: 0 } }";
-    let program = compile_with(source, &HashMap::new(), &exports, &records).unwrap();
+    let program = compile_with(source, &HostModule::new(), &exports, &records).unwrap();
     let vm = VirtualMachine::builder().build().unwrap();
     let point = |x: f64| {
         Value::Map(Arc::new(vec![
@@ -184,7 +194,7 @@ fn records_can_come_from_the_host() {
     // A program can't declare a record the host declares.
     let redeclared = format!("record Point {{ x: int }}\n{source}");
     assert_eq!(
-        compile_with(&redeclared, &HashMap::new(), &exports, &records)
+        compile_with(&redeclared, &HostModule::new(), &exports, &records)
             .err()
             .unwrap()
             .message,
@@ -223,35 +233,30 @@ fn generic_host_functions() {
         host: true,
     }];
     let param = Type::Record(TYPE_PARAM, "T".into());
-    let hosts = HashMap::from([(
-        "select".to_string(),
-        Signature {
-            params: vec![("record".into(), Type::Str), ("sql".into(), Type::Str)],
-            returns: Type::List(Box::new(param)),
-            generic: true,
-            optional: false,
-            named: false,
-            defaults: vec![],
-        },
-    )]);
-    let source = "from host import select
-        fn main() -> list[Point] { return select[Point](\"x\") }";
-    let program = compile_with(source, &hosts, &HashMap::new(), &records).unwrap();
-    let text = program.to_text();
-    assert!(text.starts_with("(version 2)\n\n(host_record Point (x float))\n(import select[Point] (params str str) (returns list[Point]))"), "{text}");
-    // The import keeps its host flag through the binary format.
-    let again = Module::from_bytes(&program.to_bytes()).unwrap();
-    assert!(again.records()[0].host);
-    // select[Point] runs the host's select, given the record's name.
-    let vm = VirtualMachine::builder()
-        .function("select", |_, args| match args {
+    let select = Signature::new(
+        [("record", Type::Str), ("sql", Type::Str)],
+        Type::List(Box::new(param)),
+    )
+    .generic();
+    let bind = HostModule::new().bind(
+        "host",
+        HostModule::new().function("select", select, |_, args| match args {
             [Value::Str(record), _] if record.as_str() == "Point" => {
                 Ok(Value::List(Arc::new(vec![])))
             }
             _ => Err("unexpected".into()),
-        })
-        .build()
-        .unwrap();
+        }),
+    );
+    let source = "from host import select
+        fn main() -> list[Point] { return select[Point](\"x\") }";
+    let program = compile_with(source, &bind, &HashMap::new(), &records).unwrap();
+    let text = program.to_text();
+    assert!(text.starts_with("(version 3)\n\n(host_record Point (x float))\n(import host.select[Point] (params str str) (returns list[Point]))"), "{text}");
+    // The import keeps its host flag through the binary format.
+    let again = Module::from_bytes(&program.to_bytes()).unwrap();
+    assert!(again.records()[0].host);
+    // select[Point] runs the host's select, given the record's name.
+    let vm = VirtualMachine::builder().bind_all(bind).build().unwrap();
     assert_eq!(
         vm.run(&again, "main", vec![]).unwrap().wait(),
         Ok(Value::List(Arc::new(vec![])))
@@ -260,24 +265,23 @@ fn generic_host_functions() {
 
 #[test]
 fn host_calls_are_checked() {
-    let hosts = HashMap::from([(
-        "log".to_string(),
-        Signature {
-            params: vec![
-                ("message".into(), Type::Str),
-                ("values".into(), Type::List(Box::new(Type::Any))),
+    let log = || {
+        let signature = Signature::new(
+            [
+                ("message", Type::Str),
+                ("values", Type::List(Box::new(Type::Any))),
             ],
-            returns: Type::Nil,
-            generic: false,
-            optional: false,
-            named: false,
-            defaults: vec![],
-        },
-    )]);
+            Type::Nil,
+        );
+        HostModule::new().bind(
+            "host",
+            HostModule::new().function("log", signature, |_, _| Ok(Value::Nil)),
+        )
+    };
     let source =
         "from host import log\nfn main(x: int, m: str) {\n log(\"hi\", [x, \"a\"])\n log(m, [])\n}";
     let mut calls = Vec::new();
-    compile_checked(source, &hosts, &HashMap::new(), &[], &mut |call, _| {
+    compile_checked(source, &log(), &HashMap::new(), &[], &mut |call, _| {
         calls.push(call.clone());
         Ok(())
     })
@@ -313,7 +317,7 @@ fn host_calls_are_checked() {
     );
     let error = compile_checked(
         source,
-        &hosts,
+        &log(),
         &HashMap::new(),
         &[],
         &mut |call, _| match &call.args[0].value {
@@ -323,25 +327,20 @@ fn host_calls_are_checked() {
     )
     .err()
     .unwrap();
-    assert_eq!(error.message, "line 4: log: message must be a literal");
+    assert_eq!(error.message, "line 4: host.log: message must be a literal");
 }
 
 #[test]
 fn host_defaults_fill_in_left_out_arguments() {
-    let hosts = HashMap::from([(
-        "log".to_string(),
-        Signature {
-            params: vec![("message".into(), Type::Str), ("level".into(), Type::Int)],
-            returns: Type::Nil,
-            generic: false,
-            optional: false,
-            named: false,
-            defaults: vec![None, Some(Value::Int(1))],
-        },
-    )]);
+    let signature = Signature::new([("message", Type::Str), ("level", Type::Int)], Type::Nil)
+        .defaults(vec![None, Some(Value::Int(1))]);
+    let bind = HostModule::new().bind(
+        "host",
+        HostModule::new().function("log", signature, |_, _| Ok(Value::Nil)),
+    );
     let source = "from host import log\nfn main() {\n log(\"hi\")\n log(\"bye\", 2)\n}";
     let mut levels = Vec::new();
-    compile_checked(source, &hosts, &HashMap::new(), &[], &mut |call, _| {
+    compile_checked(source, &bind, &HashMap::new(), &[], &mut |call, _| {
         levels.push(call.args[1].value.clone());
         Ok(())
     })
@@ -349,7 +348,7 @@ fn host_defaults_fill_in_left_out_arguments() {
     assert_eq!(levels, [Some(Value::Int(1)), Some(Value::Int(2))]);
     let error = compile_with(
         "from host import log\nfn main() { log() }",
-        &hosts,
+        &bind,
         &HashMap::new(),
         &[],
     )
@@ -472,7 +471,7 @@ fn int_constants_are_folded() {
 fn int_branches_need_ints() {
     for branch in ["(jump_lt_int r0 r1 L3)", "(jump_eq_int_const r0 1 L3)"] {
         let text = format!(
-            "(version 1)
+            "(version 3)
              (func f (params str int) (returns int) (registers 2)
                {branch}
                (ret r1)
