@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -6,18 +7,39 @@ use std::task::{Context, Poll, Wake};
 use std::thread;
 use std::time::Duration;
 
-use torva::{ErrorKind, Level, Module, Value, VirtualMachine};
+use torva::{
+    ErrorKind, HostModule, Level, Library, Module, Signature, Type, Value, VirtualMachine,
+};
+
+/// Torva's libraries, bound under `std`.
+fn std() -> HostModule {
+    let libraries = Library::ALL
+        .into_iter()
+        .fold(HostModule::new(), |std, l| std.bind(l.name(), l));
+    HostModule::new().bind("std", libraries)
+}
+
+/// Compiles `source` with Torva's libraries enabled under `std`.
+fn compile_std(source: &str) -> Result<Module, torva::CompileError> {
+    torva::compile_with(source, &std(), &HashMap::new(), &[])
+}
+
+/// A host function's signature: its parameters' types and what it returns.
+fn sig<const N: usize>(params: [Type; N], returns: Type) -> Signature {
+    Signature::new(params.map(|t| ("x", t)), returns)
+}
 
 const PROGRAM: &str = r#"
-(version 1)
-(import add_one (params int) (returns int))
-(import slow_double (params int) (returns int))
-(import fails (params) (returns int))
-(import wrong (params) (returns int))
+(version 3)
+(library std.task task)
+(import host.add_one (params int) (returns int))
+(import host.slow_double (params int) (returns int))
+(import host.fails (params) (returns int))
+(import host.wrong (params) (returns int))
 
 (func main (params int) (returns int) (registers 3)
-  (call_host r1 add_one r0 1)
-  (call_host r2 slow_double r1 1)
+  (call_host r1 host.add_one r0 1)
+  (call_host r2 host.slow_double r1 1)
   (ret r2))
 
 (func both (params int) (returns int) (registers 4)
@@ -30,7 +52,7 @@ const PROGRAM: &str = r#"
 
 (func caught (params) (returns int) (registers 1)
   (label start)
-  (call_host r0 fails r0 0)
+  (call_host r0 host.fails r0 0)
   (label end)
   (ret r0)
   (label handler)
@@ -39,22 +61,26 @@ const PROGRAM: &str = r#"
   (handler start end handler r0))
 
 (func uncaught (params) (returns int) (registers 1)
-  (call_host r0 fails r0 0)
+  (call_host r0 host.fails r0 0)
   (ret r0))
 
 (func bad_type (params) (returns int) (registers 1)
-  (call_host r0 wrong r0 0)
+  (call_host r0 host.wrong r0 0)
   (ret r0))
 "#;
 
 fn vm() -> (VirtualMachine, Module) {
-    let vm = VirtualMachine::builder()
-        .function("add_one", |_, args| match args {
-            [Value::Int(n)] => Ok(Value::Int(n + 1)),
-            _ => unreachable!("the verifier checked the argument types"),
-        })
+    let host = HostModule::new()
+        .function(
+            "add_one",
+            sig([Type::Int], Type::Int),
+            |_, args| match args {
+                [Value::Int(n)] => Ok(Value::Int(n + 1)),
+                _ => unreachable!("the verifier checked the argument types"),
+            },
+        )
         // Answers from another thread, as an async runtime would.
-        .function_async("slow_double", |args, reply| {
+        .function_async("slow_double", sig([Type::Int], Type::Int), |args, reply| {
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(10));
                 match args[..] {
@@ -63,8 +89,15 @@ fn vm() -> (VirtualMachine, Module) {
                 }
             });
         })
-        .function("fails", |_, _| Err("out of cheese".into()))
-        .function("wrong", |_, _| Ok(Value::from("not an int")))
+        .function("fails", sig([], Type::Int), |_, _| {
+            Err("out of cheese".into())
+        })
+        .function("wrong", sig([], Type::Int), |_, _| {
+            Ok(Value::from("not an int"))
+        });
+    let vm = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind("host", host)
         .workers(4)
         .build()
         .unwrap();
@@ -91,14 +124,14 @@ fn host_functions() {
     assert_eq!(error.value, Value::Error(ErrorKind::HostError));
     assert_eq!(
         error.message,
-        "uncaught instruction 0: fails raised out of cheese"
+        "uncaught instruction 0: host.fails raised out of cheese"
     );
 
     let error = vm.run(&p, "bad_type", vec![]).unwrap().wait().unwrap_err();
     assert_eq!(error.value, Value::Error(ErrorKind::TypeError));
     assert_eq!(
         error.message,
-        "bad_type instruction 0: wrong returned str, not int"
+        "bad_type instruction 0: host.wrong returned str, not int"
     );
 }
 
@@ -141,12 +174,15 @@ fn call_is_a_future() {
 
 #[test]
 fn loading_checks_functions() {
-    let vm = VirtualMachine::builder().build().unwrap();
+    let vm = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .build()
+        .unwrap();
     let program = Module::from_text(PROGRAM).unwrap();
     let missing = vm.run(&program, "main", vec![Value::Int(1)]).err().unwrap();
     assert_eq!(
         missing,
-        "the program imports add_one, but no function was given for it"
+        "the program imports host.add_one, but no function was given for it"
     );
     // A VM may have functions a program doesn't import.
     let vm = vm_with_extra();
@@ -156,7 +192,11 @@ fn loading_checks_functions() {
 
 fn vm_with_extra() -> VirtualMachine {
     VirtualMachine::builder()
-        .function("nope", |_, _| Ok(Value::Nil))
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new().function("nope", sig([], Type::Nil), |_, _| Ok(Value::Nil)),
+        )
         .build()
         .unwrap()
 }
@@ -202,12 +242,18 @@ fn arguments_are_checked() {
 #[test]
 fn pending_calls_end_when_the_vm_drops() {
     let program = Module::from_text(
-        "(version 1) (import never (params) (returns int))
-         (func main (params) (returns int) (registers 1) (call_host r0 never r0 0) (ret r0))",
+        "(version 3) (import host.never (params) (returns int))
+         (func main (params) (returns int) (registers 1) (call_host r0 host.never r0 0) (ret r0))",
     )
     .unwrap();
     let vm = VirtualMachine::builder()
-        .function_async("never", |_, reply| std::mem::forget(reply))
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new().function_async("never", sig([], Type::Int), |_, reply| {
+                std::mem::forget(reply)
+            }),
+        )
         .build()
         .unwrap();
     let p = program;
@@ -235,6 +281,7 @@ fn traces_each_instruction() {
     let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = lines.clone();
     let vm = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("task", Library::Task))
         .trace(move |line| seen.lock().unwrap().push(line.to_string()))
         .build()
         .unwrap();
@@ -264,6 +311,7 @@ fn traces_each_instruction() {
     let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = lines.clone();
     let vm = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("task", Library::Task))
         .trace(move |line| seen.lock().unwrap().push(line.to_string()))
         .build()
         .unwrap();
@@ -286,7 +334,10 @@ fn stored_defaults_fill_in_left_out_arguments() {
     let compiled = torva::compile(source).unwrap();
     let text = compiled.to_text();
     assert!(text.contains("(defaults \"hi\" 2.0 list)"), "{text}");
-    let vm = VirtualMachine::builder().build().unwrap();
+    let vm = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .build()
+        .unwrap();
     for module in [
         compiled.clone(),
         Module::from_text(&text).unwrap(),
@@ -306,15 +357,15 @@ fn stored_defaults_fill_in_left_out_arguments() {
     assert_eq!(error, "greet takes 1 to 4 arguments, got 0");
     for (bad, message) in [
         (
-            "(version 1) (func f (params int) (defaults \"x\") (returns int) (registers 1) (ret r0))",
+            "(version 3) (func f (params int) (defaults \"x\") (returns int) (registers 1) (ret r0))",
             "parameter 0 of type int cannot default to \"x\"",
         ),
         (
-            "(version 1) (func f (params int) (defaults 1 2) (returns int) (registers 1) (ret r0))",
+            "(version 3) (func f (params int) (defaults 1 2) (returns int) (registers 1) (ret r0))",
             "more defaults than parameters",
         ),
         (
-            "(version 1) (func f (params list[int]) (defaults map) (returns nil) (registers 1) (ret r0))",
+            "(version 3) (func f (params list[int]) (defaults map) (returns nil) (registers 1) (ret r0))",
             "parameter 0 of type list[int] cannot default to map",
         ),
     ] {
@@ -325,13 +376,14 @@ fn stored_defaults_fill_in_left_out_arguments() {
 
 #[test]
 fn programs_log_to_the_vm_logger() {
-    let program = torva::compile(
-        "from torva import log\nfn f(name: str) {\n log.info(\"hi \" + name)\n log.error(\"oops\")\n}",
+    let program = compile_std(
+        "from std import log\nfn f(name: str) {\n log.info(\"hi \" + name)\n log.error(\"oops\")\n}",
     )
     .unwrap();
     let logged = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = logged.clone();
     let vm = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("log", Library::Log))
         .logger(move |level, message| seen.lock().unwrap().push((level, message.to_string())))
         .build()
         .unwrap();
@@ -347,7 +399,10 @@ fn programs_log_to_the_vm_logger() {
         ]
     );
     // Without a logger, logging does nothing.
-    let quiet = VirtualMachine::builder().build().unwrap();
+    let quiet = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("log", Library::Log))
+        .build()
+        .unwrap();
     quiet
         .run(&program, "f", vec![Value::from("ann")])
         .unwrap()
@@ -356,10 +411,11 @@ fn programs_log_to_the_vm_logger() {
 }
 
 const TASKS: &str = r#"
-(version 1)
-(import pass (params any) (returns task[int]))
-(import slow (params) (returns int))
-(import done (params int) (returns nil))
+(version 3)
+(library std.task task)
+(import host.pass (params any) (returns task[int]))
+(import host.slow (params) (returns int))
+(import host.done (params int) (returns nil))
 
 (func text (params) (returns str) (registers 1)
   (load_string r0 "x")
@@ -367,7 +423,7 @@ const TASKS: &str = r#"
 
 (func from_host (params) (returns int) (registers 2)
   (async r0 text r0 0)
-  (call_host r1 pass r0 1)
+  (call_host r1 host.pass r0 1)
   (await r1 r1)
   (ret r1))
 
@@ -380,13 +436,13 @@ const TASKS: &str = r#"
   (ret r0))
 
 (func inner (params) (returns int) (registers 1)
-  (call_host r0 slow r0 0)
+  (call_host r0 host.slow r0 0)
   (ret r0))
 
 (func outer (params) (returns nil) (registers 2)
   (async r0 inner r0 0)
   (await r0 r0)
-  (call_host r1 done r0 1)
+  (call_host r1 host.done r0 1)
   (ret r1))
 
 (func detach (params) (returns nil) (registers 1)
@@ -397,17 +453,26 @@ const TASKS: &str = r#"
 
 fn task_vm(done: std::sync::mpsc::Sender<Value>) -> (VirtualMachine, Module) {
     let vm = VirtualMachine::builder()
-        .function("pass", |_, args| Ok(args[0].clone()))
-        .function_async("slow", |_, reply| {
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                reply.send(Ok(Value::Int(7)));
-            });
-        })
-        .function("done", move |_, args| {
-            done.send(args[0].clone()).unwrap();
-            Ok(Value::Nil)
-        })
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new()
+                .function(
+                    "pass",
+                    sig([Type::Any], Type::Task(Box::new(Type::Int))),
+                    |_, args| Ok(args[0].clone()),
+                )
+                .function_async("slow", sig([], Type::Int), |_, reply| {
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(50));
+                        reply.send(Ok(Value::Int(7)));
+                    });
+                })
+                .function("done", sig([Type::Int], Type::Nil), move |_, args| {
+                    done.send(args[0].clone()).unwrap();
+                    Ok(Value::Nil)
+                }),
+        )
         .build()
         .unwrap();
     (vm, Module::from_text(TASKS).unwrap())
@@ -420,7 +485,7 @@ fn tasks_cannot_be_passed_in() {
     assert_eq!(error.value, Value::Error(ErrorKind::TypeError));
     assert_eq!(
         error.message,
-        "from_host instruction 1: pass returned a task, which cannot be passed in"
+        "from_host instruction 1: host.pass returned a task, which cannot be passed in"
     );
     let Ok(task @ Value::Task(_)) = vm.run(&p, "spawn", vec![]).unwrap().wait() else {
         panic!("spawn returns its task");
@@ -443,17 +508,17 @@ fn tasks_outlive_the_run_that_started_them() {
 fn an_interrupted_host_call_is_dropped() {
     let program = Module::from_text(
         r#"
-(version 1)
-(import slow (params) (returns str))
-(import quick (params) (returns int))
+(version 3)
+(import host.slow (params) (returns str))
+(import host.quick (params) (returns int))
 (func main (params) (returns int) (registers 3)
   (label start)
-  (call_host r0 slow r0 0)
+  (call_host r0 host.slow r0 0)
   (label end)
   (load_int r1 0)
   (ret r1)
   (label handler)
-  (call_host r1 quick r0 0)
+  (call_host r1 host.quick r0 0)
   (add_int r1 r1 r1)
   (ret r1)
   (handler start end handler r2))
@@ -461,13 +526,18 @@ fn an_interrupted_host_call_is_dropped() {
     )
     .unwrap();
     let vm = VirtualMachine::builder()
-        .function_async("slow", |_, reply| {
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(200));
-                reply.send(Ok(Value::from("late")));
-            });
-        })
-        .function("quick", |_, _| Ok(Value::Int(1)))
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new()
+                .function_async("slow", sig([], Type::Str), |_, reply| {
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(200));
+                        reply.send(Ok(Value::from("late")));
+                    });
+                })
+                .function("quick", sig([], Type::Int), |_, _| Ok(Value::Int(1))),
+        )
         .build()
         .unwrap();
     let call = vm.run(&program, "main", vec![]).unwrap();
@@ -479,13 +549,13 @@ fn an_interrupted_host_call_is_dropped() {
 #[test]
 fn loading_is_bounded() {
     // Many registers and few joins: kept small.
-    let mut text = String::from("(version 1) (func f (params) (returns int) (registers 65535)\n");
+    let mut text = String::from("(version 3) (func f (params) (returns int) (registers 65535)\n");
     text.push_str(&"  (load_int r0 1)\n".repeat(2000));
     text.push_str("  (ret r0))\n");
     let bytes = Module::from_text(&text).unwrap().to_bytes();
     assert!(Module::from_bytes(&bytes).is_ok());
     // A join at every instruction: refused.
-    let mut text = String::from("(version 1) (func f (params) (returns int) (registers 65535)\n");
+    let mut text = String::from("(version 3) (func f (params) (returns int) (registers 65535)\n");
     for i in 0..2000 {
         text.push_str(&format!("  (jump L{i})\n  (label L{i})\n"));
     }
@@ -502,20 +572,59 @@ fn loading_is_bounded() {
 
 #[test]
 fn host_function_names_are_checked() {
-    let build = |name: &str| {
+    let build = |namespace: &str, name: &str| {
         VirtualMachine::builder()
-            .function(name, |_, _| Ok(Value::Nil))
+            .bind(
+                namespace,
+                HostModule::new().function(name, sig([], Type::Nil), |_, _| Ok(Value::Nil)),
+            )
             .build()
             .err()
     };
-    assert_eq!(build("db.query"), None);
+    assert_eq!(build("db", "query"), None);
     assert_eq!(
-        build("torva.query").unwrap(),
-        "\"torva.query\" is in library torva, which the host can't add to"
+        build("db.", "query").unwrap(),
+        "\"db.\" in bind is not a name; nest modules for deeper namespaces"
     );
     assert_eq!(
-        build("a.b.c").unwrap(),
-        "\"a.b.c\" is not a host function name, like query or db.query"
+        build("db", "a.b").unwrap(),
+        "\"a.b\" in db is not a name; nest modules for deeper namespaces"
+    );
+    let nested = VirtualMachine::builder()
+        .bind(
+            "acme",
+            HostModule::new().bind(
+                "db",
+                HostModule::new().function("query", sig([], Type::Nil), |_, _| Ok(Value::Nil)),
+            ),
+        )
+        .build();
+    assert!(nested.is_ok());
+    let twice = VirtualMachine::builder()
+        .bind("db", HostModule::new())
+        .bind("db", HostModule::new())
+        .build()
+        .err();
+    assert_eq!(twice.unwrap(), "db is bound twice");
+    let nil = || HostModule::new().function("log", sig([], Type::Nil), |_, _| Ok(Value::Nil));
+    let merged = VirtualMachine::builder()
+        .bind_all(HostModule::new().bind("host", nil()))
+        .bind_all(HostModule::new().bind("host", nil()))
+        .build()
+        .err();
+    assert_eq!(merged.unwrap(), "host is bound twice");
+    let repeated = VirtualMachine::builder()
+        .bind(
+            "host",
+            nil().function("log", sig([], Type::Nil), |_, _| Ok(Value::Nil)),
+        )
+        .build()
+        .err();
+    assert_eq!(repeated.unwrap(), "host.log is bound twice");
+    let bare = VirtualMachine::builder().bind_all(nil()).build().err();
+    assert_eq!(
+        bare.unwrap(),
+        "function log is in no namespace; bind a module with it"
     );
 }
 
@@ -524,21 +633,25 @@ struct User(&'static str);
 
 #[test]
 fn host_functions_get_the_run_context() {
-    let program = torva::compile(
-        "from host import who() -> str
-         from torva import task
-         fn direct() -> str { return who() }
-         fn in_task() -> str { return task.start(direct).wait() }",
-    )
-    .unwrap();
-    let vm = VirtualMachine::builder()
-        .function("who", |call, _| {
+    let bind = std().bind(
+        "host",
+        HostModule::new().function("who", sig([], Type::Str), |call, _| {
             Ok(Value::from(
                 call.context::<User>().map_or("nobody", |u| u.0),
             ))
-        })
-        .build()
-        .unwrap();
+        }),
+    );
+    let program = torva::compile_with(
+        "from host import who
+         from std import task
+         fn direct() -> str { return who() }
+         fn in_task() -> str { return task.start(direct).wait() }",
+        &bind,
+        &HashMap::new(),
+        &[],
+    )
+    .unwrap();
+    let vm = VirtualMachine::builder().bind_all(bind).build().unwrap();
     let run = |name: &str, user: Option<&'static str>| {
         match user {
             Some(user) => vm.run_with(&program, name, vec![], User(user)),
@@ -560,4 +673,90 @@ fn host_functions_get_the_run_context() {
         .unwrap()
         .wait();
     assert_eq!(other, Ok(Value::from("nobody")));
+}
+
+#[test]
+fn libraries_are_enabled_where_modules_use_them() {
+    let program = compile_std(
+        "from std import task\nfn one() -> int { return 1 }\nfn f() -> int { return task.start(one).wait() }",
+    )
+    .unwrap();
+    assert_eq!(
+        program.libraries(),
+        [("std.task".to_string(), Library::Task)]
+    );
+    let run = |vm: VirtualMachine| vm.run(&program, "f", vec![]).map(|call| call.wait());
+    let at = |namespace: &str, library| {
+        VirtualMachine::builder()
+            .bind(namespace, HostModule::new().bind("task", library))
+            .build()
+            .unwrap()
+    };
+    assert_eq!(run(at("std", Library::Task)), Ok(Ok(Value::Int(1))));
+    let refused =
+        Err("the program uses library task at std.task, but it isn't enabled there".into());
+    assert_eq!(run(VirtualMachine::builder().build().unwrap()), refused);
+    assert_eq!(run(at("rt", Library::Task)), refused);
+    assert_eq!(run(at("std", Library::Log)), refused);
+    // A module can't use an instruction of a library it doesn't declare.
+    let undeclared = "(version 3)\n(func f (params) (returns nil) (registers 1)\n  (async r0 f r0 0)\n  (ret r0))";
+    assert_eq!(
+        Module::from_text(undeclared).err().unwrap(),
+        "f: instruction 0 (async): needs library task, which isn't declared"
+    );
+    let conflict = VirtualMachine::builder()
+        .bind(
+            "db",
+            HostModule::new()
+                .function("query", sig([], Type::Nil), |_, _| Ok(Value::Nil))
+                .bind("query", Library::Math),
+        )
+        .build()
+        .err();
+    assert_eq!(conflict.unwrap(), "db.query is bound twice");
+}
+
+#[test]
+fn libraries_import_whole_or_by_member() {
+    let libraries = || {
+        HostModule::new()
+            .bind("task", Library::Task)
+            .bind("std", HostModule::new().bind("math", Library::Math))
+            .bind("log", Library::Log)
+    };
+    let source = "import task
+import std.math as m
+from std.math import floor, pi
+from log import info as say
+fn one(x: float) -> int { return floor(x * pi) }
+fn f(x: float) -> int {
+    say(\"f\")
+    return task.start(one, x).wait() + m.floor(m.pi)
+}";
+    let program = torva::compile_with(source, &libraries(), &HashMap::new(), &[]).unwrap();
+    assert_eq!(
+        program.libraries(),
+        [
+            ("log".to_string(), Library::Log),
+            ("std.math".to_string(), Library::Math),
+            ("task".to_string(), Library::Task)
+        ]
+    );
+    let vm = VirtualMachine::builder()
+        .bind_all(libraries())
+        .build()
+        .unwrap();
+    let result = vm
+        .run(&program, "f", vec![Value::Float(1.0)])
+        .unwrap()
+        .wait();
+    assert_eq!(result, Ok(Value::Int(6)));
+    let error = |source: &str| {
+        torva::compile_with(source, &libraries(), &HashMap::new(), &[])
+            .err()
+            .unwrap()
+            .message
+    };
+    assert_eq!(error("import nope"), "line 1: no library is bound to nope");
+    assert_eq!(error("from task import stop"), "line 1: task has no stop");
 }

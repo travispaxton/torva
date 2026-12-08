@@ -9,20 +9,21 @@ torva = { git = "https://github.com/travispaxton/torva" }
 [examples/host.tv](../examples/host.tv) with Rust functions:
 
 ```rust
+use std::collections::HashMap;
 use std::thread;
-use torva::{Value, VirtualMachine};
+use torva::{HostModule, Library, Signature, Type, Value, VirtualMachine};
 
-let program = torva::compile(include_str!("host.tv"))?;
-let vm = VirtualMachine::builder()
+// The functions host.tv imports from host, each with its signature.
+let host = HostModule::new()
     // Runs on the worker thread that calls it; keep it quick.
-    .function("log", |_, args| {
+    .function("log", Signature::new([("message", Type::Str)], Type::Nil), |_, args| {
         if let [Value::Str(message)] = args {
             println!("[torva] {message}");
         }
         Ok(Value::Nil)
     })
     // Answers later, from any thread: here a new one, or a task in your async runtime.
-    .function_async("fetch_price", |args, reply| {
+    .function_async("fetch_price", Signature::new([("item", Type::Str)], Type::Float), |args, reply| {
         thread::spawn(move || {
             let price = match &args[..] {
                 [Value::Str(item)] if item.as_str() == "apple" => 0.5,
@@ -31,8 +32,12 @@ let vm = VirtualMachine::builder()
             };
             reply.send(Ok(Value::Float(price)));
         });
-    })
-    .build()?;
+    });
+// Those functions at host, and Torva's task library at task. The same
+// bindings compile the program and run it.
+let bind = HostModule::new().bind("host", host).bind("task", Library::Task);
+let program = torva::compile_with(include_str!("host.tv"), &bind, &HashMap::new(), &[])?;
+let vm = VirtualMachine::builder().bind_all(bind).build()?;
 
 let total = vm.run(&program, "total", vec![Value::from("apple"), Value::from("bread")])?;
 println!("{}", total.wait()?);   // or `total.await` in any async runtime
@@ -50,8 +55,8 @@ $ cargo run --example host
 
 | Method | |
 |---|---|
-| `function(name, f)` | a host function that answers at once: `f(&[Value]) -> Result<Value, String>` |
-| `function_async(name, f)` | a host function that answers later: `f(Vec<Value>, Reply)`, then `reply.send(result)` from any thread |
+| `bind(name, binding)` | a `HostModule` of functions, or a `Library`, at namespace `name`, such as `host` |
+| `bind_all(module)` | everything `module` binds, at the same namespaces: the `HostModule` a program was compiled with |
 | `limits(Limits)` | the [limits](sandboxing.md) on each call |
 | `fuel_mode(FuelMode)` | how guests spend fuel when `Limits::fuel` is set |
 | `logger(f)` | gets what programs log: `f(Level, &str)` |
@@ -59,9 +64,27 @@ $ cargo run --example host
 | `workers(n)` | worker threads; one per core if not set |
 | `build()` | the `VirtualMachine` |
 
-- A function named like `"db.query"` is in a library, which programs import
-  with `from db import query`. `build()` refuses any other kind of name, and
-  the libraries `torva` and `host`.
+A program can import only what the VM binds; no namespace is built in.
+`HostModule::new()` groups host functions:
+
+| Method | |
+|---|---|
+| `function(name, signature, f)` | a host function that answers at once: `f(&Caller, &[Value]) -> Result<Value, String>` |
+| `function_async(name, signature, f)` | a host function that answers later: `f(Vec<Value>, Reply)`, then `reply.send(result)` from any thread |
+| `bind(name, binding)` | a `HostModule` or `Library` nested at namespace `name` in this one |
+
+- A module bound at `db` with a function `query` gives `db.query`, which
+  programs import with `from db import query`. `Library::Task`,
+  `Library::Math` and `Library::Log` are Torva's libraries, which programs
+  import with `import task` or `from task import start`, at the path
+  they're bound to.
+- Namespaces nest: `.bind("std", HostModule::new().bind("math",
+  Library::Math))` is `std.math`, which programs import with
+  `import std.math`. `build()` refuses a name bound twice in a namespace,
+  and a name that isn't a plain name, such as `"std.math"`.
+- A function's `Signature` is what the compiler checks programs' calls
+  against, and what the VM checks a module's import of it against when it
+  loads the module.
 - `function` callbacks get the `Caller` and the arguments; `function_async`
   callbacks get the arguments and a `Reply`, whose `caller()` is the
   `Caller`. Clone it to use it from another thread.
@@ -81,7 +104,8 @@ $ cargo run --example host
 - One VM runs any number of modules. `vm.run(&module, name, args)` calls a
   function once; `vm.function(&module, name)` returns a `Function` to `call`
   many times, with the module's imports resolved once. Both fail if the
-  module imports a function the VM wasn't given.
+  module imports a function the VM wasn't given, or one with other types,
+  or uses a library the VM didn't bind at the same path.
 - `vm.run_with(&module, name, args, context)` and
   `function.call_with(args, context)` give the run a context, any
   `Send + Sync` value, such as who the run is for. Its host functions, in its
@@ -102,9 +126,9 @@ $ cargo run --example host
 | Function | |
 |---|---|
 | `compile(source)` | a `Module` |
-| `compile_with(source, hosts, exports, records)` | with the host's function signatures, the functions the program must define, and the host's records |
-| `compile_checked(source, hosts, exports, records, check)` | also calling `check` with each host call |
-| `compile_modules(source, hosts, exports, records, check, modules)` | also linking in the [modules](language.md#modules) the program imports; `modules` gives a module's source by its path, `Ok(None)` if there's none |
+| `compile_with(source, bind, exports, records)` | with the `HostModule` the VM will bind, whose functions' signatures the program's calls are checked against, the functions the program must define, and the host's records |
+| `compile_checked(source, bind, exports, records, check)` | also calling `check` with each host call |
+| `compile_modules(source, bind, exports, records, check, modules)` | also linking in the [modules](language.md#modules) the program imports; `modules` gives a module's source by its path, `Ok(None)` if there's none |
 | `compile_to_text(...)` | the module's text, without loading it |
 | `analyze`, `complete`, `format`, `syntax_tree` | for [editors](editors.md) |
 
@@ -138,10 +162,10 @@ be written by hand; [module formats](modules.md) describes both forms:
 
 ```rust
 let program = Module::from_text(r#"
-    (version 1)
-    (import shout (params str) (returns str))
+    (version 3)
+    (import host.shout (params str) (returns str))
     (func main (params str) (returns str) (registers 2)
-      (call_host r1 shout r0 1)
+      (call_host r1 host.shout r0 1)
       (ret r1))
 "#)?;
 ```

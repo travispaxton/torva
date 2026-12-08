@@ -1,9 +1,38 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use torva::{ErrorKind, Exception, FuelMode, Limits, Module, Value, VirtualMachine};
+use torva::{
+    ErrorKind, Exception, FuelMode, HostModule, Library, Limits, Module, Signature, Type, Value,
+    VirtualMachine,
+};
+
+/// Torva's libraries, bound under `std`.
+fn std() -> HostModule {
+    let libraries = Library::ALL
+        .into_iter()
+        .fold(HostModule::new(), |std, l| std.bind(l.name(), l));
+    HostModule::new().bind("std", libraries)
+}
+
+/// Compiles `source` with Torva's libraries under `std`, and host function
+/// `host.NAME` with `signature`, as the VM that runs it binds it.
+fn compile_host(
+    source: &str,
+    name: &str,
+    signature: Signature,
+) -> Result<Module, torva::CompileError> {
+    let host = HostModule::new().function(name, signature, |_, _| unreachable!());
+    torva::compile_with(source, &std().bind("host", host), &HashMap::new(), &[])
+}
+
+/// A host function's signature: its parameters' types and what it returns.
+fn sig<const N: usize>(params: [Type; N], returns: Type) -> Signature {
+    Signature::new(params.map(|t| ("x", t)), returns)
+}
 
 const PROGRAM: &str = r#"
-(version 1)
+(version 3)
+(library std.task task)
 (func spin (params) (returns nil) (registers 1)
   (label top)
   (jump top))
@@ -99,6 +128,7 @@ fn loaded(vm: VirtualMachine, module: Module) -> Loaded {
 
 fn vm(limits: Limits) -> Loaded {
     let vm = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("task", Library::Task))
         .limits(limits)
         .workers(4)
         .build()
@@ -169,7 +199,7 @@ fn parallel_fibers_can_spend_the_exact_fuel_limit() {
 #[test]
 fn fuel_counts_events_in_the_selected_mode() {
     let program = Module::from_text(
-        "(version 1)
+        "(version 3)
          (func straight (params) (returns int) (registers 1)
            (load_int r0 1)
            (add_int_const r0 r0 1)
@@ -198,6 +228,7 @@ fn fuel_counts_events_in_the_selected_mode() {
     .unwrap();
     let run = |mode, fuel, name, args| {
         let vm = VirtualMachine::builder()
+            .bind("std", HostModule::new().bind("task", Library::Task))
             .workers(1)
             .limits(Limits {
                 fuel: Some(fuel),
@@ -226,10 +257,11 @@ fn fuel_counts_events_in_the_selected_mode() {
 #[test]
 fn fuel_counts_events_once_across_waits() {
     let program = Module::from_text(
-        "(version 1)
-         (import work (params) (returns int))
+        "(version 3)
+         (library std.task task)
+         (import host.work (params) (returns int))
          (func host_wait (params) (returns int) (registers 1)
-           (call_host r0 work r0 0)
+           (call_host r0 host.work r0 0)
            (ret r0))
          (func task_wait (params) (returns int) (registers 1)
            (async r0 host_wait r0 0)
@@ -245,6 +277,11 @@ fn fuel_counts_events_once_across_waits() {
     .unwrap();
     let run = |mode, fuel, name| {
         let vm = VirtualMachine::builder()
+            .bind("std", HostModule::new().bind("task", Library::Task))
+            .bind(
+                "host",
+                HostModule::new().function("work", sig([], Type::Int), |_, _| Ok(Value::Int(7))),
+            )
             .workers(1)
             .fuel_mode(mode)
             .limits(Limits {
@@ -252,7 +289,6 @@ fn fuel_counts_events_once_across_waits() {
                 tasks: Some(1),
                 ..Limits::default()
             })
-            .function("work", |_, _| Ok(Value::Int(7)))
             .trace(|_| {})
             .build()
             .unwrap();
@@ -277,11 +313,11 @@ fn fuel_counts_events_once_across_waits() {
 #[test]
 fn control_flow_fuel_counts_a_caught_interrupt() {
     let program = Module::from_text(
-        "(version 1)
-         (import wait (params) (returns int))
+        "(version 3)
+         (import host.wait (params) (returns int))
          (func main (params) (returns int) (registers 2)
            (label start)
-           (call_host r0 wait r0 0)
+           (call_host r0 host.wait r0 0)
            (label end)
            (ret r0)
            (label handler)
@@ -293,13 +329,19 @@ fn control_flow_fuel_counts_a_caught_interrupt() {
     let run = |fuel| {
         let (waiting, replies) = std::sync::mpsc::channel();
         let vm = VirtualMachine::builder()
+            .bind("std", HostModule::new().bind("task", Library::Task))
+            .bind(
+                "host",
+                HostModule::new().function_async("wait", sig([], Type::Int), move |_, reply| {
+                    waiting.send(reply).unwrap()
+                }),
+            )
             .workers(1)
             .fuel_mode(FuelMode::ControlFlow)
             .limits(Limits {
                 fuel: Some(fuel),
                 ..Limits::default()
             })
-            .function_async("wait", move |_, reply| waiting.send(reply).unwrap())
             .build()
             .unwrap();
         let call = vm.run(&program, "main", vec![]).unwrap();
@@ -315,20 +357,27 @@ fn control_flow_fuel_counts_a_caught_interrupt() {
 
 #[test]
 fn host_charge_returns_the_result_before_the_host_continues() {
-    let program =
-        torva::compile("from host import work() -> int\nfn main() -> int { return work() }")
-            .unwrap();
+    let program = compile_host(
+        "from host import work\nfn main() -> int { return work() }",
+        "work",
+        sig([], Type::Int),
+    )
+    .unwrap();
     let run = |fuel| {
         let (charged, received) = std::sync::mpsc::channel();
         let vm = VirtualMachine::builder()
+            .bind("std", HostModule::new().bind("task", Library::Task))
+            .bind(
+                "host",
+                HostModule::new().function("work", sig([], Type::Int), move |caller, _| {
+                    charged.send(caller.charge(2)).unwrap();
+                    Ok(Value::Int(7))
+                }),
+            )
             .workers(1)
             .limits(Limits {
                 fuel: Some(fuel),
                 ..Limits::default()
-            })
-            .function("work", move |caller, _| {
-                charged.send(caller.charge(2)).unwrap();
-                Ok(Value::Int(7))
             })
             .build()
             .unwrap();
@@ -344,29 +393,35 @@ fn host_charge_returns_the_result_before_the_host_continues() {
 /// Host functions spend fuel on their own work with `charge`.
 #[test]
 fn hosts_charge_fuel() {
-    let program = torva::compile(
-        "from host import work(units: int) -> int
-         from torva import task
+    let program = compile_host(
+        "from host import work
+         from std import task
          fn main(units: int) -> int { return work(units) }
          fn twice(units: int) -> int {
              a = task.start(main, units)
              return work(units) + a.wait()
          }",
+        "work",
+        sig([Type::Int], Type::Int),
     )
     .unwrap();
     let vm = |mode, fuel: Option<u64>| {
         VirtualMachine::builder()
+            .bind("std", HostModule::new().bind("task", Library::Task))
+            .bind(
+                "host",
+                HostModule::new().function("work", sig([Type::Int], Type::Int), |call, args| {
+                    let [Value::Int(units)] = args else {
+                        unreachable!()
+                    };
+                    call.charge(*units as u64)?;
+                    Ok(Value::Int(*units))
+                }),
+            )
             .fuel_mode(mode)
             .limits(Limits {
                 fuel,
                 ..Limits::default()
-            })
-            .function("work", |call, args| {
-                let [Value::Int(units)] = args else {
-                    unreachable!()
-                };
-                call.charge(*units as u64)?;
-                Ok(Value::Int(*units))
             })
             .build()
             .unwrap()
@@ -408,24 +463,31 @@ fn hosts_charge_fuel() {
 /// and stop when the run is out of fuel; the run fails whatever it replies.
 #[test]
 fn hosts_charge_fuel_as_they_go() {
-    let program =
-        torva::compile("from host import crunch() -> int\nfn main() -> int { return crunch() }")
-            .unwrap();
+    let program = compile_host(
+        "from host import crunch\nfn main() -> int { return crunch() }",
+        "crunch",
+        sig([], Type::Int),
+    )
+    .unwrap();
     let vm = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new().function_async("crunch", sig([], Type::Int), |_, reply| {
+                std::thread::spawn(move || {
+                    let mut steps = 0;
+                    while reply.caller().charge(100).is_ok() {
+                        steps += 1;
+                    }
+                    // Once the run has failed, every charge fails.
+                    assert!(reply.caller().charge(1).is_err());
+                    reply.send(Ok(Value::Int(steps)));
+                });
+            }),
+        )
         .limits(Limits {
             fuel: Some(10_000),
             ..Limits::default()
-        })
-        .function_async("crunch", |_, reply| {
-            std::thread::spawn(move || {
-                let mut steps = 0;
-                while reply.caller().charge(100).is_ok() {
-                    steps += 1;
-                }
-                // Once the run has failed, every charge fails.
-                assert!(reply.caller().charge(1).is_err());
-                reply.send(Ok(Value::Int(steps)));
-            });
         })
         .build()
         .unwrap();
@@ -469,7 +531,7 @@ fn memory() {
 }
 
 const STRINGS: &str = r#"
-(version 1)
+(version 3)
 ; Makes `n` strings of a hundred bytes, keeping them in a list if `keep`.
 (func strings (params int bool) (returns int) (registers 6)
   (load_string r2 "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456")
@@ -491,6 +553,7 @@ const STRINGS: &str = r#"
 #[test]
 fn freed_strings_stop_counting_against_memory() {
     let vm = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("task", Library::Task))
         .limits(Limits {
             memory: Some(100_000),
             ..Limits::default()
@@ -508,10 +571,10 @@ fn freed_strings_stop_counting_against_memory() {
 
 #[test]
 fn shared_strings_count_only_while_reachable_from_the_fiber() {
-    let program = torva::compile(
+    let program = compile_host(
         r#"
-        from host import cached(index: int) -> str
-        from torva import task
+        from host import cached
+        from std import task
 
         fn greeting() -> str {
             return "Hello from the worker. This is a single shared constant string."
@@ -538,20 +601,26 @@ fn shared_strings_count_only_while_reachable_from_the_fiber() {
             return i
         }
         "#,
+        "cached",
+        sig([Type::Int], Type::Str),
     )
     .unwrap();
     let cache: Vec<Value> = (0..100).map(|i| Value::from(format!("{i:0128}"))).collect();
     let vm = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new().function("cached", sig([Type::Int], Type::Str), move |_, args| {
+                let [Value::Int(index)] = args else {
+                    unreachable!()
+                };
+                Ok(cache[*index as usize].clone())
+            }),
+        )
         .workers(1)
         .limits(Limits {
             memory: Some(4_096),
             ..Limits::default()
-        })
-        .function("cached", move |_, args| {
-            let [Value::Int(index)] = args else {
-                unreachable!()
-            };
-            Ok(cache[*index as usize].clone())
         })
         .build()
         .unwrap();
@@ -626,15 +695,22 @@ fn cores() {
 #[test]
 fn host_panics_and_silence() {
     let program = Module::from_text(
-        "(version 1) (import boom (params) (returns int))
-         (import silent (params) (returns int))
-         (func boom_once (params) (returns int) (registers 1) (call_host r0 boom r0 0) (ret r0))
-         (func wait (params) (returns int) (registers 1) (call_host r0 silent r0 0) (ret r0))",
+        "(version 3) (import host.boom (params) (returns int))
+         (import host.silent (params) (returns int))
+         (func boom_once (params) (returns int) (registers 1) (call_host r0 host.boom r0 0) (ret r0))
+         (func wait (params) (returns int) (registers 1) (call_host r0 host.silent r0 0) (ret r0))",
     )
     .unwrap();
     let vm = VirtualMachine::builder()
-        .function("boom", |_, _| panic!("kaboom"))
-        .function_async("silent", |_, reply| std::mem::forget(reply))
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new()
+                .function("boom", sig([], Type::Int), |_, _| panic!("kaboom"))
+                .function_async("silent", sig([], Type::Int), |_, reply| {
+                    std::mem::forget(reply)
+                }),
+        )
         .limits(Limits {
             host_time: Some(Duration::from_millis(50)),
             ..Limits::default()
@@ -649,32 +725,41 @@ fn host_panics_and_silence() {
         assert_eq!(error.value, Value::Error(ErrorKind::HostError));
         assert_eq!(
             error.message,
-            "boom_once instruction 0: boom ended without replying"
+            "boom_once instruction 0: host.boom ended without replying"
         );
     }
     let error = run(&vm, "wait", vec![]).unwrap_err();
     assert_eq!(error.value, Value::Error(ErrorKind::HostError));
     assert_eq!(
         error.message,
-        "wait instruction 0: silent did not reply within 50ms"
+        "wait instruction 0: host.silent did not reply within 50ms"
     );
 }
 
 #[test]
 fn host_times_per_function() {
     let program = Module::from_text(
-        "(version 1) (import slow (params) (returns int))
-         (import quick (params) (returns int))
-         (func call_slow (params) (returns int) (registers 1) (call_host r0 slow r0 0) (ret r0))
-         (func call_quick (params) (returns int) (registers 1) (call_host r0 quick r0 0) (ret r0))",
+        "(version 3) (import host.slow (params) (returns int))
+         (import host.quick (params) (returns int))
+         (func call_slow (params) (returns int) (registers 1) (call_host r0 host.slow r0 0) (ret r0))
+         (func call_quick (params) (returns int) (registers 1) (call_host r0 host.quick r0 0) (ret r0))",
     )
     .unwrap();
     let vm = VirtualMachine::builder()
-        .function_async("slow", |_, reply| std::mem::forget(reply))
-        .function_async("quick", |_, reply| std::mem::forget(reply))
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new()
+                .function_async("slow", sig([], Type::Int), |_, reply| {
+                    std::mem::forget(reply)
+                })
+                .function_async("quick", sig([], Type::Int), |_, reply| {
+                    std::mem::forget(reply)
+                }),
+        )
         .limits(Limits {
             host_time: Some(Duration::from_millis(300)),
-            host_times: [("quick".to_string(), Duration::from_millis(20))].into(),
+            host_times: [("host.quick".to_string(), Duration::from_millis(20))].into(),
             ..Limits::default()
         })
         .build()
@@ -683,14 +768,15 @@ fn host_times_per_function() {
     let message = |name| run(&vm, name, vec![]).unwrap_err().message;
     assert_eq!(
         message("call_quick"),
-        "call_quick instruction 0: quick did not reply within 20ms"
+        "call_quick instruction 0: host.quick did not reply within 20ms"
     );
     assert_eq!(
         message("call_slow"),
-        "call_slow instruction 0: slow did not reply within 300ms"
+        "call_slow instruction 0: host.slow did not reply within 300ms"
     );
 
     let unknown = VirtualMachine::builder()
+        .bind("std", HostModule::new().bind("task", Library::Task))
         .limits(Limits {
             host_times: [("nope".to_string(), Duration::from_secs(1))].into(),
             ..Limits::default()
@@ -710,7 +796,7 @@ fn host_times_per_function() {
 fn handler_loops_are_limited() {
     let program = || {
         Module::from_text(
-            "(version 1) (func retry (params) (returns int) (registers 1)
+            "(version 3) (func retry (params) (returns int) (registers 1)
                (label start)
                (call r0 retry r0 0)
                (label end)
@@ -735,15 +821,19 @@ fn handler_loops_are_limited() {
             "time",
         ),
     ] {
-        let vm = VirtualMachine::builder().limits(limits).build().unwrap();
+        let vm = VirtualMachine::builder()
+            .bind("std", HostModule::new().bind("task", Library::Task))
+            .limits(limits)
+            .build()
+            .unwrap();
         let vm = loaded(vm, program());
         exceeded(run(&vm, "retry", vec![]), limit);
     }
 }
 
 const HEAP: &str = r#"
-(version 1)
-(import big (params) (returns list[int]))
+(version 3)
+(import host.big (params) (returns list[int]))
 
 ; Leaves garbage near the memory limit, so storing the host's list collects.
 (func collect_on_import (params) (returns int) (registers 4)
@@ -753,7 +843,7 @@ const HEAP: &str = r#"
   (add_int_const r0 r0 1)
   (lt_int_const r2 r0 4000)
   (jump_if r2 top)
-  (call_host r1 big r0 0)
+  (call_host r1 host.big r0 0)
   (length r3 r1)
   (ret r3))
 
@@ -773,11 +863,15 @@ const HEAP: &str = r#"
 
 fn heap_vm() -> Loaded {
     let vm = VirtualMachine::builder()
-        .function("big", |_, _| {
-            Ok(Value::List(std::sync::Arc::new(
-                (0..1000).map(Value::Int).collect(),
-            )))
-        })
+        .bind("std", HostModule::new().bind("task", Library::Task))
+        .bind(
+            "host",
+            HostModule::new().function("big", sig([], Type::List(Box::new(Type::Int))), |_, _| {
+                Ok(Value::List(std::sync::Arc::new(
+                    (0..1000).map(Value::Int).collect(),
+                )))
+            }),
+        )
         .limits(Limits {
             memory: Some(200_000),
             ..Limits::default()

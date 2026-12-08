@@ -1,7 +1,7 @@
 // Sums the Collatz step counts of 1..n, halving the range into parallel
 // tasks down to `depth` levels (2^depth tasks).
 
-from torva import task
+import task
 
 fn steps(n: int) -> int {
     count = 0

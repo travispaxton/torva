@@ -24,7 +24,7 @@ def sub(a: int, b: int) -> int:
 BYTECODE = torva.compile(
     """
     from host import sub
-    from torva import task
+    import task
 
     fn add(a: int, b: int) -> int {
         return sub(a, b)
@@ -37,7 +37,7 @@ BYTECODE = torva.compile(
         return first.wait() + second.wait()
     }
     """,
-    host={"sub": sub},
+    bind={"host": {"sub": sub}, "task": torva.task},
     exports={"add": add, "both": both},
 ).to_bytes()
 
@@ -53,9 +53,13 @@ async def main() -> None:
     logging.basicConfig(level=logging.DEBUG, format="%(name)s: %(message)s")
     logger = logging.getLogger("torva")
 
-    # A VM gives the modules it runs the host's sub
+    # A VM binds what the modules it runs import: the host's sub, and Torva's
+    # task library
     vm = torva.VirtualMachine(
-        functions={"sub": sub}, logger=logger, trace=True, cores=4
+        bind={"host": {"sub": sub}, "task": torva.task},
+        logger=logger,
+        trace=True,
+        cores=4,
     )
 
     # Bind the module's add to a Python variable, typed by the add stub

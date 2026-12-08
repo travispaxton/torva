@@ -10,11 +10,12 @@ use std::time::{Duration, Instant};
 
 use crossbeam_deque::{Injector, Stealer, Worker};
 
+use crate::compiler::{Signature, TYPE_PARAM};
 use crate::fiber::{Context, Fiber, Finish, OnExit, Outcome, Task};
 use crate::heap::standalone_size;
 use crate::interp::{self, Exit};
 use crate::limits::{Budget, FuelMode, Limits, Wait};
-use crate::program::{Module, import_base};
+use crate::program::{Import, Library, Module, Type, import_base};
 use crate::value::{ErrorKind, Exception, TaskId, Value};
 
 /// Runs a host function. It must not block: it starts the call and returns,
@@ -68,8 +69,10 @@ pub struct Shared {
     pub logger: Option<Logger>,
     /// Budgets of runs that may have fibers waiting for a task slot.
     budgets: Mutex<Vec<Weak<Budget>>>,
-    /// Host functions, by name.
-    hosts: HashMap<String, Arc<Host>>,
+    /// Host functions, with their signatures, by name.
+    hosts: HashMap<String, (Signature, Arc<Host>)>,
+    /// The libraries modules may use, by the paths they're enabled at.
+    libraries: HashMap<String, Library>,
     limits: Limits,
     injector: Injector<Box<Fiber>>,
     stealers: Vec<Stealer<Box<Fiber>>>,
@@ -141,16 +144,26 @@ enum Alarm {
 impl Shared {
     /// Resolves `module`'s imports to this VM's host functions.
     pub fn load(&self, module: Module) -> Result<Arc<Loaded>, String> {
+        for (path, library) in &module.libraries {
+            if self.libraries.get(path) != Some(library) {
+                return Err(format!(
+                    "the program uses library {} at {path}, but it isn't enabled there",
+                    library.name()
+                ));
+            }
+        }
         let hosts = module
             .imports
             .iter()
             .map(|import| {
                 let name = import_base(&import.name);
-                self.hosts.get(name).cloned().ok_or_else(|| {
+                let (signature, host) = self.hosts.get(name).ok_or_else(|| {
                     format!("the program imports {name}, but no function was given for it")
-                })
+                })?;
+                imports_as(import, signature)?;
+                Ok(host.clone())
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, String>>()?;
         let host_times = module
             .imports
             .iter()
@@ -798,10 +811,51 @@ fn work(shared: &Arc<Shared>, local: &Worker<Box<Fiber>>) {
     }
 }
 
+/// Whether `import` imports a host function with `signature`: the types it
+/// was compiled with are the signature's, with the record a generic
+/// function's use names for its type parameter.
+fn imports_as(import: &Import, signature: &Signature) -> Result<(), String> {
+    let params = signature.params.iter().map(|(_, t)| t);
+    let fits = import.params.len() == signature.params.len()
+        && params.clone().zip(&import.params).all(|(h, i)| fits(h, i))
+        && fits(&signature.returns, &import.returns);
+    if fits {
+        return Ok(());
+    }
+    let shape = |params: Vec<&Type>, returns: &Type| {
+        let params: Vec<String> = params.iter().map(|t| t.to_string()).collect();
+        format!("({}) -> {returns}", params.join(", "))
+    };
+    let name = import_base(&import.name);
+    Err(format!(
+        "the program imports {name} as {}, but it is {}; compile it again",
+        shape(import.params.iter().collect(), &import.returns),
+        shape(params.collect(), &signature.returns),
+    ))
+}
+
+/// Whether a value of type `import`, as a module was compiled with it, is
+/// one of the host's type `host`. The host's records match by name; a
+/// generic function's type parameter matches any record.
+fn fits(host: &Type, import: &Type) -> bool {
+    match (host, import) {
+        (Type::Record(TYPE_PARAM, _), Type::Record(..)) => true,
+        (Type::Record(_, a), Type::Record(_, b)) => a == b,
+        (Type::List(a), Type::List(b))
+        | (Type::Task(a), Type::Task(b))
+        | (Type::Optional(a), Type::Optional(b)) => fits(a, b),
+        (Type::Map(k, v), Type::Map(k2, v2)) => fits(k, k2) && fits(v, v2),
+        (a, b) => a == b,
+    }
+}
+
 /// Starts one worker thread per core the VM may use, plus a timer thread
-/// when there are time limits. `hosts` are the host functions, by name.
+/// when there are time limits. `hosts` are the host functions, with their
+/// signatures, by name.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
-    hosts: HashMap<String, Host>,
+    hosts: HashMap<String, (Signature, Host)>,
+    libraries: HashMap<String, Library>,
     limits: Limits,
     fuel_mode: FuelMode,
     workers: usize,
@@ -818,8 +872,9 @@ pub fn start(
         budgets: Mutex::default(),
         hosts: hosts
             .into_iter()
-            .map(|(name, host)| (name, Arc::new(host)))
+            .map(|(name, (signature, host))| (name, (signature, Arc::new(host))))
             .collect(),
+        libraries,
         limits,
         injector: Injector::new(),
         stealers: locals.iter().map(Worker::stealer).collect(),

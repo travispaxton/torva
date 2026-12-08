@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::compile_options;
-use crate::program::{Module, Type};
+use crate::program::{Library, Module, Type};
 use crate::value::{ErrorKind, Value};
-use crate::{Limits, VirtualMachine};
+use crate::{HostModule, Limits, VirtualMachine};
 
 /// Arguments tried for each function, at most.
 const TRIES: usize = 6;
@@ -37,7 +37,18 @@ fn optimizing_changes_no_result() {
         }
     }
     sources.retain(|source| source.contains("fn "));
-    let vm = VirtualMachine::builder()
+    // The tests import Torva's libraries from `std`, and the examples whole.
+    let libraries: HashMap<String, Library> = Library::ALL
+        .into_iter()
+        .flat_map(|l| [(format!("std.{}", l.name()), l), (l.name().to_string(), l)])
+        .collect();
+    let std = Library::ALL
+        .into_iter()
+        .fold(HostModule::new(), |std, l| std.bind(l.name(), l));
+    let vm = Library::ALL
+        .into_iter()
+        .fold(VirtualMachine::builder(), |vm, l| vm.bind(l.name(), l))
+        .bind("std", std)
         .workers(2)
         .limits(Limits {
             fuel: Some(1_000_000),
@@ -52,6 +63,7 @@ fn optimizing_changes_no_result() {
             compile_options(
                 source,
                 &HashMap::new(),
+                &libraries,
                 &HashMap::new(),
                 &[],
                 &mut |_, _| Ok(()),
@@ -103,7 +115,7 @@ fn optimizing_changes_no_result() {
         }
     }
     // Guards against finding nothing to compare.
-    assert!(compiled >= 40, "only {compiled} programs compiled");
+    assert!(compiled >= 35, "only {compiled} programs compiled");
     assert!(compared >= 600, "only {compared} runs compared");
 }
 

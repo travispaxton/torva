@@ -1,5 +1,6 @@
-//! Generates programs, mostly ill-typed, and runs each one the verifier
-//! accepts under tight limits. The VM must never report an InternalError: that
+//! Generates programs, mostly ill-typed, with a host function whose import
+//! may not match the one the VM binds, and runs each one the VM loads under
+//! tight limits. The VM must never report an InternalError: that
 //! means a panic, or (with the `checked` feature) a typed instruction meeting
 //! a type the verifier said it could not.
 
@@ -10,7 +11,10 @@ use std::time::Duration;
 
 use arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use torva::{ErrorKind, Limits, Module, Value, VirtualMachine};
+use torva::{
+    ErrorKind, HostModule, Library, Limits, Module, Signature as HostSignature, Type, Value,
+    VirtualMachine,
+};
 
 const TYPES: &[&str] = &[
     "int", "float", "bool", "str", "any", "error", "nil", "int?", "str?",
@@ -96,7 +100,13 @@ struct Signature {
     registers: u16,
 }
 
-fn program(u: &mut Unstructured) -> Result<(String, Vec<Signature>)> {
+/// The host function `host.echo`: its parameter and return types.
+struct Echo {
+    param: &'static str,
+    returns: &'static str,
+}
+
+fn program(u: &mut Unstructured) -> Result<(String, Vec<Signature>, Echo)> {
     let signatures: Vec<Signature> = (0..u.int_in_range(1..=3)?)
         .map(|_| {
             let params: Vec<_> = (0..u.int_in_range(0..=2)?)
@@ -109,7 +119,14 @@ fn program(u: &mut Unstructured) -> Result<(String, Vec<Signature>)> {
             })
         })
         .collect::<Result<_>>()?;
-    let mut text = String::from("(version 1)\n");
+    let echo = Echo {
+        param: u.choose(TYPES)?,
+        returns: u.choose(TYPES)?,
+    };
+    let mut text = format!(
+        "(version 3)\n(library task task)\n(import host.echo (params {}) (returns {}))\n",
+        echo.param, echo.returns
+    );
     for (f, sig) in signatures.iter().enumerate() {
         let regs = sig.registers;
         let reg = |u: &mut Unstructured| -> Result<String> {
@@ -127,6 +144,10 @@ fn program(u: &mut Unstructured) -> Result<(String, Vec<Signature>)> {
         );
         for pc in 0..length {
             let _ = write!(text, "\n  (label L{pc})");
+            if u.ratio(1, 16)? {
+                let _ = write!(text, "\n  (call_host {} host.echo {} 1)", reg(u)?, reg(u)?);
+                continue;
+            }
             if u.ratio(1, 8)? {
                 // A call or task, with a register window that fits.
                 let callee = u.int_in_range(0..=signatures.len() - 1)?;
@@ -160,7 +181,36 @@ fn program(u: &mut Unstructured) -> Result<(String, Vec<Signature>)> {
         }
         text.push_str(")\n");
     }
-    Ok((text, signatures))
+    Ok((text, signatures, echo))
+}
+
+fn host_type(t: &str) -> Type {
+    match t.strip_suffix('?') {
+        Some(inner) => Type::Optional(Box::new(host_type(inner))),
+        None => match t {
+            "int" => Type::Int,
+            "float" => Type::Float,
+            "bool" => Type::Bool,
+            "str" => Type::Str,
+            "any" => Type::Any,
+            "error" => Type::Error,
+            _ => Type::Nil,
+        },
+    }
+}
+
+/// A value the host function answers with: of `t`, or, to test the VM's
+/// check of host results, of another type.
+fn answer(t: &str) -> Value {
+    match t {
+        "int" => Value::Int(1),
+        "float" => Value::Float(0.5),
+        "bool" => Value::Bool(true),
+        "str" => Value::from("ab"),
+        "error" => Value::Error(ErrorKind::ValueError),
+        "any" => Value::Int(2),
+        _ => Value::Nil,
+    }
 }
 
 fn argument(u: &mut Unstructured, t: &str) -> Result<Value> {
@@ -176,19 +226,35 @@ fn argument(u: &mut Unstructured, t: &str) -> Result<Value> {
     })
 }
 
-fuzz_target!(|data: &[u8]| {
+/// Generates a program from `data` and runs each of its functions the VM
+/// will start: how many it started.
+fn exercise(data: &[u8]) -> usize {
     let mut u = Unstructured::new(data);
-    let Ok((text, signatures)) = program(&mut u) else {
-        return;
+    let Ok((text, signatures, echo)) = program(&mut u) else {
+        return 0;
+    };
+    // Usually the types the program imports, so it loads; else any.
+    let Ok((param, returns, answers)) = (|| -> Result<_> {
+        let same = u.ratio(3, 4)?;
+        let param = if same { echo.param } else { u.choose(TYPES)? };
+        let returns = if same { echo.returns } else { u.choose(TYPES)? };
+        Ok((param, returns, *u.choose(TYPES)?))
+    })() else {
+        return 0;
     };
     // TORVA_FUZZ_PRINT=1 shows the generated program, to reproduce a finding.
     if std::env::var_os("TORVA_FUZZ_PRINT").is_some() {
         eprintln!("{text}");
     }
     let Ok(module) = Module::from_text(&text) else {
-        return;
+        return 0;
     };
+    let signature = HostSignature::new([("x", host_type(param))], host_type(returns));
+    let answer = answer(answers);
+    let host = HostModule::new().function("echo", signature, move |_, _| Ok(answer.clone()));
     let vm = VirtualMachine::builder()
+        .bind("host", host)
+        .bind("task", Library::Task)
         .workers(2)
         .limits(Limits {
             fuel: Some(20_000),
@@ -199,6 +265,7 @@ fuzz_target!(|data: &[u8]| {
         })
         .build()
         .expect("a VM with valid limits and workers builds");
+    let mut started = 0;
     for (f, sig) in signatures.iter().enumerate() {
         let Ok(args) = sig
             .params
@@ -206,12 +273,13 @@ fuzz_target!(|data: &[u8]| {
             .map(|t| argument(&mut u, t))
             .collect::<Result<Vec<_>>>()
         else {
-            return;
+            break;
         };
         // Arguments of type any or error get nil, which `run` may reject.
         let Ok(call) = vm.run(&module, &format!("f{f}"), args) else {
             continue;
         };
+        started += 1;
         if let Err(error) = call.wait() {
             assert_ne!(
                 error.value,
@@ -220,4 +288,22 @@ fuzz_target!(|data: &[u8]| {
             );
         }
     }
+    started
+}
+
+/// Bytes the generator makes a program from that the VM loads and starts.
+const SMOKE: &[u8] = &[0, 2];
+
+static SMOKE_CHECK: std::sync::Once = std::sync::Once::new();
+
+fuzz_target!(|data: &[u8]| {
+    // If the generator's modules stop loading, as when the module format
+    // changes, every input would end at the load: fail at once instead.
+    SMOKE_CHECK.call_once(|| {
+        assert!(
+            exercise(SMOKE) > 0,
+            "the generator's smoke program doesn't reach the VM"
+        );
+    });
+    exercise(data);
 });

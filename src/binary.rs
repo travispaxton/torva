@@ -3,6 +3,8 @@
 //!
 //! ```text
 //! magic "TVM\0", format version
+//! library count, then per library: path length, path bytes, name length,
+//!               name bytes
 //! string count, then per string: byte length, UTF-8 bytes
 //! record count, then each record's name (length, bytes), then per record:
 //!               1 if the host declared it or else 0, field count, and per
@@ -11,9 +13,7 @@
 //! import count, then per import: name length, name bytes, param count,
 //!               param types, return type
 //! function count
-//! per function: name length, name bytes, shown name length and bytes (from
-//!               format 2; length 0 if it has none), param count, param
-//!               types, default
+//! per function: name length, name bytes, param count, param types, default
 //!               count, defaults (each a tag: 0 nil, 1 false, 2 true, 3 int
 //!               then the int, 4 float then the float, 5 string then its
 //!               length and bytes, 6 empty list, 7 empty map), return type,
@@ -26,7 +26,8 @@
 use std::sync::Arc;
 
 use crate::program::{
-    Arg, FORMAT, Function, Handler, Import, Kind, Line, Module, Op, RecordDef, Type, check_format,
+    Arg, FORMAT, Function, Handler, Import, Kind, Library, Line, Module, Op, RecordDef, Type,
+    check_format,
 };
 use crate::value::{ErrorKind, Value};
 
@@ -35,6 +36,13 @@ pub const MAGIC: &[u8; 4] = b"TVM\0";
 pub fn encode(program: &Module) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     uint(&mut out, FORMAT);
+    uint(&mut out, program.libraries.len() as u64);
+    for (path, library) in &program.libraries {
+        for text in [path.as_str(), library.name()] {
+            uint(&mut out, text.len() as u64);
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
     uint(&mut out, program.strings.len() as u64);
     for s in &program.strings {
         uint(&mut out, s.len() as u64);
@@ -72,9 +80,6 @@ pub fn encode(program: &Module) -> Vec<u8> {
     for function in &program.functions {
         uint(&mut out, function.name.len() as u64);
         out.extend_from_slice(function.name.as_bytes());
-        let shown = function.shown.as_deref().unwrap_or("");
-        uint(&mut out, shown.len() as u64);
-        out.extend_from_slice(shown.as_bytes());
         uint(&mut out, function.params.len() as u64);
         for param in &function.params {
             write_type(&mut out, param);
@@ -202,8 +207,14 @@ fn decode_program(r: &mut Reader) -> Result<Module, String> {
         b"TRVB" => return Err("a module from before format versions; compile it again".into()),
         _ => return Err("not a torva binary program".into()),
     }
-    let format = r.uint()?;
-    check_format(format)?;
+    check_format(r.uint()?)?;
+    let mut libraries = Vec::new();
+    for _ in 0..r.uint()? {
+        let path = r.text()?;
+        let name = r.text()?;
+        let library = Library::from_name(&name).ok_or_else(|| format!("no library {name}"))?;
+        libraries.push((path, library));
+    }
     let mut strings = Vec::new();
     for _ in 0..r.uint()? {
         strings.push(Arc::new(r.text()?));
@@ -249,10 +260,6 @@ fn decode_program(r: &mut Reader) -> Result<Module, String> {
     let mut functions = Vec::new();
     for _ in 0..r.uint()? {
         let name = r.text()?;
-        let shown = match format {
-            1 => None,
-            _ => Some(r.text()?).filter(|s| !s.is_empty()),
-        };
         let mut params = Vec::new();
         for _ in 0..r.uint()? {
             params.push(r.type_(&names)?);
@@ -328,13 +335,12 @@ fn decode_program(r: &mut Reader) -> Result<Module, String> {
             code,
             handlers,
             lines,
-            shown,
         });
     }
     if r.pos != r.bytes.len() {
         return Err("trailing bytes".into());
     }
-    Module::new(records, types, imports, functions, strings)
+    Module::new(libraries, records, types, imports, functions, strings)
 }
 
 struct Reader<'a> {

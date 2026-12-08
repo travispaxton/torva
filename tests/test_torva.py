@@ -8,8 +8,16 @@ import pytest
 
 import torva
 
+# Torva's libraries, bound under std, where the tests import them from, and
+# task, where the examples do.
+STD = {
+    "std": {"task": torva.task, "log": torva.log, "math": torva.math},
+    "task": torva.task,
+}
+
 PROGRAM = r"""
-(version 1)
+(version 3)
+(library std.task task)
 ; count(n): loops n times, returns n
 (func count (params int) (returns int) (registers 4)
   (load_int r1 0)
@@ -108,7 +116,7 @@ def run(
     workers: int | None = None,
 ) -> object:
     async def main() -> object:
-        vm = torva.VirtualMachine(workers=workers)
+        vm = torva.VirtualMachine(workers=workers, bind=STD)
         return await vm.run(load(program), function, *args)
 
     return asyncio.run(main())
@@ -120,7 +128,7 @@ def test_loop() -> None:
 
 def test_function() -> None:
     async def main() -> "list[torva.Value]":
-        vm = torva.VirtualMachine()
+        vm = torva.VirtualMachine(bind=STD)
         count = vm.function(load(PROGRAM), "count")
         assert count.name == "count" and repr(count) == "<torva function count>"
         with pytest.raises(ValueError, match="no function nope"):
@@ -133,14 +141,14 @@ def test_function() -> None:
 def test_fuel_mode() -> None:
     async def main() -> None:
         module = load(PROGRAM)
-        vm = torva.VirtualMachine(workers=1, fuel=3, fuel_mode="control_flow")
+        vm = torva.VirtualMachine(workers=1, fuel=3, fuel_mode="control_flow", bind=STD)
         count = vm.function(module, "count")
         assert await count(2) == 2
         with pytest.raises(torva.LimitExceeded, match="fuel limit exceeded"):
             await count(3)
         assert await count(2) == 2
 
-        default = torva.VirtualMachine(workers=1, fuel=3)
+        default = torva.VirtualMachine(workers=1, fuel=3, bind=STD)
         with pytest.raises(torva.LimitExceeded, match="fuel limit exceeded"):
             await default.run(module, "count", 2)
 
@@ -160,7 +168,7 @@ def test_trace() -> None:
     program = torva.compile("fn add(a: int, b: int) -> int { return a + b }")
 
     async def main() -> object:
-        vm = torva.VirtualMachine(logger=logger, trace=True)
+        vm = torva.VirtualMachine(logger=logger, trace=True, bind=STD)
         result = await vm.function(program, "add")(2, 3)
         # Lines are logged on their own thread, which may lag the result.
         for _ in range(100):
@@ -188,7 +196,7 @@ def test_log() -> None:
     logger.addHandler(Collect())
     program = torva.compile(
         """
-from torva import log
+from std import log
 
 fn greet(name: str) -> str {
     log.debug("about to greet")
@@ -200,11 +208,12 @@ fn greet(name: str) -> str {
     log.info(nil)
     return "hi " + name
 }
-"""
+""",
+        bind=STD,
     )
 
     async def main(logger: logging.Logger | None) -> object:
-        vm = torva.VirtualMachine(logger=logger)
+        vm = torva.VirtualMachine(logger=logger, bind=STD)
         result = await vm.run(program, "greet", "ann")
         # Lines are logged on their own thread, which may lag the result.
         for _ in range(100):
@@ -229,18 +238,18 @@ fn greet(name: str) -> str {
     assert asyncio.run(main(None)) == "hi ann"
     assert len(records) == 7
     with pytest.raises(ValueError, match="trace needs a logger"):
-        torva.VirtualMachine(trace=True)
+        torva.VirtualMachine(trace=True, bind=STD)
 
 
 @pytest.mark.parametrize(
     ("source", "message"),
     [
         (
-            'from torva import log\nfn f() { log.fatal("x") }',
+            'from std import log\nfn f() { log.fatal("x") }',
             "line 2: log has no function fatal",
         ),
         (
-            'from torva import log\nfn f() { log.info("a", "b") }',
+            'from std import log\nfn f() { log.info("a", "b") }',
             "line 2: log.info takes 1 arguments, got 2",
         ),
         ('fn f() { log.info("x") }', "line 1: undefined variable log"),
@@ -248,7 +257,7 @@ fn greet(name: str) -> str {
 )
 def test_log_errors(source: str, message: str) -> None:
     with pytest.raises(torva.CompileError, match=re.escape(message)):
-        torva.compile(source)
+        torva.compile(source, bind=STD)
 
 
 def test_host_functions_run_in_the_callers_contextvars() -> None:
@@ -266,14 +275,14 @@ def test_host_functions_run_in_the_callers_contextvars() -> None:
     program = torva.compile(
         """
 from host import whoami, whoami_async
-from torva import task
+from std import task
 
 fn both() -> str {
     t = task.start(whoami)
     return whoami() + " " + whoami_async() + " " + t.wait()
 }
 """,
-        host={"whoami": whoami, "whoami_async": whoami_async},
+        bind={**STD, "host": {"whoami": whoami, "whoami_async": whoami_async}},
     )
 
     async def as_user(vm: torva.VirtualMachine, name: str) -> object:
@@ -281,7 +290,9 @@ fn both() -> str {
         return await vm.run(program, "both")
 
     async def main() -> list[object]:
-        vm = torva.VirtualMachine(2, {"whoami": whoami, "whoami_async": whoami_async})
+        vm = torva.VirtualMachine(
+            2, {**STD, "host": {"whoami": whoami, "whoami_async": whoami_async}}
+        )
         # Each run, and the tasks it starts, sees the context it was called in.
         return await asyncio.gather(
             *(as_user(vm, name) for name in ["ann", "bob", "cy"])
@@ -292,7 +303,7 @@ fn both() -> str {
 
 def test_tasks() -> None:
     async def main() -> "list[torva.Value]":
-        vm = torva.VirtualMachine()
+        vm = torva.VirtualMachine(bind=STD)
         program = load(PROGRAM)
         return await asyncio.gather(*(vm.run(program, "pair", n) for n in range(1000)))
 
@@ -335,13 +346,13 @@ def test_strings_and_floats() -> None:
 
 
 def test_text_format_strings() -> None:
-    source = r"""(version 1) (func f (params) (returns str) (registers 1) (load_string r0 "a \"b\" \\ \n\t\u{7}é") (ret r0))"""
+    source = r"""(version 3) (func f (params) (returns str) (registers 1) (load_string r0 "a \"b\" \\ \n\t\u{7}é") (ret r0))"""
     assert run(source, "f") == 'a "b" \\ \n\t\x07é'
     text = torva.Module.from_bytes(load(source).to_bytes()).to_text()
     assert r'"a \"b\" \\ \n\t\u{7}é"' in text
     with pytest.raises(ValueError, match="line 1: unterminated string"):
         torva.Module.from_text(
-            '(version 1) (func f (params) (returns str) (registers 1) (load_string r0 "oops))'
+            '(version 3) (func f (params) (returns str) (registers 1) (load_string r0 "oops))'
         )
 
 
@@ -356,43 +367,43 @@ def test_host_arguments() -> None:
     ("source", "error"),
     [
         (
-            "(version 1) (func f (params any) (returns int) (registers 2) (add_int r1 r0 r0) (ret r1))",
+            "(version 3) (func f (params any) (returns int) (registers 2) (add_int r1 r0 r0) (ret r1))",
             r"f: instruction 0 \(add_int\): r0 is any, not int",
         ),
         (
-            '(version 1) (func f (params) (returns int) (registers 1) (load_string r0 "a") (ret r0))',
+            '(version 3) (func f (params) (returns int) (registers 1) (load_string r0 "a") (ret r0))',
             r"f: instruction 1 \(ret\): returns str, not int",
         ),
         (
             # r1 is nil on one path into `join` and int on the other.
             (
-                "(version 1) (func f (params bool) (returns int) (registers 2)"
+                "(version 3) (func f (params bool) (returns int) (registers 2)"
                 " (jump_unless r0 join) (load_int r1 1) (label join) (add_int r1 r1 r1) (ret r1))"
             ),
             r"f: instruction 2 \(add_int\): r1 is int\?, not int",
         ),
         (
-            "(version 1) (func f (params) (returns nil) (registers 1) (load_int r0 1) (throw r0))",
+            "(version 3) (func f (params) (returns nil) (registers 1) (load_int r0 1) (throw r0))",
             r"f: instruction 1 \(throw\): r0 is int, not error",
         ),
         (
             (
-                "(version 1) (func g (params int) (returns int) (registers 1) (ret r0))"
+                "(version 3) (func g (params int) (returns int) (registers 1) (ret r0))"
                 " (func f (params) (returns int) (registers 1)"
                 " (load_float r0 1.0) (call r0 g r0 1) (ret r0))"
             ),
             r"f: instruction 1 \(call\): argument 0 of g is float, not int",
         ),
         (
-            "(version 1) (func f (params number) (returns nil) (registers 1))",
+            "(version 3) (func f (params number) (returns nil) (registers 1))",
             "unknown type number",
         ),
         (
-            "(version 1) (func f (params int) (returns int) (registers 1) (div_int_const r0 r0 0) (ret r0))",
+            "(version 3) (func f (params int) (returns int) (registers 1) (div_int_const r0 r0 0) (ret r0))",
             r"f: instruction 0 \(div_int_const\): divides by the constant 0",
         ),
         (
-            "(version 1) (func f (params float) (returns int) (registers 1) (add_int_const r0 r0 1) (ret r0))",
+            "(version 3) (func f (params float) (returns int) (registers 1) (add_int_const r0 r0 1) (ret r0))",
             r"f: instruction 0 \(add_int_const\): r0 is float, not int",
         ),
     ],
@@ -417,34 +428,29 @@ def test_invalid_program() -> None:
         ValueError, match=r"f: instruction 0 \(ret\): register r9 out of range"
     ):
         torva.Module.from_text(
-            "(version 1) (func f (params) (returns any) (registers 1) (ret r9))"
+            "(version 3) (func f (params) (returns any) (registers 1) (ret r9))"
         )
 
 
 def test_text_errors() -> None:
     with pytest.raises(ValueError, match="line 2: unknown label nowhere"):
         torva.Module.from_text(
-            "(version 1) (func f (params) (returns any) (registers 1)\n (jump nowhere))"
+            "(version 3) (func f (params) (returns any) (registers 1)\n (jump nowhere))"
         )
     with pytest.raises(ValueError, match="line 1: unclosed"):
-        torva.Module.from_text("(version 1) (func f (params)")
+        torva.Module.from_text("(version 3) (func f (params)")
 
 
 def test_format_versions() -> None:
     func = "(func f (params) (returns nil) (registers 1) (ret r0))"
     with pytest.raises(ValueError, match=r"line 1: expected \(version N\) first"):
         torva.Module.from_text(func)
-    with pytest.raises(ValueError, match="line 1: module format 3 is not one"):
-        torva.Module.from_text(f"(version 3) {func}")
-    binary = torva.Module.from_text(f"(version 1) {func}").to_bytes()
-    assert binary.startswith(b"TVM\x00\x02")
-    with pytest.raises(ValueError, match="module format 3 is not one"):
-        torva.Module.from_bytes(b"TVM\x00\x03" + binary[5:])
-    # Format 1 had no shown names: a function's comes right after its name.
-    name = binary.index(b"\x01f") + 2
-    assert binary[name] == 0
-    old = b"TVM\x00\x01" + binary[5:name] + binary[name + 1 :]
-    assert torva.Module.from_bytes(old).to_bytes() == binary
+    with pytest.raises(ValueError, match="line 1: module format 2 is not the one"):
+        torva.Module.from_text(f"(version 2) {func}")
+    binary = torva.Module.from_text(f"(version 3) {func}").to_bytes()
+    assert binary.startswith(b"TVM\x00\x03")
+    with pytest.raises(ValueError, match="module format 4 is not the one"):
+        torva.Module.from_bytes(b"TVM\x00\x04" + binary[5:])
     with pytest.raises(ValueError, match="from before format versions"):
         torva.Module.from_bytes(b"TRVB" + binary[5:])
 
@@ -468,7 +474,7 @@ def test_binary_errors() -> None:
 
 def test_event_loop_runs_while_vm_works() -> None:
     async def main() -> tuple[int, object]:
-        future = torva.VirtualMachine().run(load(PROGRAM), "count", 20_000_000)
+        future = torva.VirtualMachine(bind=STD).run(load(PROGRAM), "count", 20_000_000)
         ticks = 0
         while not future.done():
             await asyncio.sleep(0)
@@ -487,7 +493,7 @@ def test_fibers_run_in_parallel() -> None:
     fibers = 4
 
     async def timed(count: int) -> float:
-        vm = torva.VirtualMachine(workers=fibers)
+        vm = torva.VirtualMachine(workers=fibers, bind=STD)
         program = load(PROGRAM)
         start = time.perf_counter()
         await asyncio.gather(*(vm.run(program, "count", n) for _ in range(count)))
@@ -499,7 +505,7 @@ def test_fibers_run_in_parallel() -> None:
 
 
 HEAP = """
-(version 1)
+(version 3)
 (record Point (x float) (y float))
 
 (func total (params list[int]) (returns int) (registers 5)
@@ -554,11 +560,11 @@ def test_one_vm_runs_many_modules() -> None:
     first = torva.compile("fn main(n: int) -> int { return n + 1 }")
     second = torva.compile(
         "from host import scale\nfn main(n: int) -> int { return scale(n) }",
-        {"scale": scale},
+        {"host": {"scale": scale}},
     )
 
     async def main() -> "list[torva.Value]":
-        vm = torva.VirtualMachine(functions={"scale": scale})
+        vm = torva.VirtualMachine(bind={**STD, "host": {"scale": scale}})
         both = vm.function(second, "main")
         return await asyncio.gather(
             *(vm.run(first, "main", n) for n in range(3)), *(both(n) for n in range(3))
@@ -605,7 +611,7 @@ def test_memory_failure_wakes_fiber_parked_on_host() -> None:
         host = {"park": park, "gate": gate}
         source = """
 from host import park, gate
-from torva import task
+from std import task
 fn grow() {
     gate()
     xs: list[int] = []
@@ -616,8 +622,8 @@ fn main() {
     park()
 }
 """
-        program = torva.compile(source, host=host)
-        vm = torva.VirtualMachine(2, host, memory=30_000)
+        program = torva.compile(source, bind={**STD, "host": host})
+        vm = torva.VirtualMachine(2, {**STD, "host": host}, memory=30_000)
         with pytest.raises(torva.LimitExceeded, match="memory limit exceeded"):
             await asyncio.wait_for(vm.run(program, "main"), timeout=2)
 

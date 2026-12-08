@@ -77,10 +77,13 @@ fn host_names(tokens: &[Token]) -> HashMap<String, String> {
         if token.kind != Kind::Keyword || token.text != "from" || !token.starts_line {
             continue;
         }
-        let Some(library) = tokens.get(i + 1).filter(|t| t.kind == Kind::Name) else {
-            continue;
-        };
-        if library.text == "torva" {
+        // The namespace's path, `acme.db`: what's before `import`.
+        let library: String = tokens[i + 1..]
+            .iter()
+            .take_while(|t| t.kind == Kind::Name || t.text == ".")
+            .map(|t| t.text.as_str())
+            .collect();
+        if library.is_empty() {
             continue;
         }
         let mut depth = 0;
@@ -100,11 +103,7 @@ fn host_names(tokens: &[Token]) -> HashMap<String, String> {
             }
             match previous.text.as_str() {
                 "import" | "," => {
-                    let host = if library.text == "host" {
-                        token.text.clone()
-                    } else {
-                        format!("{}.{}", library.text, token.text)
-                    };
+                    let host = format!("{library}.{}", token.text);
                     names.insert(token.text.clone(), host);
                     name = Some(&token.text);
                 }

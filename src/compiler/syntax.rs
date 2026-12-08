@@ -657,18 +657,19 @@ pub struct Imported {
     pub name: String,
     /// Where its name is.
     pub span: Span,
-    /// The declared signature, if any: `from host import f(x: int) -> int`.
-    pub signature: Option<(Vec<Param>, Type)>,
     /// The name the program knows it by, and where that is: `find` for
     /// `from search import query as find`, or else its name.
     pub local: String,
     pub local_span: Span,
 }
 
+/// `from LIBRARY import NAMES`, or for `import LIBRARY.NAME`, which imports
+/// what's at a path whole, `whole` and the one name.
 pub struct Import {
     pub library: String,
     pub names: Vec<Imported>,
     pub line: usize,
+    pub whole: bool,
 }
 
 pub struct RecordDecl {
@@ -904,7 +905,7 @@ impl Parser {
                 return;
             }
             let starts_item = token.kind == Kind::Keyword
-                && matches!(token.text.as_str(), "fn" | "record" | "from");
+                && matches!(token.text.as_str(), "fn" | "record" | "from" | "import");
             if depth == 0 && token.starts_line && starts_item {
                 return;
             }
@@ -1000,6 +1001,8 @@ impl Parser {
             let checkpoint = self.checkpoint();
             let parsed = if self.at("from") {
                 self.import().map(|i| source.imports.push(i))
+            } else if self.at("import") {
+                self.whole_import().map(|i| source.imports.push(i))
             } else if self.peek(0).text == RECORD {
                 // Mid-edit, `record` with no name yet is a record too.
                 self.record().map(|r| source.records.push(r))
@@ -1092,7 +1095,7 @@ impl Parser {
 
     /// `from LIBRARY import ITEM, ITEM...`, where a host function's item may
     /// declare its signature and rename it:
-    /// `NAME(PARAM: TYPE, ...) [-> TYPE] [as LOCAL]`.
+    /// `from PATH import NAME [as LOCAL], ...`.
     fn import(&mut self) -> Result<Import> {
         let checkpoint = self.checkpoint();
         let line = self.expect("from")?.line;
@@ -1114,6 +1117,42 @@ impl Parser {
             library,
             names,
             line,
+            whole: false,
+        })
+    }
+
+    /// `import PATH [as LOCAL]`: what's at the path, whole, by its last name
+    /// or LOCAL.
+    fn whole_import(&mut self) -> Result<Import> {
+        let checkpoint = self.checkpoint();
+        let line = self.expect("import")?.line;
+        let item = self.checkpoint();
+        let mut path = vec![self.name()?];
+        while self.at(".") && !self.peek(0).starts_line {
+            self.advance();
+            path.push(self.name()?);
+        }
+        let last = path.pop().expect("a path has a name");
+        let library: Vec<String> = path.into_iter().map(|t| t.text).collect();
+        let (mut local, mut local_span) = (last.text.clone(), last.span());
+        if self.at("as") {
+            self.advance();
+            let alias = self.name()?;
+            local_span = alias.span();
+            local = alias.text;
+        }
+        self.wrap(item, SyntaxKind::ImportItem);
+        self.wrap(checkpoint, SyntaxKind::Import);
+        Ok(Import {
+            library: library.join("."),
+            names: vec![Imported {
+                span: last.span(),
+                name: last.text,
+                local,
+                local_span,
+            }],
+            line,
+            whole: true,
         })
     }
 
@@ -1122,15 +1161,10 @@ impl Parser {
         let name = self.name()?;
         let span = name.span();
         let name = name.text;
-        let mut signature = None;
+        // The host gives what it binds its signature; a program can't.
         if self.at("(") {
-            let params = self.listed(SyntaxKind::ParamList, Parser::param)?;
-            let mut ret = Type::Nil;
-            if self.at("->") {
-                self.advance();
-                ret = self.ty()?;
-            }
-            signature = Some((params, ret));
+            let message = format!("{name} must be imported without a signature: the host gives it");
+            return Err(error(self.peek(0).span(), message));
         }
         let (mut local, mut local_span) = (name.clone(), span);
         if self.at("as") {
@@ -1143,7 +1177,6 @@ impl Parser {
         Ok(Imported {
             name,
             span,
-            signature,
             local,
             local_span,
         })

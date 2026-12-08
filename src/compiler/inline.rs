@@ -24,6 +24,7 @@ pub(crate) fn inline(module: Module) -> Result<Module, String> {
         .map(|f| inline_calls(f, &module.functions, &small))
         .collect();
     Module::new(
+        module.libraries.clone(),
         module.records.clone(),
         module.types.clone(),
         module.imports.clone(),

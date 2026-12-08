@@ -23,12 +23,12 @@ which the program cannot catch; other calls on the same VM are unaffected.
 
 ```python
 vm = torva.VirtualMachine(
-    functions=...,
+    bind=...,
     fuel=10_000_000,
     time=2.0,
     memory=64 << 20,
     cores=2,
-    host_times={"fetch_price": 1.0},
+    host_times={"host.fetch_price": 1.0},
 )
 ```
 

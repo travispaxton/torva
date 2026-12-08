@@ -5,10 +5,10 @@
 //! # Ok::<(), torva::CompileError>(())
 //! ```
 //!
-//! `from host import NAME(PARAM: TYPE, ...) -> TYPE` declares a function the
-//! host provides. A host can instead pass its signature to `compile_with`, as
-//! the Python bindings do from a Python function's annotations; a signature in
-//! the source must then agree with it. `compile_with` also takes the functions
+//! `from host import NAME` imports a function the host binds at `host`. The
+//! host gives its signature in the `HostModule` passed to `compile_with`, as
+//! the Python bindings do from a Python function's annotations; the source
+//! can't declare one. `compile_with` also takes the functions
 //! the host requires the program to define, with their signatures, and
 //! records the host declares. A program uses the host's records like its own,
 //! without declaring them; in a signature, `Type::Record(i, _)` is the host's
@@ -36,8 +36,12 @@ pub use strings::{NamedArg, StringArg, Strings, string_args};
 pub use syntax::wanted_records;
 use syntax::{Expr, Function, Param, Parser, Span, lex, lexed};
 
-use crate::program::{FORMAT, Module, RecordDef, Type, check_host_name};
+use crate::program::{FORMAT, Library, Module, RecordDef, Type, check_host_name, check_libraries};
+
+/// The host's function signatures and the libraries it enables, by path.
+type Host<'a> = (&'a HashMap<String, Signature>, &'a HashMap<String, Library>);
 use crate::value::Value;
+use crate::vm::{HostModule, Interface};
 
 /// A compile error: its message, which starts with the line it was found
 /// on, as `line 3: ...`, and where in the source it is, if that's known.
@@ -146,6 +150,48 @@ pub struct Signature {
     /// parameter, a `map[str, any]`, receives: for Python's `**params`. Only
     /// a host function may, and the host must check them.
     pub named: bool,
+}
+
+impl Signature {
+    /// Takes `params`, by name and type, and returns `returns`:
+    /// `Signature::new([("n", Type::Int)], Type::Int)` is `(n: int) -> int`.
+    pub fn new<N: Into<String>>(
+        params: impl IntoIterator<Item = (N, Type)>,
+        returns: Type,
+    ) -> Signature {
+        Signature {
+            params: params.into_iter().map(|(n, t)| (n.into(), t)).collect(),
+            returns,
+            generic: false,
+            defaults: Vec::new(),
+            optional: false,
+            named: false,
+        }
+    }
+
+    /// Takes a record type each use names, `query[User](sql)`; see `generic`.
+    pub fn generic(mut self) -> Signature {
+        self.generic = true;
+        self
+    }
+
+    /// Takes named arguments past its parameters; see `named`.
+    pub fn named(mut self) -> Signature {
+        self.named = true;
+        self
+    }
+
+    /// An export the program may leave out; see `optional`.
+    pub fn optional(mut self) -> Signature {
+        self.optional = true;
+        self
+    }
+
+    /// Its parameters' defaults, in order; see `defaults`.
+    pub fn defaults(mut self, defaults: Vec<Option<Value>>) -> Signature {
+        self.defaults = defaults;
+        self
+    }
 }
 
 /// The expression a default stands for, in a call that leaves it out.
@@ -306,6 +352,7 @@ fn substitute(t: &Type, record: &Type) -> Type {
         Type::Record(TYPE_PARAM, _) => record.clone(),
         Type::List(item) => Type::List(Box::new(substitute(item, record))),
         Type::Task(result) => Type::Task(Box::new(substitute(result, record))),
+        Type::Optional(inner) => Type::Optional(Box::new(substitute(inner, record))),
         Type::Map(key, value) => Type::Map(
             Box::new(substitute(key, record)),
             Box::new(substitute(value, record)),
@@ -322,72 +369,96 @@ fn shape<'a>(params: impl Iterator<Item = &'a Type>, returns: &Type) -> String {
 
 /// Compiles `source` into a program.
 pub fn compile(source: &str) -> Result<Module> {
-    compile_with(source, &HashMap::new(), &HashMap::new(), &[])
+    compile_with(source, &HostModule::new(), &HashMap::new(), &[])
 }
 
-/// Like `compile`, with the signatures of the host's functions, by the
-/// host's names for them (`log`, or in a library, `db.query`), those of the
-/// functions the program must define (`exports`), and the records the host
-/// declares, which the signatures refer to by index.
+fn interface(bind: &HostModule) -> Result<Interface> {
+    bind.interface().map_err(CompileError::new)
+}
+
+/// Like `compile`, with what the VM will bind, `bind`, as
+/// `VirtualMachine::builder().bind_all(bind)` binds it: its functions'
+/// signatures and its libraries, by their paths, which the program may
+/// import (`from db import query`, `import std.task`). Also with the
+/// signatures of the functions the program must define (`exports`), and
+/// the records the host declares, which signatures refer to by index.
 pub fn compile_with(
     source: &str,
-    hosts: &HashMap<String, Signature>,
+    bind: &HostModule,
     exports: &HashMap<String, Signature>,
     records: &[RecordDef],
 ) -> Result<Module> {
-    compile_checked(source, hosts, exports, records, &mut |_, _| Ok(()))
+    compile_checked(source, bind, exports, records, &mut |_, _| Ok(()))
 }
 
 /// Like `compile_with`, calling `check` with each call to a host function,
 /// such as to check a query's literal SQL.
 pub fn compile_checked(
     source: &str,
-    hosts: &HashMap<String, Signature>,
+    bind: &HostModule,
     exports: &HashMap<String, Signature>,
     records: &[RecordDef],
     check: &mut Check,
 ) -> Result<Module> {
-    compile_options(source, hosts, exports, records, check, true)
+    let (hosts, libraries) = interface(bind)?;
+    compile_options(source, &hosts, &libraries, exports, records, check, true)
 }
 
 /// Like `compile_checked`, linking in the modules the program imports, whose
 /// sources `modules` gives by their paths: `from sales.pricing import
 /// discount` asks it for `sales.pricing`, and `sales.pricing.discount`, in
-/// case that's a module. It's never asked about a library the host or Torva
-/// provides, which come first. See `link`.
+/// case that's a module. It's never asked about a namespace `bind` binds
+/// anything under, which comes first. See `link`.
 pub fn compile_modules(
     source: &str,
-    hosts: &HashMap<String, Signature>,
+    bind: &HostModule,
     exports: &HashMap<String, Signature>,
     records: &[RecordDef],
     check: &mut Check,
     modules: &mut Modules,
 ) -> Result<Module> {
-    compile_linked(source, hosts, exports, records, check, true, Some(modules))
+    let (hosts, libraries) = interface(bind)?;
+    compile_linked(
+        source,
+        &hosts,
+        &libraries,
+        exports,
+        records,
+        check,
+        true,
+        Some(modules),
+    )
 }
 
 /// `compile_checked`, optimizing only if `optimize`.
 pub(crate) fn compile_options(
     source: &str,
     hosts: &HashMap<String, Signature>,
+    libraries: &HashMap<String, Library>,
     exports: &HashMap<String, Signature>,
     records: &[RecordDef],
     check: &mut Check,
     optimize: bool,
 ) -> Result<Module> {
-    compile_linked(source, hosts, exports, records, check, optimize, None)
+    compile_linked(
+        source, hosts, libraries, exports, records, check, optimize, None,
+    )
 }
 
-fn compile_linked(
+/// Compiles with the host's signatures and libraries by path, as
+/// `interface` gives them: for hosts, like Python's, that have them so.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_linked(
     source: &str,
     hosts: &HashMap<String, Signature>,
+    libraries: &HashMap<String, Library>,
     exports: &HashMap<String, Signature>,
     records: &[RecordDef],
     check: &mut Check,
     optimize: bool,
     modules: Option<&mut Modules>,
 ) -> Result<Module> {
-    let text = checked_text(source, hosts, records, check, optimize, modules)?;
+    let text = checked_text(source, hosts, libraries, records, check, optimize, modules)?;
     let module = Module::from_text(&text).map_err(|e| {
         CompileError::new(if records.is_empty() {
             format!("internal error: {e}")
@@ -457,12 +528,14 @@ impl Module {
 /// Compiles `source` to the VM's text format, which shows what it compiles to.
 pub fn compile_to_text(
     source: &str,
-    signatures: &HashMap<String, Signature>,
+    bind: &HostModule,
     host_records: &[RecordDef],
 ) -> Result<String> {
+    let (signatures, libraries) = interface(bind)?;
     checked_text(
         source,
-        signatures,
+        &signatures,
+        &libraries,
         host_records,
         &mut |_, _| Ok(()),
         true,
@@ -489,6 +562,7 @@ struct Prepared {
 fn prepare(
     parsed: syntax::Source,
     signatures: &HashMap<String, Signature>,
+    libraries: &HashMap<String, Library>,
     host_records: &[RecordDef],
     errors: &mut Vec<CompileError>,
 ) -> Prepared {
@@ -498,6 +572,7 @@ fn prepare(
         errors.push(e);
     };
     let mut imports = HashMap::new();
+    let mut members = HashMap::new();
     let mut hosts: HashMap<String, Rc<Function>> = HashMap::new();
     let mut host_order = Vec::new();
     let mut generics: HashMap<&str, &Signature> = HashMap::new();
@@ -520,87 +595,74 @@ fn prepare(
                 );
                 continue;
             }
-            if item.library != "torva" {
-                // The host's own name for it: `query`, or in a library, `db.query`.
-                let name = &if item.library == "host" {
-                    entry.name.clone()
-                } else {
-                    format!("{}.{}", item.library, entry.name)
-                };
-                if let Some(signature) = signatures.get(name).filter(|s| s.generic) {
-                    if entry.signature.is_some() {
-                        let message = format!("{name} is generic; import it without a signature");
-                        fail(local, error(entry.span, message));
-                        continue;
-                    }
-                    generics.insert(local, signature);
-                    host_names.insert(local.clone(), name.clone());
+            // Whether the host binds anything under the namespace imported from.
+            let in_namespace = |key: &String| {
+                key.strip_prefix(item.library.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+            };
+            // The host's name for it, `db.query`, or the path of a library
+            // it binds, `std.task`.
+            let name = &if item.library.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{}.{}", item.library, entry.name)
+            };
+            if let Some(&library) = libraries.get(name) {
+                imports.insert(local.clone(), (name.clone(), library));
+                continue;
+            }
+            // A library's member, `start` in `from std.task import start`.
+            if let Some(&library) = libraries.get(&item.library).filter(|_| !item.whole) {
+                let known = codegen::library_members(library)
+                    .iter()
+                    .any(|m| m.name == entry.name);
+                if !known {
+                    let message = format!("{} has no {}", item.library, entry.name);
+                    fail(local, error(entry.span, message));
                     continue;
                 }
-                let (params, ret) = match (&entry.signature, signatures.get(name)) {
-                    (Some((params, ret)), Some(host)) => {
-                        let declared = shape(params.iter().map(|p| &p.ty), ret);
-                        let provided = shape(host.params.iter().map(|(_, t)| t), &host.returns);
-                        if declared != provided {
-                            let message = format!(
-                                "{name}{declared} disagrees with the host's {name}{provided}"
-                            );
-                            fail(local, error(entry.span, message));
-                            continue;
-                        }
-                        (params.clone(), ret.clone())
-                    }
-                    (Some((params, ret)), None) => (params.clone(), ret.clone()),
-                    (None, Some(signature)) => {
-                        (host_params(signature, item.line), signature.returns.clone())
-                    }
-                    (None, None)
-                        if item.library != "host"
-                            && !signatures.keys().any(|key| {
-                                key.strip_prefix(item.library.as_str())
-                                    .is_some_and(|rest| rest.starts_with('.'))
-                            }) =>
-                    {
-                        let message = format!("unknown library {}", item.library);
-                        fail(local, error(entry.span, message));
-                        continue;
-                    }
-                    (None, None) => {
-                        let message = format!(
-                            "host function {name} needs a signature, like {name}(x: int) -> int"
-                        );
-                        fail(local, error(entry.span, message));
-                        continue;
-                    }
+                // Its library, by a name the program can't use.
+                let hidden = format!("<{}>", item.library);
+                imports.insert(hidden.clone(), (item.library.clone(), library));
+                members.insert(local.clone(), (hidden, entry.name.clone()));
+                continue;
+            }
+            if item.whole {
+                let message = format!("no library is bound to {name}");
+                fail(local, error(entry.span, message));
+                continue;
+            }
+            // The host gives each function it binds its signature.
+            let Some(signature) = signatures.get(name) else {
+                let bound =
+                    signatures.keys().any(in_namespace) || libraries.keys().any(in_namespace);
+                let message = if bound {
+                    format!("{} has no {}", item.library, entry.name)
+                } else {
+                    format!("unknown library {}", item.library)
                 };
-                let host = Function {
-                    name: local.clone(),
-                    params,
-                    ret: Some(ret),
-                    body: Vec::new(),
-                    line: item.line,
-                    span: Span::at(item.line),
-                    named: signatures.get(name).is_some_and(|s| s.named),
-                    bindings: Vec::new(),
-                };
-                host_order.push(local.clone());
+                fail(local, error(entry.span, message));
+                continue;
+            };
+            if signature.generic {
+                generics.insert(local, signature);
                 host_names.insert(local.clone(), name.clone());
-                hosts.insert(local.clone(), Rc::new(host));
                 continue;
             }
-            let name = &entry.name;
-            if entry.signature.is_some() {
-                fail(
-                    local,
-                    error(entry.span, "only host functions declare a signature"),
-                );
-                continue;
-            }
-            if !["task", "math", "log"].contains(&name.as_str()) {
-                fail(local, error(entry.span, format!("torva has no {name}")));
-                continue;
-            }
-            imports.insert(local.clone(), format!("torva.{name}"));
+            let (params, ret) = (host_params(signature, item.line), signature.returns.clone());
+            let host = Function {
+                name: local.clone(),
+                params,
+                ret: Some(ret),
+                body: Vec::new(),
+                line: item.line,
+                span: Span::at(item.line),
+                named: signature.named,
+                bindings: Vec::new(),
+            };
+            host_order.push(local.clone());
+            host_names.insert(local.clone(), name.clone());
+            hosts.insert(local.clone(), Rc::new(host));
         }
     }
     // Each use of a generic host function with a record is its own import.
@@ -665,6 +727,7 @@ fn prepare(
         }
         if !seen.insert(&function.name)
             || builtin(&function.name).is_some()
+            || imported.contains(&function.name)
             || hosts.contains_key(&function.name)
             || generics.contains_key(function.name.as_str())
         {
@@ -696,6 +759,7 @@ fn prepare(
         .collect();
     let names: Vec<String> = parsed.functions.iter().map(|f| f.name.clone()).collect();
     let mut program = ProgramCompiler::new(parsed.functions, imports, hosts, records);
+    program.members = members;
     program.poisoned = poisoned;
     program.host_names = host_names;
     Prepared {
@@ -768,10 +832,9 @@ struct Analyzed {
     program: ProgramCompiler,
     errors: Vec<CompileError>,
     /// With modules: the names the program uses for the functions and
-    /// records it imports from them, and their names in `program`; and how
-    /// to show those, `sales.pricing.discount`.
+    /// records it imports from them, and their names in `program`,
+    /// `sales.pricing.discount`.
     local: HashMap<String, String>,
-    shown: Vec<(String, String)>,
     /// The modules it imports whole, by the names it uses, `pricing`, and
     /// their paths.
     modules: HashMap<String, String>,
@@ -779,38 +842,10 @@ struct Analyzed {
     sources: HashMap<String, String>,
 }
 
-impl Analyzed {
-    /// `text`, naming what came from modules by path.
-    fn shown(&self, text: &str) -> String {
-        let mut text = text.to_string();
-        for (name, path) in &self.shown {
-            text = text.replace(name.as_str(), path);
-        }
-        text
-    }
-
-    /// `t`, naming records from modules by path.
-    fn shown_type(&self, t: &Type) -> Type {
-        match t {
-            Type::Record(index, name) => match self.shown.iter().find(|(n, _)| **n == **name) {
-                Some((_, path)) => Type::Record(*index, path.as_str().into()),
-                None => t.clone(),
-            },
-            Type::List(item) => Type::List(Box::new(self.shown_type(item))),
-            Type::Task(result) => Type::Task(Box::new(self.shown_type(result))),
-            Type::Optional(value) => Type::Optional(Box::new(self.shown_type(value))),
-            Type::Map(key, value) => Type::Map(
-                Box::new(self.shown_type(key)),
-                Box::new(self.shown_type(value)),
-            ),
-            other => other.clone(),
-        }
-    }
-}
-
 fn analyzed(
     source: &str,
     signatures: &HashMap<String, Signature>,
+    libraries: &HashMap<String, Library>,
     host_records: &[RecordDef],
     check: Option<&mut Check>,
     modules: Option<&mut Modules>,
@@ -825,26 +860,22 @@ fn analyzed(
     };
     let mut errors = Vec::new();
     let mut poisoned = Vec::new();
-    let (mut from_modules, mut local, mut shown, mut whole) = Default::default();
+    let (mut from_modules, mut local, mut whole) = Default::default();
     let mut sources = HashMap::new();
     let (parsed, tree) = match modules {
         None => alone(&mut errors),
         Some(modules) => {
             // The program's functions, with the modules it imports linked
             // in, keep their places in its source; only they're analyzed.
-            let mut linker = link::Linker::new(modules, signatures, host_names.clone());
+            let mut linker = link::Linker::new(modules, signatures, libraries, host_names.clone());
             let program = linker.analyzed_program(source);
             let tree = program.tree;
             (errors, poisoned) = (program.errors, program.poisoned);
             sources = linker.sources();
             match linker.link(program.index) {
                 Ok(linked) => {
-                    (from_modules, local, shown, whole) = (
-                        linked.from_modules,
-                        linked.local,
-                        linked.shown,
-                        linked.modules,
-                    );
+                    (from_modules, local, whole) =
+                        (linked.from_modules, linked.local, linked.modules);
                     (linked.source, tree)
                 }
                 Err(error) => {
@@ -859,7 +890,7 @@ fn analyzed(
         names,
         all,
         ..
-    } = prepare(parsed, signatures, host_records, &mut errors);
+    } = prepare(parsed, signatures, libraries, host_records, &mut errors);
     program.analyzing = true;
     program.poisoned.extend(poisoned);
     for name in names.iter().filter(|name| !from_modules.contains(*name)) {
@@ -872,21 +903,14 @@ fn analyzed(
         errors.extend(checked(calls, &all, host_records.len(), check));
     }
     errors.sort_by_key(CompileError::line);
-    let mut analyzed = Analyzed {
+    Analyzed {
         tree,
         program,
         errors,
         local,
-        shown,
         modules: whole,
         sources,
-    };
-    let mut errors = std::mem::take(&mut analyzed.errors);
-    for error in &mut errors {
-        error.message = analyzed.shown(&error.message);
     }
-    analyzed.errors = errors;
-    analyzed
 }
 
 /// Analyzes `source`, as an editor would as it's typed: all its errors,
@@ -899,20 +923,47 @@ fn analyzed(
 /// by path, `sales.pricing.Quote`.
 pub fn analyze(
     source: &str,
-    signatures: &HashMap<String, Signature>,
+    bind: &HostModule,
     host_records: &[RecordDef],
     check: Option<&mut Check>,
     modules: Option<&mut Modules>,
 ) -> Analysis {
-    let mut analyzed = analyzed(source, signatures, host_records, check, modules);
-    let mut hovers = hovers(&analyzed, signatures);
-    for hover in &mut hovers {
-        hover.text = hover.text.as_deref().map(|text| analyzed.shown(text));
+    match interface(bind) {
+        Ok((signatures, libraries)) => analyze_with(
+            source,
+            &signatures,
+            &libraries,
+            host_records,
+            check,
+            modules,
+        ),
+        Err(error) => {
+            let mut analysis = analyze_with(
+                source,
+                &HashMap::new(),
+                &HashMap::new(),
+                host_records,
+                check,
+                modules,
+            );
+            analysis.errors.insert(0, error);
+            analysis
+        }
     }
-    let types: HashMap<_, _> = std::mem::take(&mut analyzed.program.types)
-        .into_iter()
-        .map(|(at, t)| (at, analyzed.shown_type(&t)))
-        .collect();
+}
+
+/// `analyze`, with the host's signatures and libraries by path.
+pub(crate) fn analyze_with(
+    source: &str,
+    signatures: &HashMap<String, Signature>,
+    libraries: &HashMap<String, Library>,
+    host_records: &[RecordDef],
+    check: Option<&mut Check>,
+    modules: Option<&mut Modules>,
+) -> Analysis {
+    let mut analyzed = analyzed(source, signatures, libraries, host_records, check, modules);
+    let hovers = hovers(&analyzed, signatures, libraries);
+    let types = std::mem::take(&mut analyzed.program.types);
     let errors = analyzed.errors;
     let mut strings = string_args(source);
     for arg in &mut strings {
@@ -938,7 +989,11 @@ pub fn analyze(
 /// with its type, or a method or library function with its signature; and
 /// each field a record literal sets or a record declares. With each, where
 /// the source defines it, if it does.
-fn hovers(analyzed: &Analyzed, signatures: &HashMap<String, Signature>) -> Vec<Hover> {
+fn hovers(
+    analyzed: &Analyzed,
+    signatures: &HashMap<String, Signature>,
+    libraries: &HashMap<String, Library>,
+) -> Vec<Hover> {
     use cst::SyntaxKind as K;
     let (tree, program) = (&analyzed.tree, &analyzed.program);
     // What the program calls a function or record it imports from a
@@ -1009,8 +1064,7 @@ fn hovers(analyzed: &Analyzed, signatures: &HashMap<String, Signature>) -> Vec<H
         if let Some(at) = defined.get(name) {
             return Some((*at, None));
         }
-        let (_, path) = analyzed.shown.iter().find(|(n, _)| n == linked)?;
-        let (module, original) = path.rsplit_once('.')?;
+        let (module, original) = linked.rsplit_once('.')?;
         let at = elsewhere.get(&(module, original.to_string()))?;
         Some((*at, Some(module.to_string())))
     };
@@ -1049,13 +1103,28 @@ fn hovers(analyzed: &Analyzed, signatures: &HashMap<String, Signature>) -> Vec<H
     // A host function where an import item names it, by the host's name
     // for it: `db.query` in `from db import query as find`.
     let imported = |item: &cst::SyntaxNode| -> Option<(String, Option<Place>)> {
-        let library = first_name(&item.parent()?)?;
+        // The namespace's path, `std.task`: what's between `from` and `import`.
+        let library: String = item
+            .parent()?
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| !t.kind().is_trivia())
+            .skip(1)
+            .take_while(|t| t.kind() == K::Ident || t.text() == ".")
+            .map(|t| t.text().to_string())
+            .collect();
         let name = first_name(item)?;
-        let name = match library.text() {
-            "torva" => return None,
-            "host" => name.text().to_string(),
-            library => format!("{library}.{}", name.text()),
-        };
+        if let Some(found) = libraries.get(&library) {
+            // A library's member: `start` in `from std.task import start`.
+            let member = codegen::library_members(*found)
+                .into_iter()
+                .find(|m| m.name == name.text())?;
+            return Some((member.detail, None));
+        }
+        let name = format!("{library}.{}", name.text());
+        if let Some(library) = libraries.get(&name) {
+            return Some((format!("library {name} ({})", library.name()), None));
+        }
         Some((signature_text(&name, signatures.get(&name)?), None))
     };
     // A record's field: `Account.name: str?`. `record` is its name in the
@@ -1072,15 +1141,10 @@ fn hovers(analyzed: &Analyzed, signatures: &HashMap<String, Signature>) -> Vec<H
         let place = match fields_at.get(&key) {
             Some(at) => Some((*at, None)),
             // A module's record's, in its source.
-            None => analyzed
-                .shown
-                .iter()
-                .find(|(n, _)| *n == record)
-                .and_then(|(_, path)| path.rsplit_once('.'))
-                .and_then(|(module, original)| {
-                    let at = elsewhere.get(&(module, format!("{original}.{name}")))?;
-                    Some((*at, Some(module.to_string())))
-                }),
+            None => record.rsplit_once('.').and_then(|(module, original)| {
+                let at = elsewhere.get(&(module, format!("{original}.{name}")))?;
+                Some((*at, Some(module.to_string())))
+            }),
         };
         Some((format!("{record}.{name}: {t}"), place))
     };
@@ -1102,16 +1166,14 @@ fn hovers(analyzed: &Analyzed, signatures: &HashMap<String, Signature>) -> Vec<H
         // A function of a module imported whole, like `discount` in
         // `pricing.discount(x)`, by its path.
         if let Some(path) = analyzed.modules.get(&receiver.text().to_string()) {
-            let path = format!("{path}.{name}");
-            let (linked, _) = analyzed.shown.iter().find(|(_, shown)| *shown == path)?;
-            return function(linked);
+            return function(&format!("{path}.{name}"));
         }
         // A library, like `log` in `log.info(...)`.
-        let library = program.imports.get(&receiver.text().to_string())?;
-        let found = codegen::library_members(library)
+        let (path, library) = program.imports.get(&receiver.text().to_string())?;
+        let found = codegen::library_members(*library)
             .into_iter()
             .find(|m| m.name == name)?;
-        Some((format!("{library}.{}", found.detail), None))
+        Some((format!("{path}.{}", found.detail), None))
     };
     // A module imported whole, by the name the program uses: `pricing` in
     // `from sales import pricing`.
@@ -1265,7 +1327,32 @@ fn literal_text(expr: &Expr) -> Option<String> {
 pub fn complete(
     source: &str,
     offset: usize,
+    bind: &HostModule,
+    host_records: &[RecordDef],
+    strings: &mut Strings,
+    modules: Option<&mut Modules>,
+    paths: &[String],
+) -> Option<Completion> {
+    let (signatures, libraries) = interface(bind).ok()?;
+    complete_with(
+        source,
+        offset,
+        &signatures,
+        &libraries,
+        host_records,
+        strings,
+        modules,
+        paths,
+    )
+}
+
+/// `complete`, with the host's signatures and libraries by path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_with(
+    source: &str,
+    offset: usize,
     signatures: &HashMap<String, Signature>,
+    libraries: &HashMap<String, Library>,
     host_records: &[RecordDef],
     strings: &mut Strings,
     mut modules: Option<&mut Modules>,
@@ -1278,26 +1365,22 @@ pub fn complete(
         .nth(offset)?;
     if let Some(mut arg) = strings::string_arg_at(&lex(source).tokens, byte) {
         if !arg.named.is_empty() {
-            let analysis = analyzed(source, signatures, host_records, None, modules);
-            let types = analysis
-                .program
-                .types
-                .iter()
-                .map(|(at, t)| (*at, analysis.shown_type(t)))
-                .collect();
-            arg.type_named(&types);
+            let analysis = analyzed(source, signatures, libraries, host_records, None, modules);
+            arg.type_named(&analysis.program.types);
         }
         let members = strings(&arg, byte - arg.start)?;
         let of = format!("{} string", arg.function);
         return Some(Completion { of, members });
     }
     let reborrowed = modules.as_deref_mut();
-    if let Some(imports) = complete_import(source, byte, signatures, reborrowed, paths) {
+    let host = (signatures, libraries);
+    if let Some(imports) = complete_import(source, byte, host, reborrowed, paths) {
         return imports;
     }
     let analysis = analyzed(
         source,
         signatures,
+        libraries,
         host_records,
         None,
         modules.as_deref_mut(),
@@ -1325,13 +1408,9 @@ pub fn complete(
     let range = receiver.text_range();
     let key = (usize::from(range.start()), usize::from(range.end()));
     if let Some(t) = program.types.get(&key) {
-        let mut members = program.members(t);
-        for member in &mut members {
-            member.detail = analysis.shown(&member.detail);
-        }
         return Some(Completion {
-            of: analysis.shown_type(t).to_string(),
-            members,
+            of: t.to_string(),
+            members: program.members(t),
         });
     }
     // A library, or a module imported whole, unless a variable has its name.
@@ -1350,17 +1429,17 @@ pub fn complete(
             members,
         });
     }
-    let library = program.imports.get(&name)?;
+    let (path, library) = program.imports.get(&name)?;
     (receiver.kind() == cst::SyntaxKind::NameRef).then(|| Completion {
-        of: library.clone(),
-        members: codegen::library_members(library),
+        of: path.clone(),
+        members: codegen::library_members(*library),
     })
 }
 
 /// What can go at byte `at` of `source` if it's in an import: after `from`,
-/// the libraries; after `from torva import` or a comma, torva's libraries;
-/// after `from host import` or a comma, the host's functions outside its
-/// libraries, and after `from db import`, those in its library `db`. Each leaves
+/// the libraries; after `from host import` or a comma, the host's functions
+/// and the libraries it enables outside its own libraries, and after
+/// `from db import`, those in its library `db`. Each leaves
 /// out what's imported already. None if `at` isn't in an import, and
 /// `Some(None)` if it's in one where nothing can go.
 ///
@@ -1371,7 +1450,7 @@ pub fn complete(
 fn complete_import(
     source: &str,
     at: usize,
-    signatures: &HashMap<String, Signature>,
+    (signatures, libraries): Host,
     modules: Option<&mut Modules>,
     paths: &[String],
 ) -> Option<Option<Completion>> {
@@ -1389,9 +1468,9 @@ fn complete_import(
         before.pop();
     }
     let word = typing.unwrap_or(at);
-    let from = before
-        .iter()
-        .rposition(|t| t.kind == syntax::Kind::Keyword && t.text == "from" && t.starts_line)?;
+    let from = before.iter().rposition(|t| {
+        t.kind == syntax::Kind::Keyword && (t.text == "from" || t.text == "import") && t.starts_line
+    })?;
     let import = &before[from..];
     // An import spans lines only after a comma.
     let continues = |pair: &[&syntax::Token]| !pair[1].starts_line || pair[0].text == ",";
@@ -1399,6 +1478,9 @@ fn complete_import(
     let gap = &source[last.end..word];
     if !import.windows(2).all(continues) || (gap.contains('\n') && last.text != ",") {
         return None;
+    }
+    if import[0].text == "import" {
+        return Some(whole_import_names(import, gap, libraries));
     }
     let member = |name: &str, detail: String, kind: &str| Member {
         name: name.to_string(),
@@ -1423,31 +1505,27 @@ fn complete_import(
         let Some(prefix) = path else {
             return Some(None);
         };
-        return Some(next_names(&prefix, signatures, paths));
+        return Some(next_names(&prefix, (signatures, libraries), paths));
     }
     if import.len() == 1 {
         // `from▮` is still the keyword.
         if gap.is_empty() {
             return Some(None);
         }
-        let mut members = vec![
-            member("torva", "Torva's libraries".into(), "module"),
-            member("host", "the host's functions".into(), "module"),
-        ];
-        let mut libraries: Vec<&str> = signatures
+        let mut members = Vec::new();
+        let mut roots: Vec<&str> = signatures
             .keys()
-            .filter_map(|key| Some(key.split_once('.')?.0))
+            .chain(libraries.keys())
+            .filter_map(|key| key.split('.').next())
             .collect();
-        libraries.sort();
-        libraries.dedup();
-        for library in libraries {
-            members.push(member(
-                library,
-                format!("the host's {library} library"),
-                "module",
-            ));
+        roots.sort();
+        roots.dedup();
+        for library in roots {
+            members.push(member(library, format!("namespace {library}"), "module"));
         }
-        if let Some(Completion { members: more, .. }) = next_names(&[], signatures, paths) {
+        if let Some(Completion { members: more, .. }) =
+            next_names(&[], (signatures, libraries), paths)
+        {
             members.extend(more);
         }
         let of = "libraries".to_string();
@@ -1469,34 +1547,41 @@ fn complete_import(
     let library = library.as_str();
     let imported = imported_names(&tokens, library, typing);
     let members: Vec<Member> = match library {
-        _ if !link::hosts_library(library, signatures) => {
+        _ if !link::hosts_library(library, signatures, libraries) => {
             match module_members(library, modules, paths) {
                 Some(members) => members,
                 None => return Some(None),
             }
         }
-        "torva" => ["task", "math", "log"]
-            .iter()
-            .map(|name| member(name, format!("torva.{name}"), "module"))
-            .collect(),
+        // A library's members: `start` for `from std.task import`.
+        _ if libraries.contains_key(library) => codegen::library_members(libraries[library]),
         _ => {
-            // The host's functions in the library, by their names in it.
-            let mut names: Vec<(&str, &String)> = signatures
-                .keys()
-                .filter_map(|key| match key.split_once('.') {
-                    Some((in_library, name)) if in_library == library => Some((name, key)),
-                    None if library == "host" => Some((key.as_str(), key)),
-                    _ => None,
+            // The host's functions and the libraries it enables in the
+            // library, by their names in it.
+            let in_library = |key: &'_ str| match key.rsplit_once('.') {
+                Some((in_library, name)) if in_library == library => Some(name.to_string()),
+                _ => None,
+            };
+            let mut found: Vec<Member> = signatures
+                .iter()
+                .filter_map(|(key, signature)| {
+                    let name = in_library(key)?;
+                    Some(member(&name, signature_text(&name, signature), "function"))
                 })
+                .chain(libraries.iter().filter_map(|(path, l)| {
+                    let name = in_library(path)?;
+                    Some(member(
+                        &name,
+                        format!("library {path} ({})", l.name()),
+                        "module",
+                    ))
+                }))
                 .collect();
-            if names.is_empty() && library != "host" {
+            if found.is_empty() {
                 return Some(None);
             }
-            names.sort();
-            names
-                .into_iter()
-                .map(|(name, key)| member(name, signature_text(key, &signatures[key]), "function"))
-                .collect()
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            found
         }
     };
     let members = members
@@ -1507,19 +1592,93 @@ fn complete_import(
     Some(Some(Completion { of, members }))
 }
 
+/// What can follow `import`, or a `.` in the path after it: the next name
+/// of each library's path, `std` for `import▮` and `math` for `import std.▮`.
+fn whole_import_names(
+    import: &[&syntax::Token],
+    gap: &str,
+    libraries: &HashMap<String, Library>,
+) -> Option<Completion> {
+    let path = &import[1..];
+    let after_dot = path.last().is_some_and(|t| t.text == ".") && gap.is_empty();
+    if !(after_dot || path.is_empty() && !gap.is_empty()) {
+        return None;
+    }
+    let mut prefix = Vec::new();
+    for (i, t) in path.iter().enumerate() {
+        match (i % 2, t.kind) {
+            (0, syntax::Kind::Name) => prefix.push(t.text.as_str()),
+            (1, _) if t.text == "." => {}
+            _ => return None,
+        }
+    }
+    let mut next: std::collections::BTreeMap<String, String> = Default::default();
+    for (key, library) in libraries {
+        let names: Vec<&str> = key.split('.').collect();
+        if names.len() > prefix.len() && names[..prefix.len()] == *prefix {
+            let full = names[..=prefix.len()].join(".");
+            let detail = if names.len() == prefix.len() + 1 {
+                format!("library {full} ({})", library.name())
+            } else {
+                format!("namespace {full}")
+            };
+            next.insert(names[prefix.len()].to_string(), detail);
+        }
+    }
+    let members: Vec<Member> = next
+        .into_iter()
+        .map(|(name, detail)| Member {
+            name,
+            detail,
+            kind: "module".into(),
+        })
+        .collect();
+    (!members.is_empty()).then(|| Completion {
+        of: match prefix[..] {
+            [] => "libraries".to_string(),
+            _ => prefix.join("."),
+        },
+        members,
+    })
+}
+
 /// What can follow `prefix` in a module's path, `sales` for none and
 /// `pricing` for `sales`: the next name of each of `paths` under it. None if
 /// there's none, or it's the host's.
 fn next_names(
     prefix: &[&str],
-    signatures: &HashMap<String, Signature>,
+    (signatures, libraries): Host,
     paths: &[String],
 ) -> Option<Completion> {
     if prefix
         .first()
-        .is_some_and(|root| link::hosts_library(root, signatures))
+        .is_some_and(|root| link::hosts_library(root, signatures, libraries))
     {
-        return None;
+        // The host's namespaces under it: `db` for `acme` and `acme.db.query`.
+        let mut next: Vec<&str> = signatures
+            .keys()
+            .chain(libraries.keys())
+            .filter_map(|key| {
+                let names: Vec<&str> = key.split('.').collect();
+                let namespace = &names[..names.len() - 1];
+                (namespace.len() > prefix.len() && namespace[..prefix.len()] == *prefix)
+                    .then(|| namespace[prefix.len()])
+            })
+            .collect();
+        next.sort();
+        next.dedup();
+        let members: Vec<Member> = next
+            .into_iter()
+            .map(|name| Member {
+                name: name.to_string(),
+                detail: format!("namespace {}.{name}", prefix.join(".")),
+                kind: "module".into(),
+            })
+            .collect();
+        return (!members.is_empty()).then(|| Completion {
+            of: prefix.join("."),
+            members,
+        });
     }
     // Each next name, and whether it ends a module's path.
     let mut next: std::collections::BTreeMap<&str, bool> = Default::default();
@@ -1527,7 +1686,7 @@ fn next_names(
         let names: Vec<&str> = path.split('.').collect();
         if names.len() > prefix.len()
             && names[..prefix.len()] == *prefix
-            && !link::hosts_library(path, signatures)
+            && !link::hosts_library(path, signatures, libraries)
         {
             *next.entry(names[prefix.len()]).or_default() |= names.len() == prefix.len() + 1;
         }
@@ -1606,8 +1765,8 @@ fn module_members(
         }
     }
     let prefix: Vec<&str> = library.split('.').collect();
-    let no_host = HashMap::new();
-    if let Some(Completion { members: more, .. }) = next_names(&prefix, &no_host, paths) {
+    let no_host = (&HashMap::new(), &HashMap::new());
+    if let Some(Completion { members: more, .. }) = next_names(&prefix, no_host, paths) {
         members.extend(more);
     }
     members.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1715,6 +1874,7 @@ fn checked(
 fn checked_text(
     source: &str,
     signatures: &HashMap<String, Signature>,
+    libraries: &HashMap<String, Library>,
     host_records: &[RecordDef],
     check: &mut Check,
     optimize: bool,
@@ -1723,52 +1883,73 @@ fn checked_text(
     for name in signatures.keys() {
         check_host_name(name).map_err(CompileError::new)?;
     }
+    check_libraries(libraries.keys(), &|name| signatures.contains_key(name))
+        .map_err(CompileError::new)?;
     let host_names: Vec<String> = host_records.iter().map(|r| r.name.clone()).collect();
     let Some(modules) = modules else {
         let parsed = Parser::new(lexed(source)?, &host_names).source()?;
-        let linked = (HashSet::new(), Vec::new());
-        return text_of(parsed, signatures, host_records, check, optimize, &linked);
+        return text_of(
+            parsed,
+            signatures,
+            libraries,
+            host_records,
+            check,
+            optimize,
+            &HashSet::new(),
+        );
     };
-    let mut linker = link::Linker::new(modules, signatures, host_names);
+    let mut linker = link::Linker::new(modules, signatures, libraries, host_names);
     let program = linker.program(source)?;
     // Each module compiles on its own first, after those it imports, so
     // what's wrong with it is said of it.
     for (index, path) in linker.libraries() {
         let linked = linker.link(index).map_err(|e| link::in_module(&path, e))?;
-        let (source, linked) = (linked.source, (linked.from_modules, linked.shown));
-        text_of(source, signatures, host_records, check, false, &linked)
-            .map_err(|e| link::in_module(&path, link::shown(&linked.1, e)))?;
+        text_of(
+            linked.source,
+            signatures,
+            libraries,
+            host_records,
+            check,
+            false,
+            &linked.from_modules,
+        )
+        .map_err(|e| link::in_module(&path, e))?;
     }
     let linked = linker.link(program)?;
-    let (source, linked) = (linked.source, (linked.from_modules, linked.shown));
-    text_of(source, signatures, host_records, check, optimize, &linked)
-        .map_err(|e| link::shown(&linked.1, e))
+    text_of(
+        linked.source,
+        signatures,
+        libraries,
+        host_records,
+        check,
+        optimize,
+        &linked.from_modules,
+    )
 }
 
-/// The VM's text format of `parsed`, a whole program. `linked` is what came
-/// from modules: the functions whose calls to host functions the host
-/// checked already, with their modules, and how errors name each function.
+/// The VM's text format of `parsed`, a whole program. `checked_already` are
+/// the functions from modules, whose calls to host functions the host
+/// checked already.
 fn text_of(
     parsed: syntax::Source,
     signatures: &HashMap<String, Signature>,
+    libraries: &HashMap<String, Library>,
     host_records: &[RecordDef],
     check: &mut Check,
     optimize: bool,
-    linked: &(HashSet<String>, Vec<(String, String)>),
+    checked_already: &HashSet<String>,
 ) -> Result<String> {
-    let (checked_already, shown) = linked;
     let mut errors = Vec::new();
     let Prepared {
         mut program,
         names,
         all,
         host_order,
-    } = prepare(parsed, signatures, host_records, &mut errors);
+    } = prepare(parsed, signatures, libraries, host_records, &mut errors);
     if let Some(first) = errors.into_iter().next() {
         return Err(first);
     }
     program.optimize = optimize;
-    program.shown = shown.iter().cloned().collect();
     for name in &names {
         let before = program.host_calls.len();
         program.compile(name)?;
@@ -1790,6 +1971,11 @@ fn text_of(
         return Err(first);
     }
     let mut out = format!("(version {FORMAT})\n");
+    let used: std::collections::BTreeMap<&String, Library> =
+        program.imports.values().map(|(p, l)| (p, *l)).collect();
+    for (path, library) in used {
+        out.push_str(&format!("(library {path} {})\n", library.name()));
+    }
     for (index, (name, fields)) in all.iter().enumerate() {
         let fields: String = fields.iter().map(|(f, t)| format!(" ({f} {t})")).collect();
         let head = if index < host_records.len() {
@@ -1799,9 +1985,14 @@ fn text_of(
         };
         out.push_str(&format!("({head} {name}{fields})\n"));
     }
+    // Modules, and aliases, can import one host function by several names.
+    let mut imported = HashSet::new();
     for local in &host_order {
         let h = &program.hosts[local];
         let name = program.import_name(local);
+        if !imported.insert(name.clone()) {
+            continue;
+        }
         let params: String = h.params.iter().map(|p| format!(" {}", p.ty)).collect();
         let ret = h.ret.clone().unwrap_or(Type::Nil);
         out.push_str(&format!(

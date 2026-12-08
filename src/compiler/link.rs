@@ -11,10 +11,9 @@
 //! Each module compiles on its own, and then into each program that imports
 //! it: its functions, records and imports are merged into the program's, as
 //! if one source had defined them all, so the result is one ordinary module.
-//! A module's functions and records get names of their own,
-//! `sales__pricing__discount`, so they can't clash with the program's or be
-//! taken for its exports, and errors show them by path:
-//! `sales.pricing.discount`.
+//! A module's functions and records are named by their paths,
+//! `sales.pricing.discount`, so they can't clash with the program's, whose
+//! names have no dots.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -24,21 +23,24 @@ use super::syntax::{
     lexed,
 };
 use super::{CompileError, Result, Signature, error};
-use crate::program::Type;
+use crate::program::{Library, Type};
 
 /// Asks the host for a module's source by its path, like `sales.pricing`:
 /// `Ok(None)` if there's no such module, or `Err` to fail the compile.
 pub type Modules<'a> = dyn FnMut(&str) -> std::result::Result<Option<String>, String> + 'a;
 
-/// Whether `library` is one the host or Torva provides, which a module can't
-/// be, nor any path under it.
-pub(super) fn hosts_library(library: &str, signatures: &HashMap<String, Signature>) -> bool {
+/// Whether `library` is one the host provides, with its functions or the
+/// libraries it enables, which a module can't be, nor any path under it.
+pub(super) fn hosts_library(
+    library: &str,
+    signatures: &HashMap<String, Signature>,
+    libraries: &HashMap<String, Library>,
+) -> bool {
     let root = library.split('.').next().unwrap_or(library);
-    root == "torva"
-        || root == "host"
-        || signatures
-            .keys()
-            .any(|key| key.split_once('.').is_some_and(|(l, _)| l == root))
+    signatures
+        .keys()
+        .chain(libraries.keys())
+        .any(|key| key.split('.').next() == Some(root))
 }
 
 /// `error`, about module `path`: its message starts with the path, and it's
@@ -74,24 +76,12 @@ pub(super) struct Linked {
     pub source: Source,
     /// The functions that came from modules, by their names in `source`.
     pub from_modules: HashSet<String>,
-    /// What to call each in errors: `sales.pricing.discount` for
-    /// `sales__pricing__discount`.
-    pub shown: Vec<(String, String)>,
     /// The functions and records the root imports from modules, by the
-    /// names it uses: `sales__pricing__discount` for `discount`.
+    /// names it uses: `sales.pricing.discount` for `discount`.
     pub local: HashMap<String, String>,
     /// The modules the root imports whole, by the names it uses: `pricing`
     /// for `sales.pricing` in `from sales import pricing`.
     pub modules: HashMap<String, String>,
-}
-
-/// `error`, naming the modules' functions as their paths do: `shown` is a
-/// linked program's.
-pub(super) fn shown(shown: &[(String, String)], mut error: CompileError) -> CompileError {
-    for (name, path) in shown {
-        error.message = error.message.replace(name.as_str(), path);
-    }
-    error
 }
 
 /// The program, loaded for analyzing: see `Linker::analyzed_program`.
@@ -105,6 +95,7 @@ pub(super) struct AnalyzedProgram {
 pub(super) struct Linker<'a, 'm> {
     modules: &'a mut Modules<'m>,
     signatures: &'a HashMap<String, Signature>,
+    libraries: &'a HashMap<String, Library>,
     host_records: Vec<String>,
     /// What `modules` said of each path asked about.
     sources: HashMap<String, Option<String>>,
@@ -119,17 +110,25 @@ impl<'a, 'm> Linker<'a, 'm> {
     pub fn new(
         modules: &'a mut Modules<'m>,
         signatures: &'a HashMap<String, Signature>,
+        libraries: &'a HashMap<String, Library>,
         host_records: Vec<String>,
     ) -> Self {
         Linker {
             modules,
             signatures,
+            libraries,
             host_records,
             sources: HashMap::new(),
             loaded: Vec::new(),
             index: HashMap::new(),
             stack: Vec::new(),
         }
+    }
+
+    /// Whether what `import` imports is the host's: from a namespace it
+    /// binds, or, imported whole by one name, `import task`, a library.
+    fn hosts(&self, import: &Import) -> bool {
+        import.library.is_empty() || hosts_library(&import.library, self.signatures, self.libraries)
     }
 
     /// The modules loaded, other than the program: their indices and paths,
@@ -202,37 +201,24 @@ impl<'a, 'm> Linker<'a, 'm> {
         let mut targets = HashMap::new();
         let mut records = Vec::new();
         for import in &first.imports {
-            if hosts_library(&import.library, self.signatures) {
-                if import.library.contains('.') {
-                    let root = import.library.split('.').next().unwrap_or_default();
-                    let message = format!(
-                        "{} is the host's: its libraries are one level, like {root}",
-                        import.library
-                    );
-                    errors.push(error(import.line, message));
-                    poisoned.extend(import.names.iter().map(|entry| entry.local.clone()));
-                }
+            if self.hosts(import) {
                 continue;
             }
             for entry in &import.names {
-                let failed = if entry.signature.is_some() {
-                    "only host functions declare a signature".to_string()
-                } else {
-                    match self.target(&import.library, &entry.name) {
-                        Ok(Ok(target)) => {
-                            if let Target::Record(..) = target {
-                                records.push(entry.local.clone());
-                            }
-                            if targets.insert(entry.local.clone(), target).is_some() {
-                                let message = format!("{} is already imported", entry.local);
-                                errors.push(error(entry.local_span, message));
-                            }
-                            continue;
+                let failed = match self.target(&import.library, &entry.name) {
+                    Ok(Ok(target)) => {
+                        if let Target::Record(..) = target {
+                            records.push(entry.local.clone());
                         }
-                        Ok(Err(message)) => message,
-                        // A module that doesn't load, said where it's imported.
-                        Err(failed) => failed.message,
+                        if targets.insert(entry.local.clone(), target).is_some() {
+                            let message = format!("{} is already imported", entry.local);
+                            errors.push(error(entry.local_span, message));
+                        }
+                        continue;
                     }
+                    Ok(Err(message)) => message,
+                    // A module that doesn't load, said where it's imported.
+                    Err(failed) => failed.message,
                 };
                 errors.push(error(entry.span, failed));
                 poisoned.push(entry.local.clone());
@@ -271,22 +257,10 @@ impl<'a, 'm> Linker<'a, 'm> {
         let mut targets = HashMap::new();
         let mut records = Vec::new();
         for import in &first.imports {
-            if hosts_library(&import.library, self.signatures) {
-                if import.library.contains('.') {
-                    let root = import.library.split('.').next().unwrap_or_default();
-                    let message = format!(
-                        "{} is the host's: its libraries are one level, like {root}",
-                        import.library
-                    );
-                    return Err(wrap(error(import.line, message)));
-                }
+            if self.hosts(import) {
                 continue;
             }
             for entry in &import.names {
-                if entry.signature.is_some() {
-                    let message = "only host functions declare a signature";
-                    return Err(wrap(error(entry.span, message)));
-                }
                 let target = match self.target(&import.library, &entry.name)? {
                     Ok(target) => target,
                     Err(message) => return Err(wrap(error(entry.span, message))),
@@ -375,7 +349,6 @@ impl<'a, 'm> Linker<'a, 'm> {
         }
         let mut source = Source::default();
         let mut from_modules = HashSet::new();
-        let mut shown = Vec::new();
         let mut local = HashMap::new();
         let mut modules = HashMap::new();
         for (name, target) in &self.loaded[root].targets {
@@ -395,9 +368,6 @@ impl<'a, 'm> Linker<'a, 'm> {
             let library = module != root;
             for record in &loaded.parsed.records {
                 let name = scope.records[&record.name].1.to_string();
-                if library {
-                    shown.push((name.clone(), format!("{}.{}", loaded.path, record.name)));
-                }
                 source.records.push(RecordDecl {
                     name,
                     fields: record
@@ -408,7 +378,7 @@ impl<'a, 'm> Linker<'a, 'm> {
                 });
             }
             for import in &loaded.parsed.imports {
-                if !hosts_library(&import.library, self.signatures) {
+                if !self.hosts(import) {
                     continue;
                 }
                 let mut entries = Vec::new();
@@ -420,12 +390,6 @@ impl<'a, 'm> Linker<'a, 'm> {
                     entries.push(Imported {
                         name: entry.name.clone(),
                         span: scope.span(entry.span),
-                        signature: entry.signature.as_ref().map(|(params, ret)| {
-                            (
-                                params.iter().map(|p| scope.param(p)).collect(),
-                                scope.ty(ret),
-                            )
-                        }),
                         local,
                         local_span: scope.span(entry.local_span),
                     });
@@ -435,15 +399,16 @@ impl<'a, 'm> Linker<'a, 'm> {
                         library: import.library.clone(),
                         names: entries,
                         line: import.line,
+                        whole: import.whole,
                     });
                 }
             }
             for function in &loaded.parsed.functions {
-                let original = function.name.clone();
-                let function = scope.function(function)?;
+                let function = scope
+                    .function(function)
+                    .map_err(|e| in_module(&loaded.path, e))?;
                 if library {
                     from_modules.insert(function.name.clone());
-                    shown.push((function.name.clone(), format!("{}.{original}", loaded.path)));
                 }
                 source.functions.push(function);
             }
@@ -465,12 +430,9 @@ impl<'a, 'm> Linker<'a, 'm> {
             .map(|(i, name)| (name.clone(), i as u32))
             .collect();
         source.records.sort_by_key(|r| order[&r.name]);
-        // Longest first, so no name is replaced inside another.
-        shown.sort_by_key(|(name, _): &(String, String)| std::cmp::Reverse(name.len()));
         Ok(Linked {
             source,
             from_modules,
-            shown,
             local,
             modules,
         })
@@ -497,9 +459,9 @@ struct Naming {
     taken_records: HashSet<String>,
 }
 
-/// `sales__pricing__discount`
+/// `sales.pricing.discount`
 fn mangle(path: &str, name: &str) -> String {
-    format!("{}__{name}", path.replace('.', "__"))
+    format!("{path}.{name}")
 }
 
 /// `base`, or if it's taken, `base_2`, `base_3` and on: a name not in
@@ -570,10 +532,8 @@ impl Naming {
                         self.taken_functions.insert(local.clone());
                         (local.clone(), true)
                     }
-                    _ => (
-                        fresh(mangle(&module.path, local), &mut self.taken_functions),
-                        true,
-                    ),
+                    // Not a path: codegen reads `name.Record` as a generic's use.
+                    _ => (fresh(local.clone(), &mut self.taken_functions), true),
                 };
                 self.import_owners.insert(named.0.clone(), what);
                 self.imports.insert((index, local.clone()), named);
