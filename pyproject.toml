@@ -1,14 +1,14 @@
 [project]
 name = "torva"
-version = "0.6.0"
-description = "A lightweight virtual machine that runs programs as fibers across all CPU cores"
+version = "0.7.0"
+description = "Compiles a typed subset of Python to WebAssembly and runs it sandboxed in Wasmtime"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
     { name = "travispaxton", email = "2214573+travispaxton@users.noreply.github.com" }
 ]
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 dependencies = []
 
 [project.urls]
@@ -19,7 +19,7 @@ module-name = "torva"
 features = ["python"]
 
 [tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.rs" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "torva.pyi" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.rs" }, { file = "src/**/*.py" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "torva.pyi" }]
 
 [tool.pyrefly]
 project-includes = [

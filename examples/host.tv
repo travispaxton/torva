@@ -1,9 +1,0 @@
-from host import log, fetch_price
-import task
-
-fn total(a: str, b: str) -> float {
-    log("pricing " + a + " and " + b)
-    x = task.start(fetch_price, a)
-    y = task.start(fetch_price, b)
-    return x.wait() + y.wait()
-}

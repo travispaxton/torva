@@ -18,7 +18,3 @@ target/
 
 # Test cache
 .pytest_cache/
-
-# Compiled programs
-*.tva
-*.tvb

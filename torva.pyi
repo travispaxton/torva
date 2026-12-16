@@ -1,442 +1,192 @@
-import asyncio
 import logging
-from collections.abc import Callable, Iterable, Mapping
-from typing import Literal, NotRequired, Protocol, Required, TypedDict, overload
+from collections.abc import Callable, Coroutine
+from concurrent.futures import Executor
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from string.templatelib import Template
+from typing import Any
 
-type Namespace = Mapping[str, Callable[..., object] | Library | Namespace]
-"""Functions by name, Torva's libraries, and namespaces nested in it."""
-type Value = int | float | bool | str | None | list[Value] | dict[Value, Value] | Record
+from _typeshed import DataclassInstance
 
-class Library:
-    """One of Torva's libraries, which a host binds to a namespace with
-    `bind`: `torva.task`, `torva.log` or `torva.math`."""
-
-task: Library
-"""`start(function, ...args)` runs a function in a new task."""
-log: Library
-"""`debug`, `info`, `warning` and `error` hand a value to the VM's logger."""
-math: Library
-"""`abs`, `min`, `max`, `round`, `floor`, `ceil`, `trunc`, `is_nan`,
-`is_finite`, and the constants `inf`, `pi` and `e`."""
+type _Scalar = (
+    int | float | str | date | datetime | Decimal | timedelta | DataclassInstance | None
+)
+type _Argument = _Scalar | list[Any] | dict[Any, Any]
+type _Value = _Scalar | Template | list[_Value] | dict[_Value, _Value]
 
 class CompileError(Exception):
-    """Raised for source code that does not compile."""
+    """The source is outside the supported subset of Python, or mistyped.
 
-    line: int | None
-    """The line it names, if any."""
-    start: int | None
-    """Where the source it's about starts and ends, in characters, if it's
-    about one place."""
-    end: int | None
+    `message` says how, and the rest say where: from a character to just past
+    the last, with lines and columns counted from 1. They are None if the
+    problem is in what `load` was given besides the source."""
 
-class LimitExceeded(RuntimeError):
-    """Raised when a run exceeds one of the limits its VM was created with."""
-
-class Deadlock(RuntimeError):
-    """Raised when every task of a run waits for a task slot, directly or by
-    waiting on a task that does, so none can ever free one."""
-
-class Record(dict[str, Value]):
-    """A Torva record: its fields as a dict, and the record's name. Records
-    come back from Torva as `Record`s; a plain dict also passes where a record
-    is expected.
-
-    A subclass declares a record type the host gives programs, which use it
-    without declaring it: the class name is the record's name and its
-    annotations are its fields, in order. `compile` and `Module.check` find
-    the subclasses that `host` and `exports` annotations name, and records of
-    those types come back as instances of them:
-
-        class Point(torva.Record):
-            x: float
-            y: float
-
-        Point(x=1.0, y=2.0)"""
-
-    name: str
-    @overload
-    def __init__(
-        self, name: str, fields: Mapping[str, Value] = ..., /, **more: Value
-    ) -> None: ...
-    @overload
-    def __init__(self, fields: Mapping[str, Value] = ..., /, **more: Value) -> None: ...
-
-class Arg:
-    """An argument of a host call, as `compile` gives it to a `checks` function."""
-
-    @property
-    def type(self) -> str:
-        """Its type in the source, like `"str"` or `"list[any]"`."""
-    @property
-    def value(self) -> Value:
-        """Its value if it's a literal, otherwise None."""
-    @property
-    def literal(self) -> bool:
-        """Whether it's a literal: a string, number, bool or nil."""
-    @property
-    def items(self) -> list[Arg] | None:
-        """Its items if it's a list literal, otherwise None."""
-    @property
-    def entries(self) -> list[tuple[Arg, Arg]] | None:
-        """Its keys and values if it's a map literal, otherwise None."""
-
-class Module:
-    """A compiled and verified module, ready to run."""
-
-    @staticmethod
-    def from_text(text: str) -> Module:
-        """Reads a module in the text format; raises ValueError if invalid."""
-    @staticmethod
-    def from_bytes(data: bytes) -> Module:
-        """Reads a module in the binary format; raises ValueError if invalid."""
-    @property
-    def functions(self) -> list[str]:
-        """The names of the functions the module defines."""
-    @property
-    def host_records(self) -> list[str]:
-        """The names of the records the module took from the host."""
-    def check(
-        self,
-        exports: Mapping[str, Callable[..., object]],
-        records: Iterable[type[Record]] | None = None,
-        resolve: Callable[[str], type[Record] | None] | None = None,
-    ) -> None:
-        """Raises ValueError unless the module defines each function in
-        `exports`, with the signature its Python function's annotations give,
-        and each `Record` subclass those annotations name or `records` lists,
-        with the same fields; for a module loaded with `from_bytes` or
-        `from_text`. With `resolve`, each record the module took from the host
-        must still be one `resolve` returns a class for, with the same fields.
-        Records then come back from the module as those classes."""
-    def to_text(self) -> str: ...
-    def to_bytes(self) -> bytes: ...
-
-class VirtualMachine:
-    def __init__(
-        self,
-        workers: int | None = None,
-        bind: Mapping[str, Namespace | Library] | None = None,
-        *,
-        fuel: int | None = None,
-        fuel_mode: Literal["instructions", "control_flow"] = "instructions",
-        time: float | None = None,
-        memory: int | None = None,
-        tasks: int | None = None,
-        cores: int | None = None,
-        host_time: float | None = None,
-        host_times: Mapping[str, float] | None = None,
-        logger: logging.Logger | None = None,
-        trace: bool = False,
-    ) -> None:
-        """Runs modules, any number of them at once. `bind` maps namespaces to
-        what modules may import from them: a dict of Python functions by name,
-        `{"host": {"log": log}}`, which `from host import log` imports, or one
-        of Torva's libraries, `{"task": torva.task}`, which `import task` or
-        `from task import start` imports. Dicts nest namespaces:
-        `{"std": {"math": torva.math}}` is imported with `import std.math`.
-        A module that imports anything the
-        VM doesn't bind fails to load. Host function names elsewhere, as in
-        `host_times`, are full: `"host.log"`.
-        `async def` functions run on the event loop of the `run` call that led
-        to them; plain functions run in that loop's default thread pool. Both
-        run in a copy of the `contextvars` the `run` call was made in, so a
-        host can tell its functions who a run is for.
-
-        The limits apply to each `run` call together with the tasks it starts;
-        exceeding one raises `LimitExceeded`, which the program cannot catch:
-        `fuel` (units of guest and host work), `time` (seconds), `memory`
-        (bytes of registers in use and of strings, lists, maps and records
-        held), `tasks` (running at once; `task.start` waits for a free slot)
-        and `cores` (fibers running at once). `host_time` is how many seconds a
-        host function may take to reply, and `host_times` sets it per function;
-        past it, the program gets a `HostError`.
-
-        When `fuel` is set, `fuel_mode="instructions"` prepays instruction
-        counts at block entry. `fuel_mode="control_flow"` charges one unit
-        for a taken jump, guest call, task start, host call, or exception
-        caught while executing an instruction. Host charges use the same
-        balance in either mode.
-
-        `logger` gets what programs log, as `str()` shows it, at the level
-        they log it:
-        `log.debug`, `log.info`, `log.warning` and `log.error` from the
-        `torva.log` library. Without a logger, logging does nothing.
-
-        With `trace`, `logger` also gets every instruction the VM runs, at
-        DEBUG level, as `[task 2] add 0: add_int r2 r0 r1 ; r0=2 r1=3`: the
-        fiber (a task, or a `run` call), the function, the instruction's
-        number, the instruction, and the values of the registers it reads.
-        Tracing slows the VM down; without it, it costs nothing."""
-    def run(self, module: Module, function: str, *args: Value) -> asyncio.Future[Value]:
-        """Runs `module`'s `function` in a new fiber; the future resolves to
-        its result. Raises ValueError if the module imports anything the VM
-        doesn't bind.
-
-        Results that are error kinds (such as a caught `DivisionByZero`) come
-        back as their name."""
-    @overload
-    def function(self, module: Module, name: str) -> Function: ...
-    @overload
-    def function[**P, R](
-        self, module: Module, name: str, signature: Callable[P, R]
-    ) -> Function[P, R]:
-        """`module`'s function `name`, to call like a Python function:
-        `await vm.function(module, "add")(2, 3)` is
-        `await vm.run(module, "add", 2, 3)`, with the module loaded once.
-        Raises ValueError if the module has no such function, or imports
-        anything the VM doesn't bind.
-
-        `signature` is a Python function, usually a stub, whose annotations
-        the program's function must match (raising ValueError if it does
-        not), and that gives the returned function its type."""
-    def interrupt(self) -> None:
-        """Raises `Interrupted` in fibers started by `run` and `Cancelled` in
-        their tasks, at each one's next jump, call or wait."""
-
-class Function[**P = ..., R = Value]:
-    """A function of a VM's program. Calling it runs it in a new fiber, like
-    `VirtualMachine.run`."""
-
-    name: str
-    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> asyncio.Future[R]: ...
-
-class Member(TypedDict):
-    name: str
-    detail: str
-    """A field's type, a method's or function's signature, `pop() -> int`, or
-    what a library is."""
-    kind: str
-    """"field", "method", "function", "constant", or in an import, "module"; from a
-    string language, what it says."""
-
-class Completion(TypedDict):
-    of: str
-    """The type of the value before the dot, or the library's path:
-    `std.log`; in an import, `libraries`, or the namespace imported from."""
-    members: list[Member]
-
-class Suggestion(TypedDict, total=False):
-    name: Required[str]
-    detail: str
-    kind: str
-    """What it is, for an editor's icon: `keyword`, `field` or `type`, say.
-    "text" if left out."""
-
-class CompletesStrings(Protocol):
-    def complete(
-        self,
-        text: str,
-        offset: int,
-        record: str | None,
-        index: int,
-        named: Mapping[str, str | None],
-    ) -> Iterable[Suggestion] | None:
-        """What can go `offset` characters into `text`."""
-
-class HighlightsStrings(Protocol):
-    def highlight(
-        self, text: str, record: str | None, index: int, named: Mapping[str, str | None]
-    ) -> Iterable[tuple[int, int, str] | tuple[int, int, str, str]] | None:
-        """The parts of `text` to color: (start, end, kind), counting
-        characters into it, or (start, end, kind, hover) with what an
-        editor shows hovering over it."""
-
-type StringLanguage = CompletesStrings | HighlightsStrings
-"""A language for the strings passed to a host function, like the query
-in `query[Account]("SELECT name FROM Account")`, for editors. Give an
-object with either or both methods; `text` is what's between the
-string's quotes, as written, `record` the record a generic call names,
-`index` which argument the string is, from 0, after the record, and
-`named` the arguments the call gives by name, in order, each with its
-value's type, or None if it has none: `{"id": "int"}` for
-`query[Account]("... = :id", id: 1)`."""
-
-def complete(
-    source: str,
-    offset: int,
-    bind: Mapping[str, Namespace | Library] | None = None,
-    exports: Mapping[str, Callable[..., object]] | None = None,
-    records: Iterable[type[Record]] | None = None,
-    resolve: Callable[[str], type[Record] | None] | None = None,
-    strings: Mapping[str, StringLanguage] | None = None,
-    modules: Callable[[str], str | None] | Mapping[str, str] | None = None,
-) -> Completion | None:
-    """What can follow the `.` before `offset`, a count of characters into
-    `source`, for an editor: after `account.` or `account.na`, the fields of
-    account's record; after a list, map or task, its methods; after `log.`,
-    `math.` or `task.`, the library's functions; in an import, the libraries
-    after `from`, and after `import` or a comma, what the library has that
-    isn't imported yet; in a string passed to host function `f`, what
-    `strings[f].complete` says. The source may be mid-edit: what doesn't
-    parse or compile is skipped. None if there's no `.` there, or the value
-    before it can't be typed. `bind`, `exports`, `records`, `resolve` and
-    `modules` are as for `compile`. With `modules` a mapping, an import's
-    path completes to its paths: after `from` and each `.`, their next
-    names; and after `from sales.pricing import`, what the module defines,
-    and the modules in it."""
-
-class Highlight(TypedDict):
-    start: int
-    """Where it starts and ends in the source, counting characters."""
-    end: int
-    kind: str
-    hover: NotRequired[str]
-    """What hovering over it shows, if the language says."""
-
-class Problem(TypedDict):
-    line: int | None
     message: str
-    """The error, without its `line N: `."""
-    start: int | None
-    """Where the source it's about starts and ends, in characters, if it's
-    about one place."""
-    end: int | None
+    line: int | None
+    column: int | None
+    end_line: int | None
+    end_column: int | None
 
-class Typed(TypedDict):
-    start: int
-    """Where the expression starts and ends, in characters."""
-    end: int
+def method[F: Callable[..., object]](function: F) -> F:
+    """Decorates a dataclass's method that programs can call. Its parameters,
+    apart from `self`, and its result need annotations. Like a function given to
+    `Runtime.load`, it runs outside the sandbox, with `self` a copy of the
+    program's object: what it changes there doesn't reach the program.
+
+    To know which object it's a copy of, give the class a `__torva_origin__`:
+
+        __torva_origin__: ClassVar["Account | None"] = None
+
+    Whatever a program gives the host, as `self`, an argument or a result, then
+    has there the very object that the host gave the program, or None if the
+    program made it. The class needs an instance dictionary for the `ClassVar`
+    marker, or a dedicated writable slot for `__torva_origin__`."""
+
+def returns[F: Callable[..., object]](
+    resolve: Callable[[Template], object],
+) -> Callable[[F], F]:
+    """Decorates a function for `Runtime.load` whose result's type depends on
+    the t-string it's called with, as an SQL query's does. It needs one
+    Template parameter, and a program must write the t-string in the call.
+
+    `load` calls `resolve`, perhaps more than once, with each such t-string,
+    whose values are their types, such as `int` or `str | None`. It returns the
+    result's type, such as `list[User]`, whose dataclasses `load` must be given
+    too. A ValueError it raises is a CompileError at the t-string; any other
+    error comes out of `load` as it is."""
+
+class Expression:
+    """Part of a program that has a type, with its place as in `CompileError`.
+    Where a function is named, `type` is its signature, as in
+    `(x: int) -> str`."""
+
+    line: int
+    column: int
+    end_line: int
+    end_column: int
     type: str
 
-class Described(TypedDict):
-    start: int
-    """Where the name starts and ends, in characters."""
-    end: int
-    hover: str | None
-    """Its definition, as source: `record Point { x: int, y: int }` or
-    `fn length(p: Point) -> float`. None for a variable, whose type is in
-    `types`."""
-    definition: Definition | None
-    """For a record, function, record field or variable the source defines,
-    where its name is in its definition, for go-to-definition: a variable's
-    is where its function first binds it. For a function or record from a
-    module, where it is in the module's source; for a module imported
-    whole, its start."""
+class Class:
+    """A class a program can use. Its fields' types and its methods' signatures
+    are by name."""
 
-class Definition(TypedDict):
-    start: int
-    """Where it starts and ends, in characters."""
-    end: int
-    module: str | None
-    """The module whose source it's in, by its path; None for the source
-    analyzed."""
+    name: str
+    fields: dict[str, str]
+    methods: dict[str, str]
+    static_methods: dict[str, str]
 
-class Analysis(TypedDict):
-    errors: list[Problem]
-    """By line. A use of something that had an error adds no error of its own."""
-    types: list[Typed]
-    """By where they start; an expression comes before those inside it."""
-    highlights: list[Highlight]
-    """Where to color the strings passed to functions `strings` has
-    languages for, as their `highlight` says, in order."""
-    hovers: list[Described]
-    """What the names of records, functions, fields and variables are, in
-    order."""
-    modules: dict[str, str]
-    """The source of each module a hover's definition is in, by its path."""
+class Analysis:
+    expressions: list[Expression]
+    """In the order they start, a longer one before those within it."""
+    classes: list[Class]
+    """Those given to `analyze`, with those they use, then the program's."""
 
-def analyze(
-    source: str,
-    bind: Mapping[str, Namespace | Library] | None = None,
-    exports: Mapping[str, Callable[..., object]] | None = None,
-    records: Iterable[type[Record]] | None = None,
-    resolve: Callable[[str], type[Record] | None] | None = None,
-    checks: Mapping[str, Callable[..., object]] | None = None,
-    strings: Mapping[str, StringLanguage] | None = None,
-    modules: Callable[[str], str | None] | Mapping[str, str] | None = None,
-) -> Analysis:
-    """Everything wrong with `source`, which may be mid-edit, for an editor:
-    what doesn't lex, parse or compile, going on past each error, and the
-    type of each expression that compiles. `checks` run on the host calls in
-    the functions that compile; their errors are about the whole call.
-    `strings` gives the languages of strings passed to host functions, which
-    say where to color them. `bind`, `exports`, `records`, `resolve`,
-    `checks` and `modules` are as for `compile`. With `modules`, only the
-    program's own functions are analyzed: an import that can't be loaded is
-    an error where it's imported, and what comes from modules is named by
-    path, `sales.pricing.Quote`."""
+def analyze(source: str, *types: type | Callable[..., object]) -> Analysis:
+    """Finds the types in a program, for an editor to show. `types` are as for
+    `Runtime.load`.
 
-def charge(fuel: int) -> None:
-    """Spends `fuel` of the run's fuel limit on the work of the host function
-    calling it, as it goes: at once, or bit by bit in a long-running one.
-    Raises `LimitExceeded` if the run can't afford it, which fails the run
-    whatever the function returns, or if the run has already failed, so the
-    function can stop. With no fuel limit, the charge has no cost. Raises
-    `RuntimeError` outside a host function a program called."""
+    The program can be incomplete or wrong, as it is while it's being typed:
+    what that leaves unknown isn't included. `Runtime.load` says what's
+    wrong."""
 
-def format(source: str) -> str:
-    """`source` in the standard layout: four-space indents, one space around
-    operators and after commas, `{ x: 1 }` and `f(x)`, at most one blank
-    line, and one between top-level functions and records. Line breaks end
-    statements, so it keeps the source's and adds none inside them. Raises
-    CompileError if `source` doesn't lex or parse."""
+class Program:
+    """A compiled program, ready to call any number of times."""
 
-def optional[F: Callable[..., object]](function: F) -> F:
-    """`function`, for `exports`, marked as a function the program may leave
-    out; if the program defines it, it must still have the signature
-    `function`'s annotations give. `function` itself stays required."""
+    def to_wasm(self) -> bytes:
+        """The WebAssembly binary, which Runtime.load_wasm loads."""
+    def to_wat(self) -> str:
+        """The WebAssembly text, which Runtime.load_wat loads."""
 
-def compile(
-    source: str,
-    bind: Mapping[str, Namespace | Library] | None = None,
-    exports: Mapping[str, Callable[..., object]] | None = None,
-    records: Iterable[type[Record]] | None = None,
-    resolve: Callable[[str], type[Record] | None] | None = None,
-    checks: Mapping[str, Callable[..., object]] | None = None,
-    modules: Callable[[str], str | None] | Mapping[str, str] | None = None,
-) -> Module:
-    """Compiles Torva source; raises CompileError if it does not compile.
-    `bind` maps namespaces to what the host binds there, as for
-    `VirtualMachine`: dicts of Python functions, whose annotations give their
-    types, and Torva's libraries. `{"db": {"query": query}}` binds `db.query`,
-    imported with `from db import query`, without a signature: the
-    annotations are its signature. A function's parameters' defaults (None, a bool, int, float or str, []
-    or {}) are defaults in Torva too: calls may leave those arguments out.
-    `exports` maps the names of functions the program must define to
-    Python functions whose annotations give the signatures they must have.
-    The `Record` subclasses those annotations name, and any in `records`, are
-    records the program uses without declaring them.
+class Runtime:
+    """Compiles programs and calls their functions, each call in a fresh
+    sandbox that fails with RuntimeError once it passes `timeout` seconds or
+    `memory` bytes (5 seconds and 256 MiB by default). `memory` can be at most
+    32 GiB, and programs loaded with over 4 GiB run slower.
 
-    `resolve` is asked about each other record the source uses without
-    declaring (a capitalized name used as a type or record literal), and
-    returns its `Record` subclass, or None to leave it unknown.
+    `cpu_timeout` limits processor time spent running the program and its
+    synchronous host functions. To run more calls than there are cores, use
+    that with a longer `timeout`.
 
-    A generic host function, `def query[T: Record](record: type[T], sql: str)
-    -> list[T]`, is called with a record: `query[User]("...")` returns
-    `list[User]`, and the Python function gets the `User` class. For a
-    record the source declares, it gets a `Record` subclass Torva makes,
-    whose annotations are the record's fields.
+    At most `calls` calls run or are suspended at once (1,000 by default). More
+    wait their turn, which their `timeout` includes. Cross-runtime calls also
+    wait for a place in the loading runtime's instance pool. To give nested
+    calls their own capacity, load and call their programs on a separate
+    runtime.
 
-    An annotation `T | None` (or `Optional[T]`) is Torva's optional `T?`.
+    Each line a call prints goes to `logger.info` when the call ends, even if
+    it failed. Past 1 MiB, the rest is dropped and a last line says so. Without a
+    logger, all printed output is dropped."""
 
-    Torva source has no `any` type; `typing.Any` leaves a host type open.
-    A host function's parameter annotated `Any` takes a value of any type,
-    and a list or map literal with mixed values, like `[name, 1]`, can be
-    passed to a `list[Any]` or `dict[K, Any]`. A value the host gives as
-    `Any` can only be passed on: to `str`, to `log`, or to another `Any`.
+    def __init__(
+        self,
+        *,
+        timeout: float | None = None,
+        cpu_timeout: float | None = None,
+        memory: int | None = None,
+        calls: int | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None: ...
+    def load(self, source: str, *types: type | Callable[..., object]) -> Program:
+        """Compiles source to native code; raises CompileError.
 
-    `checks` maps host functions' full names, `"db.query"`, to functions
-    called once for each call
-    of that host function in the source, in source order. Each gets the
-    record class first if the host function is generic, then an `Arg` for
-    each of the call's arguments: its type, its value if it's a literal, its
-    items if it's a list literal, or its entries if it's a map literal. An
-    exception it raises fails the compile with a CompileError naming the
-    call's line.
+        Each dataclass in `types`, and any its fields use, is a class the
+        program can use by name, with its defaults except those from a
+        `default_factory` other than `list` or `dict`. It can call those of
+        their methods that have `torva.method`.
+        When a record crosses back into Python, Torva copies its fields
+        directly into a dataclass instance.
 
-    A host function with `**params` takes named arguments past its
-    parameters, which its check gets as keyword arguments, `Arg`s, and the
-    function gets as keyword arguments when it runs. It must have a check,
-    and only a host function may have `**`.
+        The program's own classes can be based on one of those, and get its
+        fields and methods. They need no `@dataclass` if it has
+        `typing.dataclass_transform`.
 
-    `modules` gives the source of each module the program imports, by its
-    dotted path, or None if there's no such module, as a function of the
-    path or a mapping of paths to sources: `from sales.pricing
-    import discount` asks for "sales.pricing" (and "sales.pricing.discount",
-    in case that's a module), and `from sales import pricing`, a module,
-    lets the program call `pricing.discount(x)`. Modules import records by
-    name too, and import each other, but not in a cycle. What the host binds
-    comes first: `modules` is never asked about a namespace whose first name
-    the host binds anything under. Each module compiles on its own, its errors naming
-    its path, then into the program, which is one ordinary module. What
-    `modules` raises is raised from `compile`."""
+        Each function in `types` is one the program can call by name. Its
+        parameters and result need annotations, and a parameter's can be a
+        union, such as `list[User] | list[Order]`. It runs outside the sandbox.
+        A synchronous function already running can finish after the deadline.
+        It can be `async def` if the program is run with `call_async`, and the
+        program calls it without `await`. The program can catch supported
+        errors such as ValueError. Any uncaught error reaches the caller as it is.
+
+        Raises TypeError unless the program defines each protocol's public
+        methods with exactly their annotated types, omitting `self` or `cls`
+        where applicable. A class in a protocol has the static methods that
+        the program's class of that name must."""
+    def load_wasm(self, wasm: bytes, *types: type | Callable[..., object]) -> Program:
+        """Loads trusted output from Program.to_wasm. Raises ValueError, or
+        TypeError for an unsatisfied protocol or a missing or changed dataclass
+        or function."""
+    def load_wat(self, wat: str, *types: type | Callable[..., object]) -> Program:
+        """Loads trusted output from Program.to_wat. Raises ValueError, or
+        TypeError for an unsatisfied protocol or a missing or changed dataclass
+        or function."""
+    def call(
+        self, program: Program, name: str, *args: _Argument, now: datetime | None = None
+    ) -> _Value:
+        """Calls a top-level `def`, or a static method as `Class.method`,
+        without holding the GIL. Arguments with defaults can be left off the
+        end.
+
+        `datetime.now()`, `date.today()` and `time.time()` stay at `now` for the
+        whole call, by default the time it was made. An explicit `now` must be
+        in the years 1970 through 9999 in UTC. A naive datetime passed in is
+        taken as UTC, and datetimes returned are aware."""
+    def call_async(
+        self,
+        program: Program,
+        name: str,
+        *args: _Argument,
+        now: datetime | None = None,
+        executor: Executor | None = None,
+    ) -> Coroutine[Any, Any, _Value]:
+        """`call`, for asyncio. The program is suspended, and takes no thread,
+        while it waits for an `async def` function. That runs in the task which
+        awaits this.
+
+        The program, and functions that aren't `async def`, run on threads of
+        `executor`, by default the event loop's, with the caller's context
+        variables. With more calls running than threads, they take turns.
+
+        `timeout` includes time waiting for an executor thread and time spent
+        suspended. A synchronous host function already running may finish after
+        the call times out or is cancelled."""
