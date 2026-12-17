@@ -1,0 +1,39 @@
+[package]
+name = "torva"
+version = "0.7.1"
+edition = "2024"
+rust-version = "1.98"
+description = "Compiles a typed subset of Python to WebAssembly and runs it sandboxed in Wasmtime"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/travispaxton/torva"
+
+[lib]
+name = "torva"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+async-io = "2.6"
+cpu-time = "1.0.0"
+pyo3 = { version = "0.30.1", features = ["abi3-py314"], optional = true }
+rayon = "1"
+ruff_python_ast = "0.0.24"
+ruff_python_parser = "0.0.24"
+ruff_text_size = "0.0.24"
+siphasher = "1"
+tokio = { version = "1.54", default-features = false, features = ["sync"] }
+unicode-normalization = "0.1.26"
+wasm-encoder = "0.264"
+wasmparser = "0.263"
+wasmprinter = "0.263"
+wasmtime = "51"
+wasmtime-wasi = "51"
+wat = "1.264"
+zmij = "1"
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["rt", "time"] }
+
+[features]
+# The Python extension module; maturin enables it.
+python = ["dep:pyo3"]

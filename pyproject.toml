@@ -1,0 +1,42 @@
+[project]
+name = "torva"
+version = "0.7.1"
+description = "Compiles a typed subset of Python to WebAssembly and runs it sandboxed in Wasmtime"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "travispaxton", email = "2214573+travispaxton@users.noreply.github.com" }
+]
+requires-python = ">=3.14"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/travispaxton/torva"
+
+[tool.maturin]
+module-name = "torva"
+features = ["python"]
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.rs" }, { file = "src/**/*.py" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "torva.pyi" }]
+
+[tool.pyrefly]
+project-includes = [
+    "**/*.py*",
+]
+
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "maturin>=1.16.0",
+    "pyrefly>=1.5.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]

@@ -1,0 +1,3 @@
+[env]
+# compiling deeply nested source takes more without optimization
+RUST_MIN_STACK = "8388608"

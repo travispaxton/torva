@@ -1,0 +1,144 @@
+name: Release
+
+# Pushing a version tag, on a commit of main, releases that commit: CI, then
+# the GitHub release with the built files, then PyPI from those files. See
+# docs/releasing.md.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          versions = {
+              path: tomllib.loads(Path(path).read_text(encoding="utf-8"))[section]["version"]
+              for path, section in [("Cargo.toml", "package"), ("pyproject.toml", "project")]
+          }
+          tag = os.environ["GITHUB_REF_NAME"]
+          if set(versions.values()) != {tag.removeprefix("v")}:
+              raise SystemExit(f"tag {tag} doesn't match the versions: {versions}")
+          PY
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            { echo "$GITHUB_REF_NAME is not on main" >&2; exit 1; }
+
+  wheels:
+    needs: [ci, version]
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64 }
+          - { os: macos-latest, target: aarch64 }
+          - { os: macos-15-intel, target: x86_64 }
+          - { os: windows-latest, target: x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --locked --out dist
+          manylinux: auto
+      - name: Smoke test the installed wheel
+        shell: bash
+        run: |
+          python -m pip install --no-deps dist/*.whl
+          python - <<'PY'
+          import asyncio
+          import torva
+
+          async def double(x: int) -> int:
+              return 2 * x
+
+          runtime = torva.Runtime(calls=2)
+          program = runtime.load("def f(x: int) -> int:\n    return double(x)\n", double)
+          program = runtime.load_wasm(program.to_wasm(), double)
+          assert asyncio.run(runtime.call_async(program, "f", 21)) == 42
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.target }}
+          path: dist
+
+  sdist:
+    needs: [ci, version]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+  github-release:
+    needs: [version, wheels, sdist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [ "$draft" != true ]; then
+              echo "Release $TAG is already published" >&2
+              exit 1
+            fi
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --draft=false
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
+          fi
+
+  publish:
+    needs: github-release
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - run: gh release download "$TAG" --dir dist --pattern '*.whl' --pattern '*.tar.gz'
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
