@@ -20,6 +20,7 @@ use wasmtime::{
 
 use crate::compile::{BLOCKS, JOINED, STACK, Type};
 use crate::compile::{Record, Records};
+pub(crate) use crate::constants::LEAF;
 use crate::value::{OutOfMemory, Units};
 use crate::{Limits, State};
 
@@ -37,9 +38,6 @@ const BETWEEN: usize = 32 << 20;
 // The kinds of block, in the low bits of one, with what's a pointer in it above
 // them.
 const FREE: u32 = 0;
-/// No pointers: strs, the memory of lists and dicts, boxed ints and the like.
-/// Above it, a str has its hash as a dict's key, once that's known, or 0.
-pub(crate) const LEAF: u32 = 1;
 /// A bit for whether the elements are pointers.
 const LIST: u32 = 2;
 /// A bit for whether the keys are pointers, then one for the values.

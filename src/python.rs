@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pyo3::create_exception;
 use pyo3::exceptions::{
-    PyException, PyIndexError, PyKeyError, PyOverflowError, PyRecursionError, PyRuntimeError,
-    PyTypeError, PyUnboundLocalError, PyValueError, PyZeroDivisionError,
+    PyException, PyImportError, PyIndexError, PyKeyError, PyOverflowError, PyRecursionError,
+    PyRuntimeError, PyTypeError, PyUnboundLocalError, PyValueError, PyZeroDivisionError,
 };
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -826,6 +826,60 @@ struct PyAnalysis {
     classes: Vec<Py<PyClassInfo>>,
 }
 
+/// Makes a program a WebAssembly component.
+#[pyfunction]
+#[pyo3(signature = (source, wit, world = None, *, imports = None, exports = None, types = None, resolve = None))]
+#[allow(clippy::too_many_arguments)]
+fn component<'py>(
+    py: Python<'py>,
+    source: &str,
+    wit: &str,
+    world: Option<String>,
+    imports: Option<HashMap<String, String>>,
+    exports: Option<HashMap<String, String>>,
+    types: Option<HashMap<String, Bound<'py, PyAny>>>,
+    resolve: Option<Py<PyAny>>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let mut known = Vec::new();
+    for (name, ty) in types.into_iter().flatten() {
+        known.push((name, from_annotation(&ty, &mut Records::default())?));
+    }
+    let raised = Raised::default();
+    let resolve = resolve.map(|resolve| -> Arc<crate::Resolve> {
+        let raised = raised.clone();
+        Arc::new(move |module, name| {
+            Python::attach(|py| {
+                let found = resolve.call1(py, (module, name));
+                match found.and_then(|found| found.extract::<Option<String>>(py)) {
+                    Ok(found) => Ok(found),
+                    Err(e) if e.is_instance_of::<PyImportError>(py) => Err(e.value(py).to_string()),
+                    Err(e) => {
+                        let message = e.to_string();
+                        *lock(&raised) = Some(e);
+                        Err(message)
+                    }
+                }
+            })
+        })
+    });
+    let given = crate::Component {
+        world,
+        imports: imports.into_iter().flatten().collect(),
+        exports: exports.into_iter().flatten().collect(),
+        types: known,
+        resolve,
+    };
+    let made = py.detach(|| crate::component(source, wit, &given));
+    if let Some(e) = lock(&raised).take() {
+        return Err(e);
+    }
+    let made = made.map_err(|e| match e.is::<crate::CompileError>() {
+        true => to_py_err(e),
+        false => PyValueError::new_err(e.to_string()),
+    })?;
+    Ok(PyBytes::new(py, &made))
+}
+
 /// Finds the types in a program, which can be incomplete or wrong.
 #[pyfunction]
 #[pyo3(signature = (source, *types))]
@@ -1074,6 +1128,7 @@ fn to_annotation<'py>(
         Type::Float => builtin("float"),
         Type::Bool => builtin("bool"),
         Type::Str => builtin("str"),
+        Type::Bytes => builtin("bytes"),
         Type::DateTime => datetime("datetime"),
         Type::TimeDelta => datetime("timedelta"),
         Type::Date => datetime("date"),
@@ -1296,6 +1351,7 @@ fn from_annotation(t: &Bound<'_, PyAny>, records: &mut Records) -> PyResult<Type
         ("float", Type::Float),
         ("bool", Type::Bool),
         ("str", Type::Str),
+        ("bytes", Type::Bytes),
     ] {
         if t.is(&builtins.getattr(name)?) {
             return Ok(ty);
@@ -1433,6 +1489,8 @@ fn from_py_at(
         Value::Float(obj.extract()?)
     } else if let Ok(s) = obj.cast::<PyString>() {
         Value::Str(s.to_str()?.to_owned())
+    } else if let Ok(bytes) = obj.cast::<PyBytes>() {
+        Value::Bytes(bytes.as_bytes().to_owned())
     } else if let Ok(list) = obj.cast::<PyList>() {
         Value::List(list.iter().map(|i| from_py(&i)).collect::<PyResult<_>>()?)
     } else if obj.is_instance(&datetime.getattr("datetime")?)? {
@@ -1500,6 +1558,7 @@ fn to_py<'py>(py: Python<'py>, value: &Value, classes: &Classes) -> PyResult<Bou
         Value::Float(f) => PyFloat::new(py, *f).into_any(),
         Value::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
         Value::Str(s) => PyString::new(py, s).into_any(),
+        Value::Bytes(b) => PyBytes::new(py, b).into_any(),
         Value::None => py.None().into_bound(py),
         Value::List(items) => PyList::new(
             py,
@@ -1580,6 +1639,7 @@ fn torva(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyExpression>()?;
     m.add_class::<PyClassInfo>()?;
     m.add_function(wrap_pyfunction!(analyze, m)?)?;
+    m.add_function(wrap_pyfunction!(component, m)?)?;
     m.add_function(wrap_pyfunction!(method, m)?)?;
     m.add_function(wrap_pyfunction!(returns, m)?)?;
     m.add("CompileError", m.py().get_type::<CompileError>())?;

@@ -6,12 +6,15 @@ use wasmtime::{AsContextMut, Caller, Error, Instance, Linker, Memory, Result, St
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use unicode_normalization::char::is_combining_mark;
 use wasm_encoder::ValType;
 
-use crate::compile::{Records, Shape, UNITS, hash, hash_str, parse_type};
+use crate::compile::{Records, Shape, UNITS, hash, hash_bytes, parse_type};
+use crate::constants::{DECODE, FROM_HEX, FROM_INTS, HEX};
+use crate::format::{memory, read_str};
+use crate::generics::bare;
 use crate::heap;
 use crate::host::Shared;
+use crate::text::{NOT_A_BYTE, bytes_repr, decode, float_repr, from_hex, hex, split, str_repr};
 use crate::{Decimal, Interpolation, Record, State, Tag, Template, Type, Value};
 
 /// How deeply a value may nest. The host handles values recursively, so a
@@ -38,6 +41,7 @@ fn matches_type(value: &Value, ty: &Type, records: &Records, widen: bool) -> boo
         | (Value::Float(_), Type::Float)
         | (Value::Bool(_), Type::Bool)
         | (Value::Str(_), Type::Str)
+        | (Value::Bytes(_), Type::Bytes)
         | (Value::TimeDelta(_), Type::TimeDelta)
         | (Value::Decimal(_), Type::Decimal)
         | (Value::None, Type::None | Type::Optional(_)) => true,
@@ -197,10 +201,97 @@ impl<S: AsContextMut<Data = State>> Guest<S> {
 
     /// Makes a str in the program's memory.
     pub fn new_str(&mut self, text: &str) -> Result<i32> {
-        let at = self.alloc(4 + text.len(), heap::LEAF)?;
-        self.write(at, &length(text.len())?)?;
-        self.write(at + 4, text.as_bytes())?;
+        self.new_bytes(text.as_bytes())
+    }
+
+    /// Makes a bytes, or the str that's those in UTF-8.
+    fn new_bytes(&mut self, bytes: &[u8]) -> Result<i32> {
+        let at = self.alloc(4 + bytes.len(), heap::LEAF)?;
+        self.write(at, &length(bytes.len())?)?;
+        self.write(at + 4, bytes)?;
         Ok(self.units.pointer(at))
+    }
+
+    /// Does one of `torva.bytes`'s operations on the value at `value`, giving
+    /// what it makes or a `ValueError`'s message.
+    fn bytes(&mut self, op: i32, value: i32) -> Result<Result<i32, String>> {
+        let at = self.units.address(value);
+        let reader = self.reader();
+        let made = match op {
+            // both are held alike, and neither can change
+            DECODE => return Ok(decode(reader.bytes(at)?).map(|_| value)),
+            HEX => Ok(hex(reader.bytes(at)?).into_bytes()),
+            FROM_HEX => from_hex(reader.str(at)?),
+            FROM_INTS => {
+                let (len, data) = (reader.u32(at)?, reader.pointer(at + 8)?);
+                let (ints, _) = reader.read(data, len.saturating_mul(8))?.as_chunks();
+                let bytes = ints.iter().map(|n| {
+                    u8::try_from(i64::from_le_bytes(*n)).map_err(|_| NOT_A_BYTE.to_string())
+                });
+                bytes.collect()
+            }
+            _ => return Err(Error::msg("the module's operation on bytes is unknown")),
+        };
+        Ok(match made {
+            Ok(bytes) => Ok(self.new_bytes(&bytes)?),
+            Err(message) => Err(message),
+        })
+    }
+
+    /// Makes a list of strs in the program's memory.
+    fn new_strs<'t, I: Iterator<Item = &'t str>>(&mut self, strs: impl Fn() -> I) -> Result<i32> {
+        let count = strs().count();
+        let data = self.alloc(count.saturating_mul(4), heap::LEAF)?;
+        for (i, text) in strs().enumerate() {
+            let text = self.new_str(text)?;
+            self.write(data + 4 * i, &text.to_le_bytes())?;
+        }
+        let list = Type::List(Box::new(Type::Str));
+        let at = self.alloc(12, self.kind(&list))?;
+        let len = length(count)?;
+        self.write(at, &len)?;
+        self.write(at + 4, &len)?;
+        self.write(at + 8, &self.units.pointer(data).to_le_bytes())?;
+        Ok(self.units.pointer(at))
+    }
+
+    /// Joins the strs or bytes in `list`. They can share memory, and so be longer
+    /// together than all of it.
+    fn join(&mut self, separator: i32, list: i32) -> Result<i32> {
+        let units = self.units;
+        let reader = self.reader();
+        let text = |at: usize| -> Result<std::ops::Range<usize>> {
+            let len = reader.bytes(at)?.len();
+            Ok(at + 4..at + 4 + len)
+        };
+        let separator = text(units.address(separator))?;
+        let list = units.address(list);
+        let (count, data) = (reader.u32(list)?, reader.pointer(list + 8)?);
+        let mut total = separator.len().saturating_mul(count.saturating_sub(1));
+        for i in 0..count {
+            total = total.saturating_add(reader.u32(reader.pointer(data + 4 * i)?)?);
+        }
+        let made = self.alloc(total.saturating_add(4), heap::LEAF)?;
+        self.write(made, &length(total)?)?;
+        let mut to = made + 4;
+        for i in 0..count {
+            let item = {
+                let reader = self.reader();
+                let at = reader.pointer(data + 4 * i)?;
+                at + 4..at + 4 + reader.u32(at)?
+            };
+            let before = if i == 0 { 0..0 } else { separator.clone() };
+            for piece in [before, item] {
+                let len = piece.len();
+                let bytes = self.memory.data_mut(&mut self.store);
+                if piece.end > bytes.len() || to + len > made + 4 + total {
+                    return Err(Error::msg("the program's value is out of bounds"));
+                }
+                bytes.copy_within(piece, to);
+                to += len;
+            }
+        }
+        Ok(units.pointer(made))
     }
 
     /// Makes a `Decimal` in the program's memory.
@@ -227,12 +318,13 @@ impl<S: AsContextMut<Data = State>> Guest<S> {
         let mut entries: Vec<(i64, u32, &Value, &Value)> = Vec::new();
         for (key, value) in items {
             let (bits, hash) = match key {
-                Value::Str(s) => (0, hash_str(seed, s)),
+                Value::Str(s) => (0, hash_bytes(seed, s.as_bytes())),
+                Value::Bytes(b) => (0, hash_bytes(seed, b)),
                 key => {
                     let bits = match self.lower(k, key)? {
                         Val::I64(i) => i,
                         Val::I32(i) => i as u32 as i64,
-                        _ => unreachable!("keys are ints, bools or strs"),
+                        _ => unreachable!("keys are ints, bools, strs or bytes"),
                     };
                     (bits, hash(seed, &bits.to_le_bytes()))
                 }
@@ -255,14 +347,19 @@ impl<S: AsContextMut<Data = State>> Guest<S> {
         }
         let data = self.alloc(16 * capacity, heap::LEAF)?;
         for (i, (bits, hash, key, value)) in entries.iter().enumerate() {
-            let bits = match key {
-                Value::Str(s) => {
-                    let key = self.new_str(s)?;
+            let text = match key {
+                Value::Str(s) => Some(s.as_bytes()),
+                Value::Bytes(b) => Some(&b[..]),
+                _ => None,
+            };
+            let bits = match text {
+                Some(text) => {
+                    let key = self.new_bytes(text)?;
                     let kind = hash << heap::KIND_BITS | heap::LEAF;
                     self.write(self.units.address(key) - 4, &kind.to_le_bytes())?;
                     key as u32 as i64
                 }
-                _ => *bits,
+                None => *bits,
             };
             self.write(data + 16 * i, &bits.to_le_bytes())?;
             self.store_at(data + 16 * i + 8, v, value)?;
@@ -298,6 +395,7 @@ impl<S: AsContextMut<Data = State>> Guest<S> {
             (Type::Float, Value::Int(i)) => Val::F64((*i as f64).to_bits()),
             (Type::Bool, Value::Bool(b)) => Val::I32(*b as i32),
             (Type::Str, Value::Str(s)) => Val::I32(self.new_str(s)?),
+            (Type::Bytes, Value::Bytes(b)) => Val::I32(self.new_bytes(b)?),
             (Type::Decimal, Value::Decimal(d)) => Val::I32(self.new_decimal(d)?),
             (Type::List(elem), Value::List(items)) => {
                 let size = elem.size() as usize;
@@ -423,7 +521,12 @@ impl<'a> Reader<'a> {
     }
 
     fn str(&self, at: usize) -> Result<&str> {
-        Ok(std::str::from_utf8(self.read(at + 4, self.u32(at)?)?)?)
+        Ok(std::str::from_utf8(self.bytes(at)?)?)
+    }
+
+    /// What a bytes holds, or a str in UTF-8.
+    fn bytes(&self, at: usize) -> Result<&[u8]> {
+        self.read(at + 4, self.u32(at)?)
     }
 
     fn decimal(&self, at: usize) -> Result<Decimal> {
@@ -486,6 +589,10 @@ impl<'a> Reader<'a> {
             (Type::Str, Val::I32(_)) => {
                 self.spend(self.u32(at)?)?;
                 Value::Str(self.str(at)?.into())
+            }
+            (Type::Bytes, Val::I32(_)) => {
+                self.spend(self.u32(at)?)?;
+                Value::Bytes(self.bytes(at)?.into())
             }
             (Type::None, _) | (Type::Optional(_), Val::I32(0)) => Value::None,
             (Type::Optional(t), Val::I32(_)) if t.boxed() => self.lift(t, self.load(at, t)?)?,
@@ -583,6 +690,7 @@ impl<'a> Reader<'a> {
             (Type::Float, Val::F64(bits)) => out.push_str(&float_repr(f64::from_bits(bits))),
             (Type::Bool, Val::I32(b)) => out.push_str(if b != 0 { "True" } else { "False" }),
             (Type::Str, Val::I32(_)) => str_repr(self.str(at)?, out, REPR_BYTES),
+            (Type::Bytes, Val::I32(_)) => bytes_repr(self.bytes(at)?, out, REPR_BYTES),
             (Type::None, _) | (Type::Optional(_), Val::I32(0)) => out.push_str("None"),
             (Type::Optional(t), Val::I32(_)) if t.boxed() => {
                 self.repr(t, self.load(at, t)?, out, active)?;
@@ -593,7 +701,7 @@ impl<'a> Reader<'a> {
                     Type::List(_) => ("[", "]"),
                     Type::Dict(..) => ("{", "}"),
                     Type::Record(name) if !active.contains(&at) => {
-                        out.push_str(name);
+                        out.push_str(bare(name));
                         ("(", ")")
                     }
                     Type::Template => ("Template(", ")"),
@@ -727,93 +835,46 @@ pub(crate) fn add_to_linker(linker: &mut Linker<State>) -> Result<()> {
             Ok(text.len() as i32)
         },
     )?;
-    Ok(())
-}
-
-/// Writes a str as Python's `repr` does, stopping once `out` is over `most`
-/// bytes.
-pub(crate) fn str_repr(s: &str, out: &mut String, most: usize) {
-    let quote = if s.contains('\'') && !s.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    out.push(quote);
-    for c in s.chars() {
-        if out.len() > most {
-            return;
-        }
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\\' => out.push_str("\\\\"),
-            c if c == quote => out.extend(['\\', c]),
-            ' '..='~' => out.push(c),
-            c => {
-                // `escape_debug` escapes what Python thinks unprintable, and
-                // also marks that combine with the character before
-                let printable =
-                    c.escape_debug().len() == 1 || c.is_alphanumeric() || is_combining_mark(c);
-                let code = c as u32;
-                if printable {
-                    out.push(c);
-                } else if code < 0x100 {
-                    out.push_str(&format!("\\x{code:02x}"));
-                } else if code < 0x10000 {
-                    out.push_str(&format!("\\u{code:04x}"));
-                } else {
-                    out.push_str(&format!("\\U{code:08x}"));
+    // split(text, separator) -> list[str]: at whitespace if the separator is 0,
+    // giving 0 if it's empty
+    linker.func_wrap(
+        "torva",
+        "split",
+        |mut caller: Caller<'_, State>, text: i32, separator: i32| -> Result<i32> {
+            let memory = memory(&caller)?;
+            let text = read_str(&memory, &caller, text)?.to_string();
+            let separator = match separator {
+                0 => None,
+                at => Some(read_str(&memory, &caller, at)?.to_string()),
+            };
+            if separator.as_deref() == Some("") {
+                return Ok(0);
+            }
+            Guest::of_caller(&mut caller)?.new_strs(|| split(&text, separator.as_deref()))
+        },
+    )?;
+    linker.func_wrap(
+        "torva",
+        "join",
+        |mut caller: Caller<'_, State>, separator: i32, list: i32| -> Result<i32> {
+            Guest::of_caller(&mut caller)?.join(separator, list)
+        },
+    )?;
+    // bytes(op, value, to) -> what it makes, or 0 with an error's message at `to`
+    linker.func_wrap(
+        "torva",
+        "bytes",
+        |mut caller: Caller<'_, State>, op: i32, value: i32, to: i32| -> Result<i32> {
+            let mut guest = Guest::of_caller(&mut caller)?;
+            match guest.bytes(op, value)? {
+                Ok(made) => Ok(made),
+                Err(message) => {
+                    let message = guest.new_str(&message)?;
+                    guest.write(to as u32 as usize, &message.to_le_bytes())?;
+                    Ok(0)
                 }
             }
-        }
-    }
-    out.push(quote);
-}
-
-/// Formats a float as Python's `repr` does.
-pub(crate) fn float_repr(x: f64) -> String {
-    if x.is_nan() {
-        return "nan".into();
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { "inf" } else { "-inf" }.into();
-    }
-    // the shortest digits, as Python has them, perhaps with a dot and exponent
-    let mut buffer = zmij::Buffer::new();
-    let text = buffer.format_finite(x);
-    let (sign, text) = match text.strip_prefix('-') {
-        Some(text) => ("-", text),
-        None => ("", text),
-    };
-    let (mantissa, exponent) = text.split_once('e').unwrap_or((text, "0"));
-    let exponent: i32 = exponent.parse().expect("an integer exponent");
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if exponent == 0 && !fraction.is_empty() && whole.len() <= 16 && x.abs() >= 1e-4 {
-        return [sign, text].concat();
-    }
-    let digits = [whole, fraction].concat();
-    let leading = digits.len() - digits.trim_start_matches('0').len();
-    let digits = digits.trim_matches('0');
-    if digits.is_empty() {
-        return [sign, "0.0"].concat();
-    }
-    // the first digit's exponent
-    let exponent = exponent + whole.len() as i32 - 1 - leading as i32;
-    let count = digits.len() as i32;
-    if !(-4..16).contains(&exponent) {
-        let (first, rest) = digits.split_at(1);
-        let dot = if rest.is_empty() { "" } else { "." };
-        let way = if exponent < 0 { '-' } else { '+' };
-        return format!("{sign}{first}{dot}{rest}e{way}{:02}", exponent.abs());
-    }
-    let zeros = |n: i32| "0".repeat(n as usize);
-    if exponent < 0 {
-        [sign, "0.", &zeros(-exponent - 1), digits].concat()
-    } else if count <= exponent + 1 {
-        [sign, digits, &zeros(exponent + 1 - count), ".0"].concat()
-    } else {
-        let (whole, rest) = digits.split_at(exponent as usize + 1);
-        [sign, whole, ".", rest].concat()
-    }
+        },
+    )?;
+    Ok(())
 }

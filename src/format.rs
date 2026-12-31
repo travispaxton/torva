@@ -2,11 +2,16 @@
 //! spec against its value's kind, and the host formats with it. The host also
 //! makes a value's `repr`.
 
-use wasmtime::{Caller, Error, Linker, Memory, Result};
+#[cfg(not(target_family = "wasm"))]
+use wasmtime::{Caller, Linker, Memory};
 
-use crate::decimal::with_places;
-use crate::value::{Guest, float_repr, repr};
-use crate::{Decimal, State};
+use crate::Result;
+use crate::decimal::{Decimal, with_places};
+use crate::text::float_repr;
+#[cfg(not(target_family = "wasm"))]
+use crate::value::{Guest, repr};
+#[cfg(not(target_family = "wasm"))]
+use crate::{Error, State};
 
 /// The most a width or precision can be.
 const MAX: usize = 1000;
@@ -126,7 +131,7 @@ impl Spec {
         }
     }
 
-    fn int(&self, i: i64) -> String {
+    pub fn int(&self, i: i64) -> String {
         let n = i.unsigned_abs();
         let digits = match self.ty {
             Some('x') => format!("{n:x}"),
@@ -138,7 +143,7 @@ impl Spec {
         self.number(i < 0, &digits, "", self.fill == '0')
     }
 
-    fn float(&self, x: f64) -> String {
+    pub fn float(&self, x: f64) -> String {
         let negative = x.is_sign_negative() && !x.is_nan();
         let x = if self.ty == Some('%') {
             x.abs() * 100.0
@@ -171,7 +176,7 @@ impl Spec {
     }
 
     /// Formats the `Decimal` that `data` starts with.
-    fn decimal(&self, data: &[u8]) -> Result<String> {
+    pub fn decimal(&self, data: &[u8]) -> Result<String> {
         let d = Decimal::decode(data)?;
         if let Some(places) = self.precision
             && let Some('f' | 'F' | '%') = self.ty
@@ -226,7 +231,7 @@ impl Spec {
         self.pad(sign, &body, rest, align)
     }
 
-    fn str(&self, s: &str) -> String {
+    pub fn str(&self, s: &str) -> String {
         let end = self
             .precision
             .and_then(|p| s.char_indices().nth(p))
@@ -260,15 +265,18 @@ impl Spec {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn memory(caller: &Caller<'_, State>) -> Result<Memory> {
     Ok(crate::heap::handles(caller.data())?.memory)
 }
 
 /// Makes a str in the program's memory.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn new_str(caller: &mut Caller<'_, State>, text: &str) -> Result<i32> {
     Guest::of_caller(caller)?.new_str(text)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn read_str<'a>(
     memory: &Memory,
     caller: &'a Caller<'_, State>,
@@ -284,6 +292,7 @@ pub(crate) fn read_str<'a>(
     Ok(std::str::from_utf8(bytes)?)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn add_to_linker(linker: &mut Linker<State>) -> Result<()> {
     // format(kind, value, spec) -> str: an int, a float's bits or a str's
     // or `Decimal`'s pointer, by `Kind`'s order

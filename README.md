@@ -55,10 +55,11 @@ torva = { git = "https://github.com/travispaxton/torva" }
 ## Calling programs
 
 Each top-level `def` is a function the host can call. Arguments and results
-can be any of the language's types: Python `int`, `float`, `bool`, `str`,
-`date`, `datetime`, `timedelta`, `Decimal`, `None`, `list` and `dict` (Rust `torva::Value`); an argument of the wrong type raises
-`TypeError` (`ArgumentError`). Every call runs in a fresh instance with its
-own memory, and fails once it passes the timeout or memory limit.
+can be any of the language's types: Python `int`, `float`, `bool`, `str`, `bytes`,
+`date`, `datetime`, `timedelta`, `Decimal`, `None`, `list` and `dict` (Rust
+`torva::Value`); an argument of the wrong type raises `TypeError`
+(`ArgumentError`). Every call runs in a fresh instance with its own memory, and
+fails once it passes the timeout or memory limit.
 
 The memory limit is 256 MiB unless you give another, up to 32 GiB, as in
 `Runtime(memory=8 << 30)`. Programs loaded with a limit over 4 GiB use 64-bit
@@ -409,26 +410,232 @@ class Triggers(Protocol):
         def before_insert(new: list[User]) -> list[User]: ...
 ```
 
+## Components
+
+`torva.component` compiles a program to a WebAssembly
+[component](https://component-model.bytecodealliance.org), which anything that
+runs those can use without Torva. It has the functions that a WIT's world exports:
+
+```python
+import torva
+
+wit = """
+package shop:orders;
+
+world tidy {
+  record order { product: string, price: string, note: option<string> }
+  export tidied: func(orders: list<order>) -> result<list<order>, string>;
+}
+"""
+
+source = """
+from dataclasses import dataclass
+from decimal import Decimal
+
+@dataclass
+class Order:
+    product: str
+    price: Decimal
+    note: str | None
+
+@dataclass
+class Result:
+    ok: list[Order] | None
+    err: str | None
+
+def tidied(orders: list[Order]) -> Result:
+    for order in orders:
+        if order.price <= 0:
+            return Result(None, "the price must be above zero")
+        order.product = " ".join(order.product.split())
+    return Result(orders, None)
+"""
+
+wasm = torva.component(source, wit)
+```
+
+In Rust it's `torva::component`, with `torva::Component` for the rest of what this
+takes. The types match as follows. A function's name has `_` for each `-`, and one
+after a name that Python reserves, as in `from_`. A class's field can also be in
+`camelCase`:
+
+| WIT | Torva |
+| --- | --- |
+| `s8` to `s64`, `u8` to `u64` | `int` |
+| `f32`, `f64` | `float` |
+| `bool` | `bool` |
+| `string` | `str`, `Decimal`, `date` or `datetime`, whose text is as `isoformat()` writes it, with `+00:00` after a `datetime`, and never has an exponent for a `Decimal` |
+| `enum` | `str` |
+| `list<u8>` | `bytes` or `list[int]`; `bytes` where `resolve` gives the interface |
+| `list<T>`, `option<T>` | `list[T]`, `T \| None` |
+| `record` | a dataclass with the same fields |
+| `result<T, E>`, only as a result | a dataclass with `ok: T \| None` and `err: E \| None` |
+| `result<_, E>`, only as a result | `E \| None` |
+
+A program can call what the world imports. It declares the functions of an
+interface as the static methods of a protocol with its name, which no class is
+based on:
+
+```python
+import torva
+
+wit = """
+package shop:orders;
+
+interface order-log {
+  record line { order: string, price: option<string> }
+  insert: func(lines: list<line>) -> result<u32, string>;
+}
+
+world log {
+  import order-log;
+  export logged: func(order: string) -> string;
+}
+"""
+
+source = """
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Protocol
+
+@dataclass
+class Line:
+    order: str
+    price: Decimal | None = None
+
+class OrderLog(Protocol):
+    @staticmethod
+    def insert(lines: list[Line]) -> int: ...
+
+def logged(order: str) -> str:
+    try:
+        return str(OrderLog.insert([Line(order)]))
+    except RuntimeError as e:
+        return "failed: " + str(e)
+"""
+
+wasm = torva.component(source, wit)
+```
+
+One that returns a `result<T, string>` returns the `T`, and raises a
+`RuntimeError` with the string. An argument that the WIT's type can't hold raises
+an `OverflowError` or `ValueError`. As with a host's functions, a parameter can be
+a union. Then `imports` has the WIT's function for the types of each call, as in
+`{"Database.insert(list[Line])": "order-log.insert"}`. It can also name one for a
+protocol of another name, as in `{"Database.insert": "order-log.insert"}`.
+
+The host can let programs import an interface by name instead, with nothing to
+declare. `resolve` gets the module and name of each import that isn't one of
+Torva's own, as the program is compiled, and returns the WIT's interface for it.
+What modules there are is up to the host. The interface's functions are then
+static methods, whose types come from the WIT:
+
+```python
+import torva
+from decimal import Decimal
+
+wit = """
+package shop:tools;
+
+interface text-tools {
+  tidied: func(text: string) -> string;
+}
+
+interface prices {
+  type decimal = string;
+  with-tax: func(price: decimal) -> decimal;
+}
+
+world tools { export text-tools; }
+
+world labels {
+  import text-tools;
+  import prices;
+  export label: func(name: string) -> string;
+}
+"""
+
+
+def resolve(module: str, name: str) -> str | None:
+    if module != "shop.tools":
+        return None
+    return {"Text": "text-tools", "Prices": "prices"}.get(name)
+
+
+label = torva.component(
+    """
+from decimal import Decimal
+from shop.tools import Prices, Text
+
+def label(name: str) -> str:
+    return f"{Text.tidied(name)}: {Prices.with_tax(Decimal(2))}"
+""",
+    wit,
+    "labels",
+    types={"decimal": Decimal},
+    resolve=resolve,
+)
+```
+
+`types` says what the WIT's types of some names are: a `str`, `Decimal`, `date` or
+`datetime`. WIT has none for these, so each is a `string` there, or a record with
+only one. A `string` of any other name is a `str`.
+
+`resolve` returns `None` for what isn't there. It can raise an `ImportError` to
+give the `CompileError` its message (Rust: `Component::resolve`, and an `Err`).
+
+A component exports an interface as a class with its functions as static methods.
+Here `exports` says which class, which is otherwise the one with the interface's
+name:
+
+```python
+tools = torva.component(
+    """
+class Text:
+    @staticmethod
+    def tidied(text: str) -> str:
+        return " ".join(text.split())
+""",
+    wit,
+    "tools",
+    exports={"Text": "text-tools"},
+)
+```
+
+A runtime links the two, or either with a component in another language.
+
+- Other types, and functions that a world imports without an interface, aren't
+  supported.
+- A component can't `print`, get the time or use t-strings.
+- An error that the program doesn't catch, a number out of the WIT's range and
+  text that isn't a `Decimal` or date end the call with a trap, which has no message.
+- Garbage isn't collected during a call. All its memory is free again after it.
+- The host that runs a component limits its time and memory.
+
+`src/support.wasm` is the part of Torva that components include, built by
+`support/build.sh` from `support` and some of `src`. Run that after changing them.
+
 ## The language
 
 Python syntax, with every parameter and return annotated:
 
 - Types: `int` (64-bit, raising `OverflowError` rather than wrapping),
-  `float`, `bool`, `str`, `date`, `datetime`, `timedelta`, `Decimal`, `list[T]`
-  and `dict[K, V]` with `int`, `bool`, `str`, `date`, `datetime` or `timedelta`
-  keys, in insertion order.
+  `float`, `bool`, `str`, `bytes`, `date`, `datetime`, `timedelta`, `Decimal`,
+  `list[T]` and `dict[K, V]` with `int`, `bool`, `str`, `bytes`, `date`, `datetime`
+  or `timedelta` keys, in insertion order.
 - `None` and `T | None`. As in mypy, `is None` and `is not None` (or `==` and
   `!=`) narrow a variable or a record's field through `if`, `while`, `and`,
   `or`, `not` and early exits, and using a `T | None` that might be `None` as a
   `T` is a `CompileError`. If something else sets a narrowed field to `None`,
   using it raises `TypeError`. A `-> None` function needs no `return`.
-- Classes, as `@dataclass` with `from dataclasses import dataclass, field`:
+- Classes, which with fields are a `@dataclass`, with
+  `from dataclasses import dataclass, field`:
   typed fields, whose defaults are literals or `field(default_factory=list)`
   or `dict`, and methods. Classes can refer to themselves and each other, as
   in `next: Node | None`. A method can be a `@staticmethod`, called as
   `Node.make()`. Other decorators on methods, and special methods such as
   `__init__`, aren't supported, nor is inheritance except from
-  [a class of the host's](#classes-based-on-the-hosts). If the host passes a dataclass of the
+  [a class of the host's](#classes-based-on-the-hosts) and from protocols. If the host passes a dataclass of the
   same name to `load`, their fields must match, and the two are one class; the
   host can't receive one it didn't pass.
   Programs can read and change a `field(init=False)` of the host's, and that
@@ -437,6 +644,13 @@ Python syntax, with every parameter and return annotated:
   `Record::unset`). Its `kw_only` fields need their names in programs too (Rust:
   `Record::keyword`). `load` refuses a dataclass whose `__init__` needs
   something that isn't a field, such as an `InitVar` without a default.
+- Generic classes, as in `class Change[T]:`, whose uses name the types, as in
+  `Change[Order](old, new)`. Each argument is the name of a type, such as `int`
+  or a class. Generic functions, bounds and defaults aren't supported.
+- `class Named(Protocol):` with `from typing import Protocol`, which can be
+  generic too. A class based on some must have their methods, with the same
+  types. A class with no fields needs no `@dataclass`, but then has no `==` or
+  `repr`. A protocol isn't a type for variables.
 - Imports, at the top level: `date`, `datetime` and `timedelta` from `datetime`;
   `Decimal`, `InvalidOperation` and `ROUND_HALF_UP` and the like from `decimal`;
   `time`, `monotonic` and `perf_counter` from `time`, or `import time`.
@@ -452,6 +666,11 @@ Python syntax, with every parameter and return annotated:
 - `date(year, month, day)`, `date.today()` (in UTC), `.year`, `.month`, `.day`,
   `.isoformat()`, `.weekday()` and a datetime's `.date()`; a `date` plus or
   minus a `timedelta`, and the `timedelta` between two.
+- `bytes`: literals such as `b"\x00"`, `+`, `==`, `len`, `data[i]` and
+  `for byte in data`, both of which give an `int`, `.hex()`, `.decode()` and
+  `.join(items)`; `bytes(ints)` of a `list[int]`, `bytes.fromhex(text)` and a `str`'s
+  `.encode()`. The only encoding is UTF-8. A `UnicodeDecodeError` is a `ValueError`
+  here, with the same message.
 - `Decimal(x)` of a `str`, `int` or `float`, with `+ - * / // %` and comparisons
   between two or with an `int`, using the 28-digit precision of Python's
   default context; `.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)`; `int`
@@ -460,7 +679,7 @@ Python syntax, with every parameter and return annotated:
   dict key. Unlike in Python, `Decimal(x)` of a float is `Decimal(str(x))`, so
   `Decimal(0.1)` is 0.1. An overflow is an `OverflowError`. For `/` and `//`, a
   nonzero decimal divided by zero raises `ZeroDivisionError`.
-- Functions can have defaults, which must be literal numbers, strings, bools,
+- Functions can have defaults, which must be literal numbers, strings, bytes, bools,
   `None` or `Decimal("1.5")`, and calls can give arguments by keyword. The host gives arguments by
   position, and can leave those with defaults off the end. `*args`, `**kwargs`
   and keyword-only or positional-only parameters aren't supported. A top-level
@@ -477,10 +696,12 @@ Python syntax, with every parameter and return annotated:
   it after the clause.
 - Expressions: literals including `[...]` and `{...}`; `+ - * / // %` with
   Python's semantics (`/` gives a float, ints widen to floats); `+` on
-  strings; comparisons, with `==` and `!=` between any two values of one type
+  strings and bytes; comparisons, with `==` and `!=` between any two values of one type
   (or one and its optional) and `is` between lists, dicts or class instances; `and`, `or`, `not`; `k in d`; indexing (negative
-  list indexes count from the end); `len`, `int`, `float`, `str`, `repr`; `.append`;
-  `print`. A value's `repr` can be up to 16 MiB, which includes a list, dict or
+  list indexes count from the end); slices of a `str`, `bytes` or list, as in
+  `text[1:-1]` and `xs[::2]`, but not setting one; `len`, `int`, `float`, `str`, `repr`; `.append`;
+  `print`. A `str` has `.split()`, `.split(separator)` and `.join(items)`, of a
+  `list[str]`, and it and `bytes` have `.startswith(prefix)`. A value's `repr` can be up to 16 MiB, which includes a list, dict or
   class instance that's printed.
 - f-strings, with `!s`, `!r` and format specs: fill, alignment, sign, width, `,` or
   `_`, precision and the types `d x X b o f F e E % s`, as in `{x:,.2f}`. A
@@ -514,6 +735,13 @@ the variables it has to keep.
 The timeout and the memory limit don't cover compiling, which can take seconds
 and, for programs near those limits, gigabytes of the host's memory. So limit
 the length of the source you accept, and how many programs you load at once.
+
+## Upgrading from 0.7.1
+
+- `bytes` is now a reserved name in Torva. Rename any function or class named
+  `bytes` and update its callers.
+- In Rust, add `Type::Bytes` and `Value::Bytes(Vec<u8>)` to exhaustive matches
+  on `torva::Type` and `torva::Value`, respectively.
 
 ## Development
 
