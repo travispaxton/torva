@@ -40,6 +40,10 @@ pub struct Function {
     /// second, and `Runtime::call` can only use the first.
     run: Option<Arc<Run>>,
     run_async: Option<Arc<RunAsync>>,
+    /// Whether it's the program that declares it, for its component to import.
+    pub(crate) imported: bool,
+    /// Why a program can't call it, if it can't.
+    pub(crate) refused: Option<String>,
 }
 
 /// A function's parameter, and its value when a program leaves it out.
@@ -96,6 +100,17 @@ impl Function {
             returns,
             run,
             run_async,
+            imported: false,
+            refused: None,
+        }
+    }
+
+    /// One that a component imports, which only that can call.
+    pub(crate) fn import(name: &str, params: Vec<Param>, ret: Type) -> Self {
+        Function {
+            params,
+            imported: true,
+            ..Self::with(name, Returns::Always(ret), None, None)
         }
     }
 
@@ -230,6 +245,24 @@ impl fmt::Debug for Function {
 pub struct Host {
     pub(crate) records: Vec<Arc<Record>>,
     pub(crate) functions: Vec<Arc<Function>>,
+    /// Whether the program is to be a component, whose protocols can declare
+    /// functions that it imports.
+    pub(crate) imports: bool,
+    /// Finds what else a program can import.
+    pub(crate) resolver: Option<Resolver>,
+}
+
+type Find = dyn Fn(&str, &str) -> std::result::Result<Option<Vec<Function>>, String> + Send + Sync;
+
+/// Gives the functions of what a program imports, by its module and name, as
+/// methods of that name. An error says why it can't be imported.
+#[derive(Clone)]
+pub(crate) struct Resolver(pub Arc<Find>);
+
+impl fmt::Debug for Resolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Resolver(..)")
+    }
 }
 
 impl Host {
@@ -264,6 +297,14 @@ impl Host {
         };
         function.params.insert(0, this);
         self.function(function)
+    }
+
+    /// Whether it has functions that the program's protocol `class` declares.
+    pub(crate) fn declares(&self, class: &str) -> bool {
+        let imported = self.functions.iter().filter(|f| f.imported);
+        imported
+            .filter_map(|f| f.method())
+            .any(|(name, _)| name == class)
     }
 
     /// Finds a function by name, or a method by its class's and its own, as in

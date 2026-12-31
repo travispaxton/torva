@@ -10,16 +10,20 @@
 //! ```
 
 mod compile;
+mod component;
+mod constants;
 mod decimal;
 mod errors;
 mod format;
+mod generics;
 mod heap;
 mod host;
 mod nesting;
 #[cfg(feature = "python")]
 mod python;
 mod roots;
-mod time;
+pub mod text;
+pub mod time;
 mod value;
 
 use std::any::Any;
@@ -224,6 +228,7 @@ pub enum Value {
     Float(f64),
     Bool(bool),
     Str(String),
+    Bytes(Vec<u8>),
     List(Vec<Value>),
     Dict(Vec<(Value, Value)>),
     /// Microseconds since 1970-01-01 00:00 UTC.
@@ -325,6 +330,88 @@ impl Default for Limits {
             calls: 1000,
         }
     }
+}
+
+/// Finds the WIT's interface that a program imports, by its module and name, or
+/// says why it can't. `None` is for what isn't there.
+pub type Resolve = dyn Fn(&str, &str) -> std::result::Result<Option<String>, String> + Send + Sync;
+
+/// How a program and a WIT go together to make a component.
+#[derive(Clone, Default)]
+pub struct Component {
+    /// The world that it's for, which can be left out if the WIT has only one.
+    pub world: Option<String>,
+    /// The WIT's functions for some of those that a program's protocols declare,
+    /// as in `("Database.insert", "orders.insert")`, or with a call's types,
+    /// `("Database.insert(list[Order])", "orders.insert")`, for a function that has
+    /// a parameter that's a union. Others are in the interface with the protocol's
+    /// name.
+    pub imports: Vec<(String, String)>,
+    /// The interfaces that some of a program's classes are exported as, as in
+    /// `("Text", "text-tools")`. Others need the interface's name.
+    pub exports: Vec<(String, String)>,
+    /// What the WIT's types with these names are in a program: a str, `Decimal`,
+    /// date or datetime. Each has to be a string, or a record with only one.
+    pub types: Vec<(String, Type)>,
+    /// What `from module import name` means, for modules that aren't Torva's own.
+    /// It's called as the program is compiled.
+    pub resolve: Option<Arc<Resolve>>,
+}
+
+impl fmt::Debug for Component {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Component")
+            .field("world", &self.world)
+            .field("imports", &self.imports)
+            .field("exports", &self.exports)
+            .field("types", &self.types)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Compiles Python source to a WebAssembly component that has the functions which
+/// a world in `wit` exports. It includes all that it needs, and so can run without
+/// Torva.
+///
+/// An interface that the world exports is a class with its functions as static
+/// methods. The static methods of a protocol that no class is based on are
+/// functions that the component imports, as are those of what
+/// `Component::resolve` finds.
+pub fn component(source: &str, wit: &str, given: &Component) -> Result<Vec<u8>> {
+    let wrong = |message, span| CompileError { message, span };
+    let failed = |e| match e {
+        component::Error::Program(message) => wrong(message, None).into(),
+        component::Error::Wit(message) => Error::msg(message),
+    };
+    let world = component::World::read(wit, given.world.as_deref(), given.types.clone());
+    let world = Arc::new(world.map_err(failed)?);
+    // the WIT's functions for what was imported
+    let named = Arc::new(Mutex::new(Vec::new()));
+    let resolver = given.resolve.clone().map(|resolve| {
+        let (world, named) = (world.clone(), named.clone());
+        host::Resolver(Arc::new(move |module: &str, name: &str| {
+            let Some(interface) = resolve(module, name)? else {
+                return Ok(None);
+            };
+            let mut functions = Vec::new();
+            for (function, wit) in world.functions(&interface, name)? {
+                let mut named = named.lock().unwrap_or_else(|e| e.into_inner());
+                named.push((function.name.clone(), wit));
+                functions.push(function);
+            }
+            Ok(Some(functions))
+        }))
+    });
+    let host = Host {
+        imports: true,
+        resolver,
+        ..Host::default()
+    };
+    let (wasm, _) = compile::compile(source, &host, false)
+        .map_err(|e| wrong(e.message, e.at.map(|at| Lines::new(source).span(at.into()))))?;
+    let mut named = named.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    named.extend(given.imports.iter().cloned());
+    component::encode(&wasm, &world, &named, &given.exports).map_err(failed)
 }
 
 /// Functions a program must define, each with the parameter and return types

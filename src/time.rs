@@ -1,21 +1,27 @@
 //! The host side of `datetime` and `timedelta`, both microseconds: since
 //! 1970-01-01 00:00 UTC for a `datetime`. A `date` is days since then.
 
+#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
+#[cfg(not(target_family = "wasm"))]
 use wasmtime::{Caller, Linker, Result};
+#[cfg(not(target_family = "wasm"))]
 use wasmtime_wasi::HostWallClock;
 
+#[cfg(not(target_family = "wasm"))]
 use crate::State;
-use crate::compile::{DATE_MAX, DATE_MIN, DATETIME_MAX, DATETIME_MIN};
+use crate::constants::{DATE_MAX, DATE_MIN, DATETIME_MAX, DATETIME_MIN};
 
 const SECOND: i64 = 1_000_000;
 const DAY: i64 = 86_400 * SECOND;
 
 /// The wall clock a call sees: it stays at the call's start, as `now()` does
 /// through a Postgres transaction.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct FrozenClock(pub Duration);
 
+#[cfg(not(target_family = "wasm"))]
 impl HostWallClock for FrozenClock {
     fn resolution(&self) -> Duration {
         Duration::from_micros(1)
@@ -27,7 +33,7 @@ impl HostWallClock for FrozenClock {
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let yoe = year - era * 400;
@@ -37,7 +43,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// The year, month and day `days` after 1970-01-01.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -49,7 +55,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + (month <= 2) as i64, month, day)
 }
 
-fn days_in_month(year: i64, month: i64) -> i64 {
+/// How many days a month has.
+pub fn days_in_month(year: i64, month: i64) -> i64 {
     match month {
         2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
         2 => 28,
@@ -59,7 +66,7 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 }
 
 /// A `datetime` from its fields, or `i64::MIN` if one is out of range.
-fn datetime_new(fields: [i64; 7]) -> i64 {
+pub(crate) fn datetime_new(fields: [i64; 7]) -> i64 {
     let [year, month, day, hour, minute, second, micro] = fields;
     let valid = (1..=9999).contains(&year)
         && (1..=12).contains(&month)
@@ -76,7 +83,7 @@ fn datetime_new(fields: [i64; 7]) -> i64 {
 
 /// A `datetime`'s year, month, day, hour, minute, second, microsecond or,
 /// for 7, weekday with Monday 0.
-fn datetime_field(t: i64, field: i32) -> i64 {
+pub(crate) fn datetime_field(t: i64, field: i32) -> i64 {
     let days = t.div_euclid(DAY);
     let micros = t.rem_euclid(DAY);
     let (year, month, day) = civil_from_days(days);
@@ -92,7 +99,8 @@ fn datetime_field(t: i64, field: i32) -> i64 {
     }
 }
 
-fn clock(micros: i64) -> String {
+/// The time that many microseconds after midnight, as `str(time)` gives it.
+pub fn clock(micros: i64) -> String {
     let (h, m, s, us) = (
         micros / (3600 * SECOND),
         micros / (60 * SECOND) % 60,
@@ -108,7 +116,7 @@ fn clock(micros: i64) -> String {
 
 /// `t` as `datetime.isoformat()` (kind 0), `str(datetime)` (1) or
 /// `str(timedelta)` (2) gives it, or the date `t` as `str(date)` does (3).
-fn format_time(t: i64, kind: i32) -> String {
+pub(crate) fn format_time(t: i64, kind: i32) -> String {
     if kind == 3 {
         let (year, month, day) = civil_from_days(t);
         return format!("{year:04}-{month:02}-{day:02}");
@@ -172,6 +180,7 @@ pub(crate) fn date_in_range(days: i64) -> bool {
     (DATE_MIN..=DATE_MAX).contains(&days)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn add_to_linker(linker: &mut Linker<State>) -> Result<()> {
     linker.func_wrap("torva", "wall_time", |caller: Caller<'_, State>| {
         caller.data().now.as_micros() as i64

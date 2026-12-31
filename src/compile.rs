@@ -11,6 +11,7 @@
 //! then count in units of 8 bytes, which all that's pointed to is aligned to.
 //!
 //! - `str`: a pointer to its UTF-8 byte length (i32) and then its bytes.
+//! - `bytes`: the same, with any bytes.
 //! - `list[T]`: a pointer to a header (len, cap, data: i32) whose data holds
 //!   the elements at `Type::size` bytes each.
 //! - a record: a pointer to its fields, 8 bytes each, in declared order.
@@ -50,7 +51,8 @@
 //! `print` writes to stdout through WASI's `fd_write`. The host formats floats
 //! with `torva.format_float`, f-string specs with `torva.format` and other
 //! values with `torva.repr`, which is given the value's type as text.
-//! `torva.call` calls a function of the host's. `torva.room`, `resize`,
+//! `torva.bytes` has what `bytes` does apart from that, as `DECODE` and those
+//! after it number them. `torva.call` calls a function of the host's. `torva.room`, `resize`,
 //! `release` and `collect` are the host's part of the allocator.
 
 use std::borrow::Cow;
@@ -73,14 +75,17 @@ use wasm_encoder::{
 };
 
 use crate::Value;
+pub(crate) use crate::constants::*;
 use crate::decimal;
 use crate::errors;
 use crate::format::{Kind, Spec};
+use crate::generics;
 use crate::heap;
 use crate::host::{Function as HostFunction, Host, Param, Returns};
 use crate::nesting;
 use crate::roots;
-use crate::value::{conforms, conforms_exactly, float_repr, str_repr};
+use crate::text::{bytes_repr, float_repr, str_repr};
+use crate::value::{conforms, conforms_exactly};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -155,6 +160,7 @@ pub enum Type {
     Float,
     Bool,
     Str,
+    Bytes,
     List(Box<Type>),
     Dict(Box<Type>, Box<Type>),
     /// Microseconds since 1970-01-01 00:00 UTC, in Python's range of years
@@ -186,6 +192,7 @@ impl fmt::Display for Type {
             Type::Float => f.write_str("float"),
             Type::Bool => f.write_str("bool"),
             Type::Str => f.write_str("str"),
+            Type::Bytes => f.write_str("bytes"),
             Type::List(t) => write!(f, "list[{t}]"),
             Type::Dict(k, v) => write!(f, "dict[{k}, {v}]"),
             Type::DateTime => f.write_str("datetime"),
@@ -223,6 +230,8 @@ pub struct Record {
     /// Whether classes based on it are dataclasses without `@dataclass`, and if
     /// so, whether those are `kw_only`.
     transform: Option<bool>,
+    /// Whether it isn't a dataclass, and so has no `==` or `repr` of its fields.
+    plain: bool,
 }
 
 /// Ignores defaults, which a record read back from a module lacks.
@@ -244,6 +253,7 @@ impl Record {
             keywords: HashSet::new(),
             unset: HashSet::new(),
             transform: None,
+            plain: false,
         }
     }
 
@@ -299,11 +309,12 @@ impl Record {
 
 /// Names a class or function can't take, since the language gives them a
 /// meaning. Nor can they take an exception's.
-const RESERVED: [&str; 19] = [
+const RESERVED: [&str; 20] = [
     "int",
     "float",
     "bool",
     "str",
+    "bytes",
     "list",
     "dict",
     "datetime",
@@ -344,11 +355,11 @@ impl Type {
     }
 
     /// How dict keys of this type hash and compare: 0 as their i64 bits, 1 as
-    /// strings.
+    /// strings or bytes.
     pub(crate) fn key_kind(&self) -> Option<i32> {
         match self {
             Type::Int | Type::Bool | Type::DateTime | Type::TimeDelta | Type::Date => Some(0),
-            Type::Str => Some(1),
+            Type::Str | Type::Bytes => Some(1),
             _ => None,
         }
     }
@@ -504,8 +515,8 @@ fn encode(f: &mut Function, i: &I, wide: bool) {
     }
 }
 
-const HEAP: u32 = 0;
-const END: u32 = 1;
+pub(crate) const HEAP: u32 = 0;
+pub(crate) const END: u32 = 1;
 const FREED: u32 = 2;
 const SEED: u32 = 3;
 const SEED2: u32 = 4;
@@ -535,15 +546,10 @@ pub(crate) const EXCEPTIONS: [&str; 10] = [
     "UnboundLocalError",
     "RuntimeError",
 ];
-pub(crate) const ZERO_DIVISION: i32 = 1;
 const INDEX: i32 = 2;
 const KEY: i32 = 3;
-pub(crate) const OVERFLOW: i32 = 4;
-const VALUE: i32 = 5;
 const TYPE: i32 = 6;
-pub(crate) const INVALID_OPERATION: i32 = 7;
 const UNBOUND_LOCAL: i32 = 8;
-const RUNTIME: i32 = 9;
 
 /// The kinds an `except` clause naming `name` catches, as a bit mask.
 fn catches(name: &str) -> Option<i32> {
@@ -590,7 +596,15 @@ const DECIMAL_OTHER: u32 = 28;
 const NEW_HASH: u32 = 29;
 const DICT_GROW: u32 = 30;
 const INT_HASH: u32 = 31;
-const HELPERS: u32 = 32;
+const SLICE_BOUND: u32 = 32;
+const SLICE_COUNT: u32 = 33;
+const SLICE_COPY: u32 = 34;
+const BYTES_SLICE: u32 = 35;
+const LIST_SLICE: u32 = 36;
+const CHAR_SKIP: u32 = 37;
+const STR_SLICE: u32 = 38;
+const STARTS_WITH: u32 = 39;
+const HELPERS: u32 = 40;
 
 // Imports of a module that uses the host: one that prints, makes strs, calls the
 // host's functions, or uses the types of `datetime` or `decimal`, or `time`.
@@ -611,7 +625,10 @@ const RESIZE_BIG: u32 = 13;
 const RELEASE_BIG: u32 = 14;
 pub(crate) const COLLECT: u32 = 15;
 const WALL_TIME: u32 = 16;
-const IMPORTS: u32 = 17;
+const SPLIT: u32 = 17;
+const JOIN: u32 = 18;
+const BYTES: u32 = 19;
+const IMPORTS: u32 = 20;
 
 /// Whether a call of `f`, with `next` after it, leaves garbage. What lists and
 /// dicts outgrow isn't, as that's freed at once, nor is an error's message.
@@ -627,21 +644,17 @@ pub(crate) fn is_garbage(f: u32, base: u32, next: Option<&I>) -> bool {
         DECIMAL_ADD,
         DECIMAL_MUL,
         DECIMAL_OTHER,
+        BYTES_SLICE,
+        LIST_SLICE,
+        STR_SLICE,
     ];
-    let imports = [FORMAT, REPR, CALL, DECIMAL, DECIMAL_NEW];
+    let imports = [FORMAT, REPR, CALL, DECIMAL, DECIMAL_NEW, SPLIT, JOIN, BYTES];
     !raised && (imports.contains(&f) || helpers.iter().any(|h| base + h == f))
 }
 
 // WASI's clocks
 const MONOTONIC: i32 = 1;
 
-/// Python's `datetime.min` and `datetime.max`, as `Type::DateTime`.
-pub(crate) const DATETIME_MIN: i64 = -62_135_596_800_000_000;
-pub(crate) const DATETIME_MAX: i64 = 253_402_300_799_999_999;
-
-/// Python's `date.min` and `date.max`, as `Type::Date`.
-pub(crate) const DATE_MIN: i64 = -719_162;
-pub(crate) const DATE_MAX: i64 = 2_932_896;
 /// Floats hold every int up to this, from its negative.
 const EXACT: i64 = 1 << 53;
 
@@ -655,7 +668,7 @@ const TIMEDELTA_STR: i32 = 2;
 const DATE_STR: i32 = 3;
 
 /// What `from ... import ...` may import, and how a program names them; `import time` gives `time.`.
-const IMPORTABLE: [(&str, &str, &str); 18] = [
+const IMPORTABLE: [(&str, &str, &str); 19] = [
     ("dataclasses", "dataclass", "dataclass"),
     ("dataclasses", "field", "field"),
     ("datetime", "datetime", "datetime"),
@@ -674,6 +687,7 @@ const IMPORTABLE: [(&str, &str, &str); 18] = [
     ("time", "time", "time()"),
     ("time", "monotonic", "monotonic"),
     ("time", "perf_counter", "perf_counter"),
+    ("typing", "Protocol", "Protocol"),
 ];
 
 // print's memory: an iovec at 0, fd_write's byte count at 8, a buffer from
@@ -683,7 +697,6 @@ const IMPORTABLE: [(&str, &str, &str); 18] = [
 const NWRITTEN: i32 = 8;
 const SCRATCH: i32 = 16;
 const DIGITS: i32 = 64;
-pub(crate) const BLOCKS: i32 = 64;
 const TEXT: u32 = BLOCKS as u32 + 4 * (JOINED / 8) as u32;
 const TEXT_BYTES: &[u8] = b"TrueFalse \n";
 const TRUE: (i32, i32) = (TEXT as i32, 4);
@@ -694,16 +707,18 @@ const NEWLINE: (i32, i32) = (TEXT as i32 + 10, 1);
 /// The least that a list grows by an eighth from.
 const BIG: i64 = 64 << 10;
 
-/// The least that the host has the free blocks from, which joins those that are
-/// next to each other.
-pub(crate) const JOINED: i64 = 512;
-
-/// The size of the stack of roots. It's as big as WebAssembly's own, where each
-/// of those takes as much at least.
-pub(crate) const STACK: u32 = 512 << 10;
-
 /// More than any memory holds, to ask for when a length passes 32 bits.
 const TOO_MUCH: i64 = 1 << 40;
+
+const NO_SLICE_TARGET: &str = "a slice of a list can't be changed: set its elements one by one";
+
+/// A bound or step of a slice, and the local that it's in.
+#[derive(Clone, Copy)]
+enum Part {
+    Absent,
+    Int(u32),
+    Optional(u32),
+}
 
 struct FindCall(bool);
 
@@ -898,6 +913,148 @@ fn static_of(mark: &Expr) -> Option<&str> {
     }
 }
 
+/// The program's `typing.Protocol` classes, by name. They hold no values: they
+/// say what methods the classes based on them must have.
+struct Protocols<'a>(HashMap<&'a str, &'a ruff_python_ast::StmtClassDef>);
+
+impl<'a> Protocols<'a> {
+    fn find(body: &'a [Stmt], imported: &HashSet<&'static str>) -> Result<Self> {
+        let is_protocol = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "Protocol");
+        let mut found = HashMap::new();
+        for class in body.iter().filter_map(Stmt::as_class_def_stmt) {
+            let Some(arguments) = class.arguments.as_deref() else {
+                continue;
+            };
+            let Some(base) = arguments.args.iter().find(|e| is_protocol(e)) else {
+                continue;
+            };
+            if !imported.contains("Protocol") {
+                return Err("`Protocol` needs `from typing import Protocol`".into()).at(base);
+            }
+            if arguments.len() != 1 {
+                return Err("a protocol's only base is `Protocol`".into()).at(arguments);
+            }
+            if let Some(decorator) = class.decorator_list.first() {
+                return Err("a protocol has no decorator".into()).at(decorator);
+            }
+            for stmt in &class.body {
+                let empty = |s: &Stmt| match s {
+                    Stmt::Pass(_) => true,
+                    Stmt::Expr(e) => {
+                        matches!(&*e.value, Expr::StringLiteral(_) | Expr::EllipsisLiteral(_))
+                    }
+                    _ => false,
+                };
+                match stmt {
+                    Stmt::FunctionDef(f) if f.body.iter().all(empty) => {}
+                    Stmt::FunctionDef(f) => {
+                        return Err("a protocol's method is only `...`".into()).at(&f.name);
+                    }
+                    s if empty(s) => {}
+                    s => return Err("a protocol holds only methods".into()).at(s),
+                }
+            }
+            let twice = body.iter().any(|s| match s {
+                Stmt::ClassDef(c) => c.name.id == class.name.id && c.range != class.range,
+                Stmt::FunctionDef(f) => f.name.id == class.name.id,
+                _ => false,
+            });
+            if twice || !nameable(generics::bare(&class.name)) {
+                let problem = if twice {
+                    "is defined twice"
+                } else {
+                    "can't name a class"
+                };
+                return Err(format!("`{}` {problem}", class.name).into()).at(&class.name);
+            }
+            found.insert(class.name.as_str(), class);
+        }
+        Ok(Protocols(found))
+    }
+
+    /// The protocol that a class's base is, if it's one.
+    fn of(&self, base: &Expr) -> Option<&'a ruff_python_ast::StmtClassDef> {
+        self.0.get(base.as_name_expr()?.id.as_str()).copied()
+    }
+
+    /// The functions that a component imports: the static methods of protocols
+    /// that no class is based on.
+    fn imports(
+        &self,
+        body: &'a [Stmt],
+        known: Known,
+    ) -> Result<Vec<(HostFunction, &'a ruff_python_ast::StmtFunctionDef)>> {
+        let classes = || body.iter().filter_map(Stmt::as_class_def_stmt);
+        let used: HashSet<&str> = classes()
+            .flat_map(|class| class.arguments.iter().flat_map(|a| &a.args))
+            .filter_map(|base| Some(self.of(base)?.name.as_str()))
+            .collect();
+        let mut found = Vec::new();
+        for class in classes() {
+            let name = class.name.as_str();
+            if !self.0.contains_key(name) || used.contains(name) {
+                continue;
+            }
+            for def in class.body.iter().filter_map(Stmt::as_function_def_stmt) {
+                if !is_static(def) {
+                    continue;
+                }
+                let function =
+                    imported(name, def, known).map_err(|e| e.within(&format!("in `{name}`")))?;
+                found.push((function, def));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Checks that each class has the methods of the protocols it's based on.
+    fn check(&self, body: &[Stmt], sigs: &Sigs, known: Known, host: &Host) -> Result<()> {
+        let mut wanted = HashMap::new();
+        for (name, protocol) in &self.0 {
+            let mut methods = Vec::new();
+            for def in protocol.body.iter().filter_map(Stmt::as_function_def_stmt) {
+                let import = host.find(&format!("{name}.{}", def.name));
+                if import.is_some_and(|f| f.imported) {
+                    continue;
+                }
+                let sig = signature(def, Some(name), known)
+                    .map_err(|e| e.within(&format!("in `{name}`")))?;
+                methods.push((def.name.as_str(), sig));
+            }
+            wanted.insert(*name, methods);
+        }
+        for class in body.iter().filter_map(Stmt::as_class_def_stmt) {
+            if self.0.contains_key(class.name.as_str()) {
+                continue;
+            }
+            let bases = class.arguments.iter().flat_map(|a| &a.args);
+            for protocol in bases.filter_map(|base| self.of(base)) {
+                for (method, wants) in &wanted[protocol.name.as_str()] {
+                    let skip = usize::from(!wants.is_static);
+                    let shown = |sig: &Sig| format!("{method}{}", describe_own(sig, skip));
+                    let has = sigs.get(&format!("{}.{method}", class.name));
+                    let problem = match has {
+                        None => format!("it has no `{}`", shown(wants)),
+                        Some(has)
+                            if has.is_static != wants.is_static
+                                || has.ret != wants.ret
+                                || has.params[skip..] != wants.params[skip..]
+                                || has.names[skip..] != wants.names[skip..] =>
+                        {
+                            format!("`{}` should be `{}`", shown(has), shown(wants))
+                        }
+                        Some(_) => continue,
+                    };
+                    let message =
+                        format!("`{}` isn't a `{}`: {problem}", class.name, protocol.name);
+                    return Err(message.into()).at(&class.name);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Reads what `compile` stored in a module's `torva` section.
 pub(crate) fn signatures(wasm: &[u8]) -> Result<Signatures> {
     for payload in wasmparser::Parser::new(0).parse_all(wasm) {
@@ -917,7 +1074,7 @@ pub(crate) fn signatures(wasm: &[u8]) -> Result<Signatures> {
                 let def = match stmt {
                     Stmt::FunctionDef(def) => def,
                     Stmt::ClassDef(class) => {
-                        let mut record = Record::new(class.name.as_str());
+                        let mut record = Record::new(&generics::stubbed(class));
                         for field in &class.body {
                             match field {
                                 Stmt::AnnAssign(a) => {
@@ -968,6 +1125,60 @@ pub(crate) fn signatures(wasm: &[u8]) -> Result<Signatures> {
     Err("the module has no `torva` section of signatures".into())
 }
 
+fn is_static(def: &ruff_python_ast::StmtFunctionDef) -> bool {
+    matches!(
+        &def.decorator_list[..],
+        [d] if matches!(&d.expression, Expr::Name(n) if n.id.as_str() == "staticmethod")
+    )
+}
+
+/// The types that `a | b` names.
+fn members(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::BinOp(b) if b.op == Operator::BitOr => [members(&b.left), members(&b.right)].concat(),
+        e => vec![e],
+    }
+}
+
+/// The function that a static method of the protocol `class` declares. As with
+/// the host's functions, its parameters can be unions.
+fn imported(
+    class: &str,
+    def: &ruff_python_ast::StmtFunctionDef,
+    known: Known,
+) -> Result<HostFunction> {
+    let mut plain = def.clone();
+    let mut choices = Vec::new();
+    for p in &mut plain.parameters.args {
+        let mut types = Vec::new();
+        if let Some(e) = p.parameter.annotation.as_deref_mut()
+            && annotation(e, known).is_err()
+            && let all = members(e)
+            && all.len() > 1
+        {
+            types = all
+                .iter()
+                .map(|e| annotation(e, known))
+                .collect::<Result<_>>()?;
+            let first = all[0].clone();
+            *e = first;
+        }
+        choices.push(types);
+    }
+    let sig = signature(&plain, Some(class), known)?;
+    let given = sig.names.iter().zip(&sig.params).zip(&sig.defaults);
+    let params = given
+        .zip(choices)
+        .map(|(((name, ty), default), types)| Param {
+            name: name.clone(),
+            ty: ty.clone(),
+            others: types.into_iter().skip(1).collect(),
+            default: default.clone(),
+        });
+    let name = format!("{class}.{}", def.name);
+    Ok(HostFunction::import(&name, params.collect(), sig.ret))
+}
+
 /// A function's signature, or a method's with `this` its class. A method can be
 /// a `@staticmethod`.
 fn signature(
@@ -981,14 +1192,12 @@ fn signature(
     if let Some(params) = def.type_params.as_deref() {
         return Err("generic functions are not supported".into()).at(params);
     }
-    let is_static = this.is_some()
-        && matches!(
-            &def.decorator_list[..],
-            [d] if matches!(&d.expression, Expr::Name(n) if n.id.as_str() == "staticmethod")
-        );
-    if is_static {
+    if this.is_some() && is_static(def) {
         let sig = read_signature(def, None, known).at(&def.name)?;
-        return Ok(Sig { is_static, ..sig });
+        return Ok(Sig {
+            is_static: true,
+            ..sig
+        });
     }
     if let Some(decorator) = def.decorator_list.first() {
         let but = if this.is_some() {
@@ -1098,6 +1307,7 @@ fn literal(e: &Expr) -> Option<Value> {
         },
         Expr::BooleanLiteral(b) => Value::Bool(b.value),
         Expr::StringLiteral(s) => Value::Str(s.value.to_str().into()),
+        Expr::BytesLiteral(b) => Value::Bytes(b.value.bytes().collect()),
         Expr::NoneLiteral(_) => Value::None,
         Expr::Call(c) if matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "Decimal") => {
             let ([arg], []) = (&c.arguments.args[..], &c.arguments.keywords[..]) else {
@@ -1132,6 +1342,11 @@ fn literal_text(value: &Value) -> String {
         Value::Str(s) => {
             let mut text = String::new();
             str_repr(s, &mut text, usize::MAX);
+            text
+        }
+        Value::Bytes(b) => {
+            let mut text = String::new();
+            bytes_repr(b, &mut text, usize::MAX);
             text
         }
         Value::Decimal(d) => format!("Decimal('{d}')"),
@@ -1171,28 +1386,30 @@ fn field_default(value: &Expr, imported: &HashSet<&'static str>) -> Result<Optio
     }
 }
 
-/// Reads a program's `@dataclass` class: its fields as a record, after those of
+/// Reads a program's class, a `@dataclass` if it has fields: its fields as a record, after those of
 /// its base, which is one of `hosts`, and its methods.
 fn class<'a>(
     class: &'a ruff_python_ast::StmtClassDef,
     imported: &HashSet<&'static str>,
     hosts: &[Arc<Record>],
+    protocols: &Protocols,
     known: Known,
 ) -> Result<(Record, Vec<&'a ruff_python_ast::StmtFunctionDef>)> {
     let decorated = matches!(
         &class.decorator_list[..],
         [d] if matches!(&d.expression, Expr::Name(n) if n.id.as_str() == "dataclass")
     );
-    if class.type_params.is_some() {
-        return Err("type parameters are not supported".into());
-    }
     let mut record = Record::new(class.name.as_str());
     record.own = true;
     let arguments = class.arguments.as_deref().filter(|a| !a.is_empty());
     let mut base = None;
-    if let Some(arguments) = arguments {
-        let ([Expr::Name(name)], []) = (&arguments.args[..], &arguments.keywords[..]) else {
-            return Err("a class can only have one base, by its name".into()).at(arguments);
+    let others = arguments.map(|a| (a, a.args.iter().filter(|e| protocols.of(e).is_none())));
+    let others = others.map(|(a, others)| (a, others.collect::<Vec<_>>()));
+    let others = others.filter(|(a, others)| !(others.is_empty() && a.keywords.is_empty()));
+    if let Some((arguments, others)) = others {
+        let ([Expr::Name(name)], []) = (&others[..], &arguments.keywords[..]) else {
+            let message = "a class can only have one base, by its name, besides protocols";
+            return Err(message.into()).at(arguments);
         };
         let found = hosts
             .iter()
@@ -1217,6 +1434,12 @@ fn class<'a>(
                 );
                 return Err(message.into()).at(decorator);
             }
+        }
+        None if base.is_none() && class.decorator_list.is_empty() => {
+            if let Some(field) = class.body.iter().find(|s| s.is_ann_assign_stmt()) {
+                return Err("a class with fields needs `@dataclass`".into()).at(field);
+            }
+            record.plain = true;
         }
         None if !decorated => {
             return Err(
@@ -1334,8 +1557,13 @@ impl Pool {
 
     /// Gives a pointer to `s` as a str.
     fn intern(&mut self, s: &str) -> i32 {
-        let mut bytes = (s.len() as u32).to_le_bytes().to_vec();
-        bytes.extend(s.as_bytes());
+        self.intern_bytes(s.as_bytes())
+    }
+
+    /// Gives a pointer to `value` as a bytes.
+    fn intern_bytes(&mut self, value: &[u8]) -> i32 {
+        let mut bytes = (value.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(value);
         self.place(bytes)
     }
 
@@ -1388,7 +1616,7 @@ impl Pool {
             Type::Float => I::F64Eq,
             // Python compares templates by identity
             Type::Bool | Type::Template => I::I32Eq,
-            Type::Str => I::Call(base + STR_EQ),
+            Type::Str | Type::Bytes => I::Call(base + STR_EQ),
             Type::Decimal => return vec![I::Call(base + DECIMAL_COMPARE), I::I32Eqz],
             Type::None => return vec![I::Drop, I::Drop, I::I32Const(1)],
             _ if ty.val() == ValType::I64 => I::I64Eq,
@@ -1578,7 +1806,7 @@ fn check_records(records: &[Arc<Record>], place: Place) -> Result<Records> {
         }
     }
     for r in records {
-        if !nameable(&r.name) {
+        if !nameable(generics::bare(&r.name)) {
             return Err(Error {
                 message: format!("`{}` can't name a record", r.name),
                 at: place(&r.name, None),
@@ -1643,7 +1871,11 @@ fn check_functions(host: &Host, known: &Records) -> Result<()> {
     let mut names = HashSet::new();
     for f in &host.functions {
         let name = &f.name;
-        if let Some((class, method)) = f.method() {
+        if let Some((_, method)) = f.method().filter(|_| f.imported) {
+            if !identifier(method) || method.starts_with("__") {
+                return Err(format!("`{name}` can't name an imported function").into());
+            }
+        } else if let Some((class, method)) = f.method() {
             let record = known
                 .get(class)
                 .ok_or(format!("`{name}` is a method of an unknown class"))?;
@@ -1931,21 +2163,45 @@ fn compile_module(
     notes: Option<&mut Notes>,
 ) -> Result<(Vec<u8>, Sigs)> {
     let records = &given.records;
+    let expanded = generics::expand(module)?;
+    let module = expanded.as_ref().unwrap_or(module);
     let mut imported = HashSet::new();
+    // what the host found, by its name
+    let mut resolved: BTreeMap<&str, (&str, Vec<HostFunction>, TextRange)> = BTreeMap::new();
     for stmt in &module.body {
         match stmt {
             Stmt::ImportFrom(i) => {
                 let from = i.module.as_ref().map(|m| m.as_str()).unwrap_or("");
+                if i.level > 0 {
+                    return Err("relative imports are not supported".into()).at(i);
+                }
                 for alias in &i.names {
                     if alias.asname.is_some() {
                         return Err("`import ... as` is not supported".into()).at(alias);
                     }
-                    let (_, _, name) = IMPORTABLE
-                        .iter()
-                        .find(|(m, n, _)| *m == from && *n == alias.name.as_str())
-                        .ok_or(format!("can't import `{}` from `{from}`", alias.name).into())
+                    let name = alias.name.as_str();
+                    if let Some((_, _, known)) =
+                        IMPORTABLE.iter().find(|(m, n, _)| *m == from && *n == name)
+                    {
+                        imported.insert(*known);
+                        continue;
+                    }
+                    let own = IMPORTABLE.iter().any(|(m, _, _)| *m == from);
+                    let found = match &given.resolver {
+                        Some(resolver) if !own => (resolver.0)(from, name).map_err(Error::from),
+                        _ => Ok(None),
+                    };
+                    let found = found
+                        .at(alias)?
+                        .ok_or(format!("can't import `{name}` from `{from}`").into())
                         .at(alias)?;
-                    imported.insert(*name);
+                    if !nameable(name) {
+                        return Err(format!("`{name}` can't be imported").into()).at(alias);
+                    }
+                    let before = resolved.insert(name, (from, found, alias.range()));
+                    if before.is_some_and(|(module, _, _)| module != from) {
+                        return Err(format!("`{name}` is imported twice").into()).at(alias);
+                    }
                 }
             }
             Stmt::Import(i) => {
@@ -1962,7 +2218,9 @@ fn compile_module(
     let hosts: HashSet<_> = records.iter().map(|r| r.name.clone()).collect();
     let given_records = records;
     let mut records = records.to_vec();
+    let protocols = Protocols::find(&module.body, &imported)?;
     let mut names = class_names(&module.body);
+    names.retain(|name| !protocols.0.contains_key(name.as_str()));
     names.extend(hosts.iter().cloned());
     let is_class = &|n: &str| names.contains(n);
     let mut methods = Vec::new();
@@ -1970,10 +2228,13 @@ fn compile_module(
         let Stmt::ClassDef(c) = stmt else {
             continue;
         };
+        if protocols.0.contains_key(c.name.as_str()) {
+            continue;
+        }
         if given.find(&c.name).is_some() {
             return Err(format!("`{}` is a host function", c.name).into()).at(&c.name);
         }
-        let (mut record, defs) = class(c, &imported, given_records, is_class)
+        let (mut record, defs) = class(c, &imported, given_records, &protocols, is_class)
             .at(&c.name)
             .map_err(|e| e.within(&format!("in `{}`", c.name)))?;
         // a class the host defines too gains the program's defaults and methods
@@ -2023,6 +2284,26 @@ fn compile_module(
             _ => None,
         })
     })?;
+    let mut extended = given.clone();
+    if given.imports {
+        for (function, def) in protocols.imports(&module.body, is_class)? {
+            extended = extended.function(function);
+            check_functions(&extended, &known).at(&def.name)?;
+        }
+    }
+    for (name, (_, found, at)) in resolved {
+        let defines = |s: &Stmt| match s {
+            Stmt::ClassDef(c) => c.name.as_str() == name,
+            Stmt::FunctionDef(f) => f.name.as_str() == name,
+            _ => false,
+        };
+        if known.contains_key(name) || module.body.iter().any(defines) {
+            return Err(format!("`{name}` is both imported and defined").into()).at(&at);
+        }
+        extended = found.into_iter().fold(extended, Host::function);
+        check_functions(&extended, &known).at(&at)?;
+    }
+    let given = &extended;
     let base = IMPORTS;
 
     let mut defs = Vec::new();
@@ -2097,6 +2378,7 @@ fn compile_module(
             defs.push((name, def));
         }
     }
+    protocols.check(&module.body, &sigs, is_class, given)?;
 
     let mut types = TypeSection::new();
     let mut functions = FunctionSection::new();
@@ -2142,6 +2424,9 @@ fn compile_module(
             ("torva", "release", &[I64, I64], &[]),
             ("torva", "collect", &[I32, I32], &[]),
             ("torva", "wall_time", &[], &[I64]),
+            ("torva", "split", &[I32, I32], &[I32]),
+            ("torva", "join", &[I32, I32], &[I32]),
+            ("torva", "bytes", &[I32, I32, I32], &[I32]),
         ] {
             imports.import(module, name, EntityType::Function(types.len()));
             signatures.push((params.to_vec(), results.to_vec()));
@@ -2366,7 +2651,7 @@ type Known<'a> = &'a dyn Fn(&str) -> bool;
 fn class_names(body: &[Stmt]) -> HashSet<String> {
     body.iter()
         .filter_map(|s| match s {
-            Stmt::ClassDef(c) => Some(c.name.to_string()),
+            Stmt::ClassDef(c) => Some(generics::stubbed(c)),
             _ => None,
         })
         .collect()
@@ -2391,6 +2676,7 @@ fn named(name: &str, known: Known) -> Option<Type> {
         "float" => Type::Float,
         "bool" => Type::Bool,
         "str" => Type::Str,
+        "bytes" => Type::Bytes,
         "datetime" => Type::DateTime,
         "timedelta" => Type::TimeDelta,
         "date" => Type::Date,
@@ -2434,11 +2720,23 @@ fn read_annotation(e: &Expr, known: Known) -> Result<Type> {
                 let key = annotation(&t.elts[0])?;
                 if key.key_kind().is_none() {
                     return Err(format!(
-                        "dict keys must be int, bool, str, date, datetime or timedelta, not {key}"
+                        "dict keys must be int, bool, str, bytes, date, datetime or timedelta, not {key}"
                     )
                     .into());
                 }
                 Ok(Type::Dict(Box::new(key), Box::new(annotation(&t.elts[1])?)))
+            }
+            (Expr::Name(n), arguments) => {
+                let arguments = match arguments {
+                    Expr::Tuple(t) => &t.elts[..],
+                    one => std::slice::from_ref(one),
+                };
+                let names = arguments
+                    .iter()
+                    .map(|e| Some(e.as_name_expr()?.id.as_str()));
+                let names: Vec<_> = names.collect::<Option<_>>().ok_or("unsupported type")?;
+                let name = generics::full(&n.id, names.into_iter());
+                named(&name, known).ok_or_else(|| format!("unsupported type `{name}`").into())
             }
             _ => Err("unsupported type".into()),
         },
@@ -2480,9 +2778,9 @@ pub(crate) fn hash(seed: [u64; 2], key: &[u8]) -> u32 {
     SipHasher13::new_with_keys(seed[0], seed[1]).hash(key) as u32
 }
 
-/// A str's, of as many bits as its block's header has room for.
-pub(crate) fn hash_str(seed: [u64; 2], key: &str) -> u32 {
-    hash(seed, key.as_bytes()) & (u32::MAX >> heap::KIND_BITS)
+/// A str's or bytes', of as many bits as its block's header has room for.
+pub(crate) fn hash_bytes(seed: [u64; 2], key: &[u8]) -> u32 {
+    hash(seed, key) & (u32::MAX >> heap::KIND_BITS)
 }
 
 fn helper(
@@ -2985,6 +3283,464 @@ fn decimals(base: u32) -> [Helper; 5] {
         ],
     );
     [make, add, mul, compare, other]
+}
+
+/// `slice_bound`, `slice_count`, `slice_copy`, `bytes_slice`, `list_slice`,
+/// `char_skip`, `str_slice` and `starts_with`.
+fn slices(base: u32) -> [Helper; 8] {
+    use ValType::{I32, I64};
+    let call = |f: u32| I::Call(base + f);
+    let empty = BlockType::Empty;
+    let i64_result = BlockType::Result(I64);
+    let copy = || I::MemoryCopy {
+        src_mem: 0,
+        dst_mem: 0,
+    };
+    // the address of what's `offset` bytes, a local, into a str or bytes
+    let within = |value: u32, offset: u32| {
+        [
+            I::LocalGet(value),
+            AT,
+            I::I32Const(4),
+            WIDEN,
+            ADD,
+            I::LocalGet(offset),
+            WIDEN,
+            ADD,
+        ]
+    };
+    let length = |value: u32| [I::LocalGet(value), AT, I::I32Load(mem(0, 2))];
+    // makes the bounds in locals 1 and 2 ones within `n`, for the step in local
+    // 3, and leaves how many are between them
+    let between = |n: u32| {
+        let mut body = Vec::new();
+        for bound in [1, 2] {
+            body.extend([I::LocalGet(bound), I::LocalGet(n), I::LocalGet(3)]);
+            body.extend([call(SLICE_BOUND), I::LocalSet(bound)]);
+        }
+        body.extend([I::LocalGet(1), I::LocalGet(2), I::LocalGet(3)]);
+        body.push(call(SLICE_COUNT));
+        body
+    };
+
+    // slice_bound(i: i64, n: i64, step: i64) -> i64: where a slice of `n` starts
+    // or stops for a bound of `i`, as CPython's `PySlice_AdjustIndices` has it.
+    // Going backwards, -1 is before the first
+    let bound = helper(
+        &[I64, I64, I64],
+        &[I64],
+        &[],
+        [
+            I::LocalGet(0),
+            I::I64Const(0),
+            I::I64LtS,
+            I::If(empty),
+            I::LocalGet(0),
+            I::LocalGet(1),
+            I::I64Add,
+            I::LocalTee(0),
+            I::I64Const(0),
+            I::I64LtS,
+            I::If(empty),
+            I::LocalGet(2),
+            I::I64Const(63),
+            I::I64ShrS,
+            I::Return,
+            I::End,
+            I::End,
+            I::LocalGet(0),
+            I::LocalGet(1),
+            I::I64LtS,
+            I::If(i64_result),
+            I::LocalGet(0),
+            I::Else,
+            I::LocalGet(1),
+            I::LocalGet(2),
+            I::I64Const(63),
+            I::I64ShrS,
+            I::I64Add,
+            I::End,
+        ],
+    );
+
+    // slice_count(start: i64, stop: i64, step: i64) -> i64: how many a slice
+    // takes. The least step's magnitude is right as an i64 without a sign
+    let count = helper(
+        &[I64, I64, I64],
+        &[I64],
+        &[I64],
+        [
+            I::LocalGet(2),
+            I::I64Const(0),
+            I::I64LtS,
+            I::If(empty),
+            I::I64Const(0),
+            I::LocalGet(2),
+            I::I64Sub,
+            I::LocalSet(2),
+            I::LocalGet(0),
+            I::LocalGet(1),
+            I::I64Sub,
+            I::LocalSet(3),
+            I::Else,
+            I::LocalGet(1),
+            I::LocalGet(0),
+            I::I64Sub,
+            I::LocalSet(3),
+            I::End,
+            I::LocalGet(3),
+            I::I64Const(0),
+            I::I64LeS,
+            I::If(i64_result),
+            I::I64Const(0),
+            I::Else,
+            I::LocalGet(3),
+            I::I64Const(1),
+            I::I64Sub,
+            I::LocalGet(2),
+            I::I64DivU,
+            I::I64Const(1),
+            I::I64Add,
+            I::End,
+        ],
+    );
+
+    // slice_copy(to, from, start: i64, step: i64, count: i64, size): copies that
+    // many elements of `size` bytes, which start at `from`
+    let element = [
+        I::LocalGet(0),
+        I::LocalGet(1),
+        I::LocalGet(2),
+        FROM_I64,
+        I::LocalGet(5),
+        WIDEN,
+        MUL,
+        ADD,
+    ];
+    let mut body = vec![I::LocalGet(3), I::I64Const(1), I::I64Eq, I::If(empty)];
+    body.extend(element.clone());
+    body.extend([
+        I::LocalGet(4),
+        FROM_I64,
+        I::LocalGet(5),
+        WIDEN,
+        MUL,
+        copy(),
+        I::Return,
+        I::End,
+        I::Block(empty),
+        I::Loop(empty),
+        I::LocalGet(4),
+        I::I64Eqz,
+        I::BrIf(1),
+    ]);
+    body.extend(element);
+    body.extend([
+        I::LocalGet(5),
+        WIDEN,
+        copy(),
+        I::LocalGet(0),
+        I::LocalGet(5),
+        WIDEN,
+        ADD,
+        I::LocalSet(0),
+        I::LocalGet(2),
+        I::LocalGet(3),
+        I::I64Add,
+        I::LocalSet(2),
+        I::LocalGet(4),
+        I::I64Const(1),
+        I::I64Sub,
+        I::LocalSet(4),
+        I::Br(0),
+        I::End,
+        I::End,
+    ]);
+    let slice_copy = helper(&[ADDRESS, ADDRESS, I64, I64, I64, I32], &[], &[], body);
+
+    // bytes_slice(value, start: i64, stop: i64, step: i64) -> bytes; locals:
+    // len 4, count 5, result 6
+    let mut body = length(0).to_vec();
+    body.extend([I::I64ExtendI32U, I::LocalSet(4)]);
+    body.extend(between(4));
+    body.extend([
+        I::LocalTee(5),
+        call(STR_ALLOC),
+        I::LocalTee(6),
+        AT,
+        I::I32Const(4),
+        WIDEN,
+        ADD,
+        I::LocalGet(0),
+        AT,
+        I::I32Const(4),
+        WIDEN,
+        ADD,
+        I::LocalGet(1),
+        I::LocalGet(3),
+        I::LocalGet(5),
+        I::I32Const(1),
+        call(SLICE_COPY),
+        I::LocalGet(6),
+    ]);
+    let bytes_slice = helper(&[I32, I64, I64, I64], &[I32], &[I64, I64, I32], body);
+
+    // list_slice(list, start: i64, stop: i64, step: i64, size, kind: i64) -> a
+    // list of that `block_kind`; locals: len 6, count 7, result 8, elements 9
+    let mut body = length(0).to_vec();
+    body.extend([I::I64ExtendI32U, I::LocalSet(6)]);
+    body.extend(between(6));
+    body.extend([
+        I::LocalTee(7),
+        I::I64Eqz,
+        I::I32Eqz,
+        I::If(empty),
+        I::LocalGet(7),
+        I::LocalGet(4),
+        I::I64ExtendI32U,
+        I::I64Mul,
+        block_kind(heap::LEAF),
+        call(ALLOC),
+        I::LocalTee(9),
+        AT,
+        I::LocalGet(0),
+        AT,
+        I::I32Load(mem(8, 2)),
+        AT,
+        I::LocalGet(1),
+        I::LocalGet(3),
+        I::LocalGet(7),
+        I::LocalGet(4),
+        call(SLICE_COPY),
+        I::End,
+        I::I64Const(12),
+        I::LocalGet(5),
+        call(ALLOC),
+        I::LocalSet(8),
+    ]);
+    for offset in [0, 4] {
+        body.extend([I::LocalGet(8), AT, I::LocalGet(7), I::I32WrapI64]);
+        body.push(I::I32Store(mem(offset, 2)));
+    }
+    body.extend([
+        I::LocalGet(8),
+        AT,
+        I::LocalGet(9),
+        I::I32Store(mem(8, 2)),
+        I::LocalGet(8),
+    ]);
+    let params = [I32, I64, I64, I64, I32, I64];
+    let list_slice = helper(&params, &[I32], &[I64, I64, I32, I32], body);
+
+    // char_skip(s, at, count: i64) -> how many bytes into a str it is `count`
+    // characters on from `at`, or back if that's negative
+    let step = |by: i32| [I::LocalGet(1), I::I32Const(by), I::I32Add, I::LocalSet(1)];
+    let continues = |at: u32| {
+        let mut body = within(0, at).to_vec();
+        body.extend([
+            I::I32Load8U(mem(0, 0)),
+            I::I32Const(0xc0),
+            I::I32And,
+            I::I32Const(0x80),
+            I::I32Eq,
+        ]);
+        body
+    };
+    let mut body = vec![
+        I::Block(empty),
+        I::Loop(empty),
+        I::LocalGet(2),
+        I::I64Eqz,
+        I::BrIf(1),
+        I::LocalGet(2),
+        I::I64Const(0),
+        I::I64GtS,
+        I::If(empty),
+        I::Loop(empty),
+    ];
+    body.extend(step(1));
+    body.push(I::LocalGet(1));
+    body.extend(length(0));
+    body.extend([I::I32LtU, I::If(empty)]);
+    body.extend(continues(1));
+    body.extend([
+        I::BrIf(1),
+        I::End,
+        I::End,
+        I::LocalGet(2),
+        I::I64Const(1),
+        I::I64Sub,
+        I::LocalSet(2),
+        I::Else,
+        I::Loop(empty),
+    ]);
+    body.extend(step(-1));
+    body.extend(continues(1));
+    body.extend([
+        I::BrIf(0),
+        I::End,
+        I::LocalGet(2),
+        I::I64Const(1),
+        I::I64Add,
+        I::LocalSet(2),
+        I::End,
+        I::Br(0),
+        I::End,
+        I::End,
+        I::LocalGet(1),
+    ]);
+    let char_skip = helper(&[I32, I32, I64], &[I32], &[], body);
+
+    // str_slice(s, start: i64, stop: i64, step: i64) -> str, counting in
+    // characters. Those next to each other are copied at once. It goes through
+    // them twice, the first time to add up their bytes. Locals: characters 4,
+    // count 5, how many to copy at once 6, how many times 7, where the first is
+    // 8, where the next are 9, their bytes 10, the bytes before them 11, result
+    // 12
+    let mut body = vec![I::LocalGet(0), call(STR_LEN), I::LocalTee(4)];
+    body.extend(length(0));
+    body.extend([
+        I::I64ExtendI32U,
+        I::I64Eq,
+        I::If(empty),
+        I::LocalGet(0),
+        I::LocalGet(1),
+        I::LocalGet(2),
+        I::LocalGet(3),
+        call(BYTES_SLICE),
+        I::Return,
+        I::End,
+    ]);
+    body.extend(between(4));
+    body.extend([
+        I::LocalTee(5),
+        I::I64Eqz,
+        I::If(empty),
+        I::I64Const(0),
+        call(STR_ALLOC),
+        I::Return,
+        I::End,
+        I::I64Const(1),
+        I::LocalSet(6),
+        I::LocalGet(3),
+        I::I64Const(1),
+        I::I64Eq,
+        I::If(empty),
+        I::LocalGet(5),
+        I::LocalSet(6),
+        I::I64Const(1),
+        I::LocalSet(5),
+        I::End,
+        I::LocalGet(0),
+        I::I32Const(0),
+        I::LocalGet(1),
+        call(CHAR_SKIP),
+        I::LocalSet(8),
+        I::Loop(empty),
+        I::LocalGet(5),
+        I::LocalSet(7),
+        I::LocalGet(8),
+        I::LocalSet(9),
+        I::I32Const(0),
+        I::LocalSet(11),
+        I::Loop(empty),
+        I::LocalGet(0),
+        I::LocalGet(9),
+        I::LocalGet(6),
+        call(CHAR_SKIP),
+        I::LocalGet(9),
+        I::I32Sub,
+        I::LocalSet(10),
+        I::LocalGet(12),
+        I::If(empty),
+    ]);
+    body.extend(within(12, 11));
+    body.extend(within(0, 9));
+    body.extend([
+        I::LocalGet(10),
+        WIDEN,
+        copy(),
+        I::End,
+        I::LocalGet(11),
+        I::LocalGet(10),
+        I::I32Add,
+        I::LocalSet(11),
+        I::LocalGet(7),
+        I::I64Const(1),
+        I::I64Sub,
+        I::LocalTee(7),
+        I::I64Eqz,
+        I::I32Eqz,
+        I::If(empty),
+        I::LocalGet(0),
+        I::LocalGet(9),
+        I::LocalGet(3),
+        call(CHAR_SKIP),
+        I::LocalSet(9),
+        I::Br(1),
+        I::End,
+        I::End,
+        I::LocalGet(12),
+        I::I32Eqz,
+        I::If(empty),
+        I::LocalGet(11),
+        I::I64ExtendI32U,
+        call(STR_ALLOC),
+        I::LocalSet(12),
+        I::Br(1),
+        I::End,
+        I::End,
+        I::LocalGet(12),
+    ]);
+    let locals = [I64, I64, I64, I64, I32, I32, I32, I32, I32];
+    let str_slice = helper(&[I32, I64, I64, I64], &[I32], &locals, body);
+
+    // starts_with(value, prefix) -> bool; local 2: how far
+    let mut body = length(1).to_vec();
+    body.extend(length(0));
+    body.extend([
+        I::I32GtU,
+        I::If(empty),
+        I::I32Const(0),
+        I::Return,
+        I::End,
+        I::Block(empty),
+        I::Loop(empty),
+        I::LocalGet(2),
+    ]);
+    body.extend(length(1));
+    body.extend([I::I32GeU, I::BrIf(1)]);
+    for value in [0, 1] {
+        body.extend(within(value, 2));
+        body.push(I::I32Load8U(mem(0, 0)));
+    }
+    body.extend([
+        I::I32Ne,
+        I::If(empty),
+        I::I32Const(0),
+        I::Return,
+        I::End,
+        I::LocalGet(2),
+        I::I32Const(1),
+        I::I32Add,
+        I::LocalSet(2),
+        I::Br(0),
+        I::End,
+        I::End,
+        I::I32Const(1),
+    ]);
+    let starts_with = helper(&[I32, I32], &[I32], &[I32], body);
+
+    [
+        bound,
+        count,
+        slice_copy,
+        bytes_slice,
+        list_slice,
+        char_skip,
+        str_slice,
+        starts_with,
+    ]
 }
 
 fn helpers(base: u32, wide: bool) -> Vec<Helper> {
@@ -4556,6 +5312,7 @@ fn helpers(base: u32, wide: bool) -> Vec<Helper> {
     all.push(str_append);
     all.extend(decimals(base));
     all.extend([new_hash, dict_grow, int_hash]);
+    all.extend(slices(base));
     all
 }
 
@@ -5130,14 +5887,14 @@ impl<'a> FnCtx<'a> {
             );
         }
         self.emit([I::LocalGet(index)]);
-        if ty == Type::Str && self.built.contains(name) {
+        if matches!(ty, Type::Str | Type::Bytes) && self.built.contains(name) {
             let owned = self.owned(index);
             self.emit([I::I32Const(0), I::LocalSet(owned)]);
         }
         Ok(ty)
     }
 
-    /// The local that says whether a variable's `str` is only its own.
+    /// The local that says whether a variable's `str` or `bytes` is only its own.
     fn owned(&mut self, index: u32) -> u32 {
         if let Some(&owned) = self.owned.get(&index) {
             return owned;
@@ -5159,9 +5916,9 @@ impl<'a> FnCtx<'a> {
         Ok(ty)
     }
 
-    /// Adds to a variable, if it's a `str` and so are the `pieces`.
+    /// Adds to a variable, if it's a `str` or `bytes` and so are the `pieces`.
     fn append(&mut self, name: &str, pieces: &[&Expr]) -> Result<bool> {
-        let Some(&(index, Type::Str)) = self.locals.get(name) else {
+        let Some((index, ty @ (Type::Str | Type::Bytes))) = self.locals.get(name).cloned() else {
             return Ok(false);
         };
         // an analysis notes the types of the whole sum
@@ -5169,7 +5926,7 @@ impl<'a> FnCtx<'a> {
             return Ok(false);
         }
         for piece in pieces {
-            if self.type_of(piece)? != Type::Str {
+            if self.type_of(piece)? != ty {
                 return Ok(false);
             }
         }
@@ -5291,8 +6048,12 @@ impl<'a> FnCtx<'a> {
                     },
                     Expr::Subscript(sub) => {
                         let ty = match self.type_of(&sub.value)? {
+                            Type::List(_) if sub.slice.is_slice_expr() => {
+                                return Err(NO_SLICE_TARGET.into());
+                            }
                             Type::List(elem) => *elem,
                             Type::Dict(_, value) => *value,
+                            Type::Bytes => return Err("bytes can't be changed".into()),
                             other => return Err(format!("{other} can't be indexed").into()),
                         };
                         // the value first, as in Python: it may raise, or
@@ -5629,6 +6390,9 @@ impl<'a> FnCtx<'a> {
         }
 
         let iterable = self.expr(&f.iter)?;
+        if iterable == Type::Bytes {
+            return self.for_byte(f, target);
+        }
         let (seq, i) = (self.hold(ValType::I32), self.hold(ValType::I32));
         self.emit([I::LocalSet(seq), I::I32Const(0), I::LocalSet(i)]);
         let length = [I::LocalGet(seq), AT, I::I32Load(mem(0, 2))];
@@ -5674,6 +6438,33 @@ impl<'a> FnCtx<'a> {
         };
         self.note(&*f.target, || item.to_string());
         self.assign_name(target, item).at(&*f.target)?;
+        self.emit([I::LocalGet(i), I::I32Const(1), I::I32Add, I::LocalSet(i)]);
+        self.block(&f.body)?;
+        self.close_loop();
+        Ok(())
+    }
+
+    /// `for_loop`, over the bytes on the stack.
+    fn for_byte(&mut self, f: &ruff_python_ast::StmtFor, target: &str) -> Result<()> {
+        let (bytes, i) = (self.hold(ValType::I32), self.hold(ValType::I32));
+        self.emit([I::LocalSet(bytes), I::I32Const(0), I::LocalSet(i)]);
+        self.open_loop();
+        self.emit([
+            I::LocalGet(i),
+            I::LocalGet(bytes),
+            AT,
+            I::I32Load(mem(0, 2)),
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(bytes),
+            AT,
+            I::LocalGet(i),
+            WIDEN,
+            ADD,
+            I::I64Load8U(mem(4, 0)),
+        ]);
+        self.note(&*f.target, || Type::Int.to_string());
+        self.assign_name(target, Type::Int).at(&*f.target)?;
         self.emit([I::LocalGet(i), I::I32Const(1), I::I32Add, I::LocalSet(i)]);
         self.block(&f.body)?;
         self.close_loop();
@@ -6280,6 +7071,27 @@ impl<'a> FnCtx<'a> {
         Ok(())
     }
 
+    /// A class that isn't a dataclass and that a value of type `ty` can hold an
+    /// instance of.
+    fn plain_in(&self, ty: &Type) -> Option<&'a str> {
+        let (mut left, mut seen) = (vec![ty], HashSet::new());
+        while let Some(ty) = left.pop() {
+            match ty {
+                Type::List(t) | Type::Optional(t) => left.push(t),
+                Type::Dict(k, v) => left.extend([&**k, &**v]),
+                Type::Record(name) if seen.insert(name) => {
+                    let record = &self.records[name];
+                    if record.plain {
+                        return Some(&record.name);
+                    }
+                    left.extend(record.fields.iter().map(|(_, ty)| ty));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Turns the `ty` on the stack into a str, as `repr()` does.
     fn repr(&mut self, ty: &Type) -> Result<()> {
         let mut stack = vec![ty];
@@ -6290,6 +7102,9 @@ impl<'a> FnCtx<'a> {
                 Type::Exception => return Err("`repr` of an error is not supported".into()),
                 _ => {}
             }
+        }
+        if let Some(class) = self.plain_in(ty) {
+            return Err(format!("`{class}` needs `@dataclass` to have a `repr`").into());
         }
         if matches!(ty, Type::Int | Type::Float | Type::Bool) {
             return self.convert_to_str(ty);
@@ -6715,9 +7530,92 @@ impl<'a> FnCtx<'a> {
         self.locate(&container, insert)
     }
 
+    /// The bound of a slice, or its step, in a local. `None` is as good as
+    /// leaving it out.
+    fn slice_part(&mut self, e: Option<&Expr>) -> Result<Part> {
+        let Some(e) = e else { return Ok(Part::Absent) };
+        match self.expr(e)? {
+            Type::None => {
+                self.emit([I::Drop]);
+                Ok(Part::Absent)
+            }
+            Type::Int => {
+                let at = self.hold(ValType::I64);
+                self.emit([I::LocalSet(at)]);
+                Ok(Part::Int(at))
+            }
+            Type::Optional(inner) if *inner == Type::Int => {
+                let at = self.hold(ValType::I32);
+                self.emit([I::LocalSet(at)]);
+                Ok(Part::Optional(at))
+            }
+            other => Err(format!("a slice takes ints, not {other}").into()).at(e),
+        }
+    }
+
+    /// Leaves a slice's bound or step, or what `absent` leaves without one.
+    fn part(&mut self, part: Part, absent: impl IntoIterator<Item = I<'static>>) {
+        match part {
+            Part::Absent => self.emit(absent),
+            Part::Int(at) => self.emit([I::LocalGet(at)]),
+            Part::Optional(at) => {
+                self.emit([I::LocalGet(at), I::If(BlockType::Result(ValType::I64))]);
+                self.emit([I::LocalGet(at), AT, Type::Int.load(0), I::Else]);
+                self.emit(absent);
+                self.emit([I::End]);
+            }
+        }
+    }
+
+    /// Leaves a slice of the `ty` on the stack, which is always a new one.
+    fn slice(&mut self, ty: &Type, slice: &ruff_python_ast::ExprSlice) -> Result<()> {
+        if !matches!(ty, Type::Str | Type::Bytes | Type::List(_)) {
+            return Err(format!("{ty} has no slices").into());
+        }
+        let value = self.hold(ValType::I32);
+        self.emit([I::LocalSet(value)]);
+        let start = self.slice_part(slice.lower.as_deref())?;
+        let stop = self.slice_part(slice.upper.as_deref())?;
+        let given = self.slice_part(slice.step.as_deref())?;
+        let step = self.hold(ValType::I64);
+        self.part(given, [I::I64Const(1)]);
+        self.emit([I::LocalTee(step), I::I64Eqz]);
+        self.raise_if(VALUE, "slice step cannot be zero");
+        // from one end to past the other, whichever way it goes
+        let ends = |forwards: i64, backwards: i64| {
+            [
+                I::I64Const(forwards),
+                I::I64Const(backwards),
+                I::LocalGet(step),
+                I::I64Const(0),
+                I::I64GtS,
+                I::Select,
+            ]
+        };
+        self.emit([I::LocalGet(value)]);
+        self.part(start, ends(0, i64::MAX));
+        self.part(stop, ends(i64::MAX, i64::MIN));
+        self.emit([I::LocalGet(step)]);
+        match ty {
+            Type::Str => self.call(STR_SLICE),
+            Type::Bytes => self.call(BYTES_SLICE),
+            _ => {
+                let size = match ty {
+                    Type::List(elem) => elem.size(),
+                    _ => unreachable!("checked above"),
+                };
+                let kind = block_kind(heap::kind(ty, self.records));
+                self.emit([I::I32Const(size as i32), kind]);
+                self.call(LIST_SLICE);
+            }
+        }
+        Ok(())
+    }
+
     /// Leaves an index into a `container` as i64: a list's, or a key's bits.
     fn index(&mut self, index: &Expr, container: &Type) -> Result<()> {
         match container {
+            Type::List(_) if index.is_slice_expr() => Err(NO_SLICE_TARGET.into()),
             Type::List(_) => self.expect(index, &Type::Int),
             Type::Dict(key, _) => {
                 self.expect(index, key)?;
@@ -6726,40 +7624,63 @@ impl<'a> FnCtx<'a> {
                 }
                 Ok(())
             }
+            Type::Bytes => Err("bytes can't be changed".into()),
             other => Err(format!("{other} can't be indexed").into()),
         }
+    }
+
+    /// Leaves the byte at an index, for the bytes and index on the stack.
+    fn byte_at(&mut self) -> Type {
+        let (bytes, i) = self.bounded("index out of range");
+        self.emit([
+            I::LocalGet(bytes),
+            AT,
+            I::LocalGet(i),
+            FROM_I64,
+            ADD,
+            I::I64Load8U(mem(4, 0)),
+        ]);
+        Type::Int
+    }
+
+    /// Moves what's indexed and the index on the stack to locals, where one from
+    /// the end is made one from the start. One out of range raises an error with
+    /// `message`.
+    fn bounded(&mut self, message: &str) -> (u32, u32) {
+        let (l, i, n) = (
+            self.temp("list", ValType::I32),
+            self.temp("index", ValType::I64),
+            self.temp("len64", ValType::I64),
+        );
+        self.emit([
+            I::LocalSet(i),
+            I::LocalTee(l),
+            AT,
+            I::I32Load(mem(0, 2)),
+            I::I64ExtendI32U,
+            I::LocalSet(n),
+            I::LocalGet(i),
+            I::I64Const(0),
+            I::I64LtS,
+            I::If(BlockType::Empty),
+            I::LocalGet(i),
+            I::LocalGet(n),
+            I::I64Add,
+            I::LocalSet(i),
+            I::End,
+            I::LocalGet(i),
+            I::LocalGet(n),
+            I::I64GeU,
+        ]);
+        self.raise_if(INDEX, message);
+        (l, i)
     }
 
     /// `place`, for the container and index on the stack.
     fn locate(&mut self, container: &Type, insert: bool) -> Result<Type> {
         match container {
             Type::List(elem) => {
-                let (l, i, n) = (
-                    self.temp("list", ValType::I32),
-                    self.temp("index", ValType::I64),
-                    self.temp("len64", ValType::I64),
-                );
-                self.emit([
-                    I::LocalSet(i),
-                    I::LocalTee(l),
-                    AT,
-                    I::I32Load(mem(0, 2)),
-                    I::I64ExtendI32U,
-                    I::LocalSet(n),
-                    I::LocalGet(i),
-                    I::I64Const(0),
-                    I::I64LtS,
-                    I::If(BlockType::Empty),
-                    I::LocalGet(i),
-                    I::LocalGet(n),
-                    I::I64Add,
-                    I::LocalSet(i),
-                    I::End,
-                    I::LocalGet(i),
-                    I::LocalGet(n),
-                    I::I64GeU,
-                ]);
-                self.raise_if(INDEX, "list index out of range");
+                let (l, i) = self.bounded("list index out of range");
                 self.emit([
                     I::LocalGet(l),
                     AT,
@@ -6998,9 +7919,9 @@ impl<'a> FnCtx<'a> {
             }
             return Ok(result);
         }
-        if left == Type::Str && right == Type::Str && op == Operator::Add {
+        if matches!(left, Type::Str | Type::Bytes) && left == right && op == Operator::Add {
             self.call(STR_CONCAT);
-            return Ok(Type::Str);
+            return Ok(left);
         }
         let floats = self.promote(&left, &right)?;
         if !floats && op == Operator::Div {
@@ -7200,7 +8121,8 @@ impl<'a> FnCtx<'a> {
             Type::Optional(t) => (**t).clone(),
             t => t.clone(),
         };
-        let pointer = !held(&l).boxed() && !matches!(held(&l), Type::Str | Type::Decimal);
+        let pointer =
+            !held(&l).boxed() && !matches!(held(&l), Type::Str | Type::Bytes | Type::Decimal);
         if held(&l) == held(&r) && matches!(op, CmpOp::Is | CmpOp::IsNot) && pointer {
             self.emit([if op == CmpOp::Is { I::I32Eq } else { I::I32Ne }]);
             return Ok(());
@@ -7219,6 +8141,10 @@ impl<'a> FnCtx<'a> {
                 }
             }
             let ty = if r.accepts_none() { &r } else { &l };
+            if let Some(class) = self.plain_in(ty) {
+                let message = format!("`{class}` needs `@dataclass` for its instances to compare");
+                return Err(message.into());
+            }
             let equal = self.pool.equal(self.base, ty);
             self.emit(equal);
             if op == CmpOp::NotEq {
@@ -7227,7 +8153,7 @@ impl<'a> FnCtx<'a> {
             return Ok(());
         }
         let i = match (&l, &r) {
-            (Type::Str, Type::Str) => {
+            (Type::Str, Type::Str) | (Type::Bytes, Type::Bytes) => {
                 self.call(STR_EQ);
                 return match op {
                     CmpOp::Eq => Ok(()),
@@ -7235,6 +8161,7 @@ impl<'a> FnCtx<'a> {
                         self.emit([I::I32Eqz]);
                         Ok(())
                     }
+                    _ if l == Type::Bytes => Err("bytes compare only with `==` and `!=`".into()),
                     _ => Err("strings compare only with `==` and `!=`".into()),
                 };
             }
@@ -7403,6 +8330,12 @@ impl<'a> FnCtx<'a> {
                 self.emit([I::I32Const(at)]);
                 Ok(Type::Str)
             }
+            Expr::BytesLiteral(b) => {
+                let bytes: Vec<u8> = b.value.bytes().collect();
+                let at = self.pool.intern_bytes(&bytes);
+                self.emit([I::I32Const(at)]);
+                Ok(Type::Bytes)
+            }
             Expr::FString(f) => {
                 self.f_string(f)?;
                 Ok(Type::Str)
@@ -7429,7 +8362,7 @@ impl<'a> FnCtx<'a> {
                 let key = self.type_of(first.key.as_ref().ok_or("`**` is not supported")?)?;
                 if key.key_kind().is_none() {
                     return Err(format!(
-                        "dict keys must be int, bool, str, date, datetime or timedelta, not {key}"
+                        "dict keys must be int, bool, str, bytes, date, datetime or timedelta, not {key}"
                     )
                     .into());
                 }
@@ -7508,7 +8441,17 @@ impl<'a> FnCtx<'a> {
                 Ok(Type::Bool)
             }
             Expr::Subscript(s) => {
-                let ty = self.place(&s.value, &s.slice, false)?;
+                let container = self.borrow(&s.value)?;
+                if let Expr::Slice(slice) = &*s.slice {
+                    self.slice(&container, slice)?;
+                    return Ok(container);
+                }
+                if container == Type::Bytes {
+                    self.expect(&s.slice, &Type::Int)?;
+                    return Ok(self.byte_at());
+                }
+                self.index(&s.slice, &container)?;
+                let ty = self.locate(&container, false)?;
                 self.emit([ty.load(0)]);
                 Ok(ty)
             }
@@ -7876,6 +8819,14 @@ impl<'a> FnCtx<'a> {
                     self.emit([I::Call(WALL_TIME), I::I64Const(DAY), I::I64DivS]);
                     return Ok(Type::Date);
                 }
+                ("bytes", "fromhex") if !self.locals.contains_key("bytes") => {
+                    let ([text], []) = (&args.args[..], &args.keywords[..]) else {
+                        return Err("`fromhex` takes one argument, a str".into());
+                    };
+                    self.expect(text, &Type::Str)?;
+                    self.bytes_operation(FROM_HEX);
+                    return Ok(Type::Bytes);
+                }
                 ("time", "time") if self.imports("time") => {
                     no_args()?;
                     return self.wall_seconds();
@@ -7896,6 +8847,20 @@ impl<'a> FnCtx<'a> {
             let sig = sig.ok_or(format!("{} has no static method `{method}`", class.id))?;
             self.note(attr, || describe_own(sig, 0));
             return self.call_sig(&name, sig, 0, args);
+        }
+        if let Expr::Name(class) = &*attr.value
+            && !self.locals.contains_key(class.id.as_str())
+            && self.host.declares(&class.id)
+        {
+            let host = self.host;
+            let name = format!("{}.{method}", class.id);
+            let f = host.find(&name);
+            let f = f.ok_or(format!("`{}` has no static method `{method}`", class.id))?;
+            if let Some(why) = &f.refused {
+                return Err(format!("`{name}` can't be called: {why}").into());
+            }
+            self.note(attr, || describe_host(f, 0, None));
+            return self.call_host(f, None, args);
         }
         let this = self.expr(&attr.value)?;
         if let Type::Record(r) = &this {
@@ -7922,9 +8887,36 @@ impl<'a> FnCtx<'a> {
         if this == Type::Decimal && method == "quantize" {
             return self.quantize(args);
         }
+        match (&this, method) {
+            (Type::Str, "split") => return self.split(args),
+            (Type::Str | Type::Bytes, "startswith") => {
+                let ([prefix], []) = (&args.args[..], &args.keywords[..]) else {
+                    return Err(format!("`startswith` takes one argument, a {this}").into());
+                };
+                self.expect(prefix, &this)?;
+                self.call(STARTS_WITH);
+                return Ok(Type::Bool);
+            }
+            (Type::Str | Type::Bytes, "join") => return self.join_list(args, &this),
+            // the same value, as a str is held in UTF-8 and neither can change
+            (Type::Str, "encode") => return Self::utf8(method, args).map(|_| Type::Bytes),
+            (Type::Bytes, "decode") => {
+                Self::utf8(method, args)?;
+                self.bytes_operation(DECODE);
+                return Ok(Type::Str);
+            }
+            _ => {}
+        }
         let ret = match (this, method) {
             (Type::List(_), "append") => {
                 Err("`append` has no result: call it on a line of its own".into())
+            }
+            (Type::List(_), "join") => {
+                Err("`join` is a method of the separator: write `separator.join(items)`".into())
+            }
+            (Type::Bytes, "hex") => {
+                self.bytes_operation(HEX);
+                Ok(Type::Str)
             }
             (Type::DateTime, "date") => self.date_of(),
             (Type::Date, "isoformat") => {
@@ -7958,6 +8950,88 @@ impl<'a> FnCtx<'a> {
         }?;
         no_args()?;
         Ok(ret)
+    }
+
+    /// `split`, of the str on the stack.
+    fn split(&mut self, args: &ruff_python_ast::Arguments) -> Result<Type> {
+        match (&args.args[..], &args.keywords[..]) {
+            // no str is at 0, which stands for whitespace
+            ([], []) => self.emit([I::I32Const(0)]),
+            ([separator], []) => self.expect(separator, &Type::Str)?,
+            _ => return Err("`split` takes a separator at most".into()),
+        }
+        let list = self.temp("split", ValType::I32);
+        self.emit([I::Call(SPLIT), I::LocalTee(list), I::I32Eqz]);
+        self.raise_if(VALUE, "empty separator");
+        self.emit([I::LocalGet(list)]);
+        Ok(Type::List(Box::new(Type::Str)))
+    }
+
+    /// `join`, of the separator on the stack, a `ty`.
+    fn join_list(&mut self, args: &ruff_python_ast::Arguments, ty: &Type) -> Result<Type> {
+        let ([items], []) = (&args.args[..], &args.keywords[..]) else {
+            return Err(format!("`join` takes one argument, a list[{ty}]").into());
+        };
+        self.expect(items, &Type::List(Box::new(ty.clone())))?;
+        self.emit([I::Call(JOIN)]);
+        Ok(ty.clone())
+    }
+
+    /// Checks the arguments of `encode` or `decode`, which can name an encoding.
+    fn utf8(method: &str, args: &ruff_python_ast::Arguments) -> Result<()> {
+        let is_utf8 = |e: &Expr| {
+            let name = e.as_string_literal_expr().map(|s| s.value.to_str());
+            name.is_some_and(|name| matches!(&*name.to_lowercase(), "utf-8" | "utf8"))
+        };
+        match (&args.args[..], &args.keywords[..]) {
+            ([], []) => Ok(()),
+            ([name], []) if is_utf8(name) => Ok(()),
+            _ => Err(format!("`{method}` only takes \"utf-8\", which it is without it").into())
+                .at(args),
+        }
+    }
+
+    /// Does one of the host's operations with the value on the stack, raising a
+    /// `ValueError` if it gives one.
+    fn bytes_operation(&mut self, op: i32) {
+        let value = self.temp("bytes", ValType::I32);
+        self.emit([
+            I::LocalSet(value),
+            I::I32Const(op),
+            I::LocalGet(value),
+            I::I32Const(SCRATCH),
+            I::Call(BYTES),
+            I::LocalTee(value),
+            I::I32Eqz,
+            I::If(BlockType::Empty),
+            I::I32Const(VALUE),
+            I::I32Const(SCRATCH),
+            WIDEN,
+            I::I32Load(mem(0, 2)),
+        ]);
+        self.throw();
+        self.emit([I::End, I::LocalGet(value)]);
+    }
+
+    /// `bytes(...)`, of a list of ints or of bytes.
+    fn bytes(&mut self, args: &ruff_python_ast::Arguments) -> Result<Type> {
+        let ([arg], []) = (&args.args[..], &args.keywords[..]) else {
+            return Err("`bytes` takes one argument, a list[int]".into());
+        };
+        let ints = Type::List(Box::new(Type::Int));
+        let got = if arg.is_list_expr() {
+            self.expect(arg, &ints)?;
+            ints.clone()
+        } else {
+            self.expr(arg)?
+        };
+        match got {
+            Type::Bytes => {}
+            got if got == ints => self.bytes_operation(FROM_INTS),
+            Type::Str => return Err("a str becomes bytes with `.encode()`".into()).at(arg),
+            other => return Err(format!("can't make bytes from {other}").into()).at(arg),
+        }
+        Ok(Type::Bytes)
     }
 
     /// Leaves the record `a` reads a field of, giving the field's offset
@@ -8206,6 +9280,10 @@ impl<'a> FnCtx<'a> {
                 let at = self.pool.intern(s);
                 self.emit([I::I32Const(at)]);
             }
+            (Value::Bytes(b), _) => {
+                let at = self.pool.intern_bytes(b);
+                self.emit([I::I32Const(at)]);
+            }
             (Value::List(items), Type::List(elem)) => {
                 let list = self.empty(ty);
                 for item in items {
@@ -8342,7 +9420,7 @@ impl<'a> FnCtx<'a> {
             "len" => {
                 match self.borrow(one()?)? {
                     Type::Str => self.call(STR_LEN),
-                    Type::List(_) | Type::Dict(..) => {
+                    Type::Bytes | Type::List(_) | Type::Dict(..) => {
                         self.emit([AT, I::I32Load(mem(0, 2)), I::I64ExtendI32U])
                     }
                     other => return Err(format!("{other} has no `len`").into()),
@@ -8354,6 +9432,7 @@ impl<'a> FnCtx<'a> {
                 self.convert_to_str(&ty)?;
                 return Ok(Type::Str);
             }
+            "bytes" => return self.bytes(&call.arguments),
             "repr" => {
                 let ty = self.wide(one()?)?;
                 self.repr(&ty)?;

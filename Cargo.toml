@@ -1,6 +1,6 @@
 [package]
 name = "torva"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Compiles a typed subset of Python to WebAssembly and runs it sandboxed in Wasmtime"
@@ -23,12 +23,14 @@ ruff_text_size = "0.0.24"
 siphasher = "1"
 tokio = { version = "1.54", default-features = false, features = ["sync"] }
 unicode-normalization = "0.1.26"
-wasm-encoder = "0.264"
-wasmparser = "0.263"
+wasm-encoder = { version = "0.264", features = ["wasmparser"] }
+wasmparser = "0.264"
 wasmprinter = "0.263"
 wasmtime = "51"
 wasmtime-wasi = "51"
 wat = "1.264"
+wit-component = "0.264"
+wit-parser = "0.264"
 zmij = "1"
 
 [dev-dependencies]

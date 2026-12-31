@@ -264,6 +264,24 @@ fn floats() {
 }
 
 #[test]
+fn bytes() {
+    let source = "def f(d: dict[bytes, int], b: bytes) -> dict[bytes, int]:\n    d[b + b'\\xff'] = d[b] + b[-1]\n    return d\n";
+    let runtime = Runtime::new(limits()).unwrap();
+    let program = runtime.load(source).unwrap();
+    let bytes = |b: &[u8]| Value::Bytes(b.into());
+    let given = [
+        Value::Dict(vec![(bytes(b"\0\x80"), Value::Int(1))]),
+        bytes(b"\0\x80"),
+    ];
+    let expected = vec![
+        (bytes(b"\0\x80"), Value::Int(1)),
+        (bytes(b"\0\x80\xff"), Value::Int(129)),
+    ];
+    let found = runtime.call(&program, "f", &given).unwrap();
+    assert_eq!(found, Value::Dict(expected));
+}
+
+#[test]
 fn strings() {
     assert_eq!(
         call_types("greet", &[Value::Str("wörld".into())]).unwrap(),

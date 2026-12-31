@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from concurrent.futures import Executor
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -9,7 +9,16 @@ from typing import Any
 from _typeshed import DataclassInstance
 
 type _Scalar = (
-    int | float | str | date | datetime | Decimal | timedelta | DataclassInstance | None
+    int
+    | float
+    | str
+    | bytes
+    | date
+    | datetime
+    | Decimal
+    | timedelta
+    | DataclassInstance
+    | None
 )
 type _Argument = _Scalar | list[Any] | dict[Any, Any]
 type _Value = _Scalar | Template | list[_Value] | dict[_Value, _Value]
@@ -190,3 +199,45 @@ class Runtime:
         `timeout` includes time waiting for an executor thread and time spent
         suspended. A synchronous host function already running may finish after
         the call times out or is cancelled."""
+
+def component(
+    source: str,
+    wit: str,
+    world: str | None = None,
+    *,
+    imports: Mapping[str, str] | None = None,
+    exports: Mapping[str, str] | None = None,
+    types: Mapping[str, type] | None = None,
+    resolve: Callable[[str, str], str | None] | None = None,
+) -> bytes:
+    """Compiles a program to a WebAssembly component, for anything that runs those.
+
+    It has the functions that `world` in the text `wit` exports, or the only world
+    there if that's None, with `-` in their names as `_`. They, and the classes
+    they use, need the WIT's types: a record is a dataclass with its fields, an
+    enum a str, `option<T>` a `T | None`, and a string a str, Decimal, date or
+    datetime, which is in UTC. `result<T, E>` is a dataclass with `ok: T | None` and
+    `err: E | None`, and `result<_, E>` is `E | None`.
+
+    An interface that the world exports is a class of the interface's name, with its
+    functions as static methods. `exports` can name other classes, as in
+    `{"Text": "text-tools"}`.
+
+    `types` says what the WIT's types with some names are, as in
+    `{"decimal": Decimal}`: a str, Decimal, date or datetime. In the WIT, each is a
+    string or a record with only one.
+
+    `resolve` gets the module and name of each import that isn't one of Torva's own,
+    such as `("shop.tools", "Text")`, and returns the name of the interface that
+    it is, whose functions are then its static methods, or None if there's none. An
+    ImportError it raises becomes a CompileError with that message.
+
+    The static methods of a protocol that no class is based on are functions that
+    the world imports, from its interface with the protocol's name. `imports` can
+    name others, as in `{"Database.insert": "orders.insert"}`, or with the types
+    of a call, `{"Database.insert(list[Order])": "orders.insert"}`, for a function
+    with a parameter that's a union. One that returns a `result<T, string>` in the
+    WIT returns `T`, and raises a RuntimeError with the string.
+
+    A program that doesn't fit is a CompileError, and a WIT that's wrong a
+    ValueError. A component can't print or use the time."""

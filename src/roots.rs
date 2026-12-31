@@ -553,6 +553,7 @@ fn apply(
         I::F64Const(_) => (0, Some(F64)),
         I::I32Load(_) | I::I32Load8U(_) | I::I32Eqz | I::I32WrapI64 | I::I64Eqz => (1, Some(I32)),
         I::I64Load(_)
+        | I::I64Load8U(_)
         | I::I64ExtendI32U
         | I::I64ExtendI32S
         | I::I64ReinterpretF64
