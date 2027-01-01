@@ -7,12 +7,17 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
-use wasmtime::{Caller, Error, Linker, Result};
+#[cfg(not(target_family = "wasm"))]
+use wasmtime::{Caller, Linker};
 
+#[cfg(not(target_family = "wasm"))]
 use crate::State;
-use crate::compile::{INVALID_OPERATION, OVERFLOW, ZERO_DIVISION};
+use crate::constants::{INVALID_OPERATION, OVERFLOW, ZERO_DIVISION};
+#[cfg(not(target_family = "wasm"))]
 use crate::format::{memory, new_str, read_str};
+#[cfg(not(target_family = "wasm"))]
 use crate::value::Guest;
+use crate::{Error, Result};
 
 /// The digits arithmetic keeps.
 const PRECISION: i64 = 28;
@@ -133,7 +138,7 @@ impl Wide {
         self
     }
 
-    fn compare(&self, other: &Self) -> Ordering {
+    pub(crate) fn compare(&self, other: &Self) -> Ordering {
         self.0.iter().rev().cmp(other.0.iter().rev())
     }
 
@@ -335,6 +340,17 @@ impl Decimal {
             coefficient,
             exponent,
         }
+    }
+
+    /// `coefficient * 10**exponent`, or its negative, unless it's out of range.
+    pub fn from_parts(negative: bool, coefficient: u128, exponent: i64) -> Option<Self> {
+        let number = Self::new(negative, coefficient, exponent);
+        (digits(coefficient) <= MAX_DIGITS as i64 && number.in_range()).then_some(number)
+    }
+
+    /// Whether it's negative, its coefficient and its exponent.
+    pub fn parts(&self) -> (bool, u128, i64) {
+        (self.negative, self.coefficient, self.exponent)
     }
 
     /// Whether the exponent is so far from the ends of its range that nothing
@@ -620,7 +636,7 @@ impl Decimal {
     }
 
     /// Compares by value, so 1.0 equals 1.00.
-    fn compare(&self, other: &Self) -> Ordering {
+    pub(crate) fn compare(&self, other: &Self) -> Ordering {
         let sign = |d: &Self| match (d.is_zero(), d.negative) {
             (true, _) => 0,
             (_, true) => -1,
@@ -639,12 +655,20 @@ impl Decimal {
     }
 
     /// `int(self)`, if an int can hold it.
-    fn to_int(self) -> Option<i64> {
+    pub(crate) fn to_int(self) -> Option<i64> {
         if !self.is_zero() && self.adjusted() > 19 {
             return None;
         }
         let whole = self.rescale(0, Rounding::Down).coefficient as i128;
         i64::try_from(if self.negative { -whole } else { whole }).ok()
+    }
+
+    /// Its text without an exponent, as Python's `format(self, "f")` gives.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn plain(&self) -> String {
+        let sign = if self.negative { "-" } else { "" };
+        let (whole, rest) = self.text(Some('f'), None);
+        format!("{sign}{whole}{rest}")
     }
 
     /// A number's whole digits and what follows them, without its sign, in the
@@ -767,11 +791,30 @@ pub(crate) const TO_INT: i32 = 1;
 /// A float's bits.
 pub(crate) const TO_FLOAT: i32 = 2;
 
+/// What an operation that makes a `Decimal` of two gives, or the kind of error
+/// it raises. There may be no such operation.
+pub(crate) fn operate(a: &Decimal, b: &Decimal, op: i32) -> Option<Raises<Decimal>> {
+    Some(match op {
+        ADD => a.add(b),
+        SUB => a.add(&b.negated()),
+        MUL => a.mul(b),
+        DIV => a.div(b),
+        FLOOR_DIV if b.is_zero() => a.div(b),
+        FLOOR_DIV => a.div_rem(b).map(|(quotient, _)| quotient),
+        MOD if b.is_zero() => Err(INVALID_OPERATION),
+        MOD => a.div_rem(b).map(|(_, rest)| rest),
+        NEG => a.neg(),
+        _ => a.quantize(b, rounding(op)?),
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn read(caller: &Caller<'_, State>, at: i32) -> Result<Decimal> {
     let at = caller.data().shared.units.address(at);
     Decimal::decode(memory(caller)?.data(caller).get(at..).unwrap_or_default())
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn add_to_linker(linker: &mut Linker<State>) -> Result<()> {
     linker.func_wrap(
         "torva",
@@ -784,23 +827,11 @@ pub(crate) fn add_to_linker(linker: &mut Linker<State>) -> Result<()> {
                 return new_str(&mut caller, &a.to_string());
             }
             let b = read(&caller, b)?;
-            let result = match op {
-                ADD => a.add(&b),
-                SUB => a.add(&b.negated()),
-                MUL => a.mul(&b),
-                DIV => a.div(&b),
-                FLOOR_DIV if b.is_zero() => a.div(&b),
-                FLOOR_DIV => a.div_rem(&b).map(|(quotient, _)| quotient),
-                MOD if b.is_zero() => Err(INVALID_OPERATION),
-                MOD => a.div_rem(&b).map(|(_, rest)| rest),
-                NEG => a.neg(),
-                COMPARE => return Ok(a.compare(&b) as i32),
-                _ => {
-                    let unknown = || Error::msg("the program used an unknown decimal operation");
-                    a.quantize(&b, rounding(op).ok_or_else(unknown)?)
-                }
-            };
-            match result {
+            if op == COMPARE {
+                return Ok(a.compare(&b) as i32);
+            }
+            let unknown = || Error::msg("the program used an unknown decimal operation");
+            match operate(&a, &b, op).ok_or_else(unknown)? {
                 Ok(d) => {
                     let (bytes, length) = d.encode();
                     memory.write(&mut caller, units.address(to), &bytes[..length])?;

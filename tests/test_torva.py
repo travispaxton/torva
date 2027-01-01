@@ -866,6 +866,344 @@ def test_bad_f_strings(runtime: torva.Runtime, text: str) -> None:
         runtime.load(f"def f({params}) -> str:\n    return f'{text}'\n")
 
 
+SPLITTING = """
+from dataclasses import dataclass
+
+
+@dataclass
+class Rope:
+    parts: list[str]
+
+    def join(self, by: str) -> str:
+        return by.join(self.parts)
+
+    def split(self) -> int:
+        return len(self.parts)
+
+
+def split(n: int) -> int:
+    return n + 1
+
+
+def join(n: int) -> int:
+    split = n * 2
+    return split
+
+
+def words(text: str) -> list[str]:
+    return text.split()
+
+
+def parts(text: str, by: str) -> list[str]:
+    return text.split(by)
+
+
+def changed(text: str) -> list[str]:
+    items = text.split(",")
+    items.append("more")
+    items[0] = items[0] + "!"
+    return items
+
+
+def joined(by: str, items: list[str]) -> str:
+    return by.join(items)
+
+
+def tidied(text: str) -> str:
+    return " ".join(text.split())
+
+
+def back(text: str, by: str) -> bool:
+    return by.join(text.split(by)) == text
+
+
+def caught(text: str, by: str) -> str:
+    try:
+        return "|".join(text.split(by))
+    except ValueError as e:
+        return str(e)
+
+
+def own_names(n: int) -> str:
+    rope = Rope([str(split(n)), str(join(n))])
+    return rope.join("-") + str(rope.split())
+"""
+
+SPACES = "".join(c for c in map(chr, range(0x3001)) if c.isspace())
+TEXTS = [
+    "",
+    " ",
+    "a",
+    "a b",
+    "  a \t\n b  ",
+    "a,b,,c,",
+    ",",
+    "aaaa",
+    "é,👋 ,ü",
+    "a\u200bb\0c d",
+    "x".join(SPACES),
+    f"{SPACES}a{SPACES}b{SPACES}",
+]
+
+
+@pytest.mark.parametrize("name", ["words", "tidied", "changed"])
+@pytest.mark.parametrize("text", TEXTS)
+def test_splitting_matches_python(
+    name: str, text: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    matches_python(SPLITTING, name, (text,), caplog)
+
+
+@pytest.mark.parametrize("name", ["parts", "back", "caught"])
+@pytest.mark.parametrize("by", [",", " ", "aa", "👋", "a,b,,c,"])
+@pytest.mark.parametrize("text", TEXTS)
+def test_separators_match_python(
+    name: str, text: str, by: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    matches_python(SPLITTING, name, (text, by), caplog)
+
+
+@pytest.mark.parametrize("text", TEXTS)
+def test_empty_separators_match_python(
+    runtime: torva.Runtime, text: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    matches_python(SPLITTING, "caught", (text, ""), caplog)
+    with pytest.raises(ValueError, match="^empty separator$"):
+        text.split("")
+    with pytest.raises(ValueError, match="^empty separator$"):
+        runtime.call(runtime.load(SPLITTING), "parts", text, "")
+
+
+@pytest.mark.parametrize("items", [[], [""], ["a"], ["", ""], ["é", "", "👋"]])
+@pytest.mark.parametrize("by", ["", ", ", "👋"])
+def test_joining_matches_python(
+    by: str, items: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    matches_python(SPLITTING, "joined", (by, items), caplog)
+
+
+def test_join_of_a_list_says_what_to_write(runtime: torva.Runtime) -> None:
+    source = "def f(xs: list[str]) -> str:\n    return xs.join(' ')\n"
+    with pytest.raises(torva.CompileError, match=r"write `separator\.join\(items\)`"):
+        runtime.load(source)
+
+
+def test_split_and_join_are_not_reserved(caplog: pytest.LogCaptureFixture) -> None:
+    matches_python(SPLITTING, "own_names", (3,), caplog)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "s.split(1)",
+        "s.split(',', 1)",
+        "s.split(sep=',')",
+        "s.join(xs)",
+        "s.join()",
+        "s.join(s)",
+        "s.join(ss, ss)",
+        "s.join(items=ss)",
+        "ss.split()",
+        "ss.join(s)",
+    ],
+)
+def test_bad_split_and_join(runtime: torva.Runtime, call: str) -> None:
+    source = f"def f(s: str, xs: list[int], ss: list[str]) -> None:\n    x = {call}\n"
+    with pytest.raises(torva.CompileError):
+        runtime.load(source)
+
+
+def test_joining_too_much() -> None:
+    source = """
+def f(text: str, n: int) -> int:
+    items: list[str] = []
+    for i in range(n):
+        items.append(text)
+    return len("".join(items))
+"""
+    runtime = torva.Runtime(memory=16 << 20)
+    program = runtime.load(source)
+    assert runtime.call(program, "f", "x" * 1000, 1000) == 1_000_000
+    with pytest.raises(RuntimeError, match="out of memory"):
+        runtime.call(program, "f", "x" * 1_000_000, 100_000)
+
+
+GENERIC = """
+from dataclasses import dataclass, field
+from typing import Protocol
+
+
+@dataclass
+class Item:
+    name: str
+    price: int
+    errors: list[str] = field(default_factory=list)
+
+    def add_error(self, message: str) -> None:
+        self.errors.append(message)
+
+
+@dataclass
+class Change[T]:
+    old: T
+    new: T
+
+    def swapped(self) -> Change[T]:
+        return Change[T](self.new, self.old)
+
+    def same(self) -> bool:
+        return self.old == self.new
+
+
+@dataclass
+class Tree[K, V]:
+    key: K
+    value: V | None = None
+    kids: list[Tree[K, V]] = field(default_factory=list)
+    back: Tree[V, K] | None = None
+
+
+class BeforeInsert[T](Protocol):
+    def before_insert(self, new: list[T]) -> None: ...
+
+
+class BeforeUpdate[T](Protocol):
+    \"\"\"What handles changes.\"\"\"
+
+    def before_update(self, changes: list[Change[T]]) -> None:
+        \"\"\"All at once.\"\"\"
+        ...
+
+
+class Named(Protocol):
+    def name(self) -> str: ...
+
+
+class Tidy(BeforeInsert[Item], BeforeUpdate[Item]):
+    \"\"\"Two of them.\"\"\"
+
+    def before_insert(self, new: list[Item]) -> None:
+        for item in new:
+            self.tidy(item)
+
+    def before_update(self, changes: list[Change[Item]]) -> None:
+        for change in changes:
+            if change.old.price != change.new.price:
+                self.tidy(change.new)
+
+    def tidy(self, item: Item) -> None:
+        if item.price <= 0:
+            item.add_error("the price must be above zero")
+        item.name = " ".join(item.name.split())
+
+
+@dataclass
+class Label(Named):
+    text: str
+
+    def name(self) -> str:
+        return self.text
+
+
+def triggers(n: int) -> str:
+    items = [Item("  a   b ", n), Item("c", 2)]
+    Tidy().before_insert(items)
+    changes = [Change[Item](Item(" d ", 1), Item(" e ", n))]
+    tidy = Tidy()
+    tidy.before_update(changes)
+    return repr(items) + str(changes) + Label("x").name() + repr(Label("y"))
+
+
+def kinds(n: int) -> str:
+    ints = Change[int](n, 2)
+    strs = Change[str]("a", new=str(n))
+    both = [ints, ints.swapped()]
+    return f"{ints} {strs} {both} {ints.same()} {both[0] == both[1]}"
+
+
+def trees(n: int) -> str:
+    tree = Tree[str, int]("a", n)
+    tree.kids.append(Tree[str, int]("b"))
+    tree.back = Tree[int, str](n, "c")
+    return repr(tree)
+"""
+
+
+@pytest.mark.parametrize("name", ["triggers", "kinds", "trees"])
+@pytest.mark.parametrize("n", [0, 1, 2])
+def test_generics_match_python(
+    name: str, n: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    matches_python(GENERIC, name, (n,), caplog)
+
+
+def test_generics_survive_wasm(runtime: torva.Runtime) -> None:
+    program = runtime.load(GENERIC)
+    for again in (
+        runtime.load_wasm(program.to_wasm()),
+        runtime.load_wat(program.to_wat()),
+    ):
+        for name in ("triggers", "kinds", "trees"):
+            expected = runtime.call(program, name, 1)
+            assert runtime.call(again, name, 1) == expected
+
+
+def test_analysis_of_generics() -> None:
+    analysis = torva.analyze(GENERIC)
+    classes = {c.name: c for c in analysis.classes}
+    assert classes["Change[Item]"].fields == {"old": "Item", "new": "Item"}
+    assert classes["Tidy"].methods["before_update"] == (
+        "(changes: list[Change[Item]]) -> None"
+    )
+    assert "Change" not in classes and "BeforeInsert[Item]" not in classes
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "error"),
+    [
+        ("Change[Item](Item", "Change(Item", "write `Change\\[...\\]`"),
+        ("changes: list[Change[T]]", "changes: list[Change]", "needs its type arg"),
+        ("Change[int](n, 2)", "Change[int, int](n, 2)", "takes 1 type argument, not 2"),
+        ("Tree[str, int]('a'", "Tree[str]('a'", "takes 2 type arguments, not 1"),
+        ("Change[int](n, 2)", "Change[list[int]]([n], [2])", "that's one name"),
+        ("Change[int](n, 2)", "Change[Change[int]](n, 2)", "that's one name"),
+        ("Change[int](n, 2)", "Change[Other](n, 2)", "unsupported type `Other`"),
+        ("Change[int](n, 2)", "Change[int](n, 'a')", "got|should|str"),
+        ("class Change[T]:", "class Change[T: int]:", "can only be a name"),
+        ("class Change[T]:", "class Change[*T]:", "can only be a name"),
+        ("return self.old == self.new", "return T == self.new", "`T` is only a type"),
+        ("def swapped(", "@staticmethod\n    def swapped(", "can't have a static"),
+        ("def triggers(", "def Change(", "`Change` is defined twice"),
+        ("def triggers(", "def Named(", "`Named` is defined twice"),
+        ("import Protocol", "import Any", "can't import `Any`"),
+        ("from typing import Protocol", "", "needs `from typing import Protocol`"),
+        ("(BeforeInsert[Item], ", "(BeforeInsert[int], ", "should be `before_insert"),
+        ("def before_insert(self, new: list[Item])", "def insert(self)", "it has no"),
+        ("(self, new: list[Item])", "(self, items: list[Item])", "should be"),
+        ("list[Change[Item]]) -> None", "list[Item]) -> None", "should be"),
+        ("BeforeUpdate[Item])", "Nothing)", "`Nothing` can't be a base"),
+        ("BeforeUpdate[Item])", "Item)", "`Item` can't be a base"),
+        (
+            "def name(self) -> str: ...",
+            "def name(self) -> str: return ''",
+            "only `...`",
+        ),
+        ("def name(self) -> str: ...", "text: str", "holds only methods"),
+        ("class Named(Protocol)", "class Named(Protocol, Item)", "only base is"),
+        ("class Named(Protocol)", "@dataclass\nclass Named(Protocol)", "no decorator"),
+        ("item: Item) -> None", "item: Named) -> None", "unsupported type `Named`"),
+        ("    def tidy(", "    n: int\n\n    def tidy(", "with fields needs `@data"),
+        ("tidy = Tidy()", "tidy = Tidy()\n    print(tidy)", "to have a `repr`"),
+        ("tidy = Tidy()", "tidy = Tidy()\n    same = [tidy] == [tidy]", "to compare"),
+    ],
+)
+def test_bad_generics(runtime: torva.Runtime, old: str, new: str, error: str) -> None:
+    source = GENERIC.replace('"a", n)', "'a', n)").replace('"b"))', "'b'))")
+    assert old in source
+    with pytest.raises(torva.CompileError, match=error):
+        runtime.load(source.replace(old, new, 1))
+
+
 CLASSES = '''
 """A program with its own classes."""
 
@@ -1113,8 +1451,8 @@ def test_bad_declarations(runtime: torva.Runtime, source: str) -> None:
             "append.*no result",
         ),
         (
-            "def f(s: str) -> None:\n    x = s.split(',')\n",
-            "str has no method `split`",
+            "def f(s: str) -> None:\n    x = s.title()\n",
+            "str has no method `title`",
         ),
     ],
 )
@@ -2582,6 +2920,426 @@ def fail() -> None:
             runtime.load(f"{imports}def f() -> None:\n    {body}\n")
     with pytest.raises(torva.CompileError, match="from decimal import"):
         runtime.load("def f() -> None:\n    raise InvalidOperation('x')\n")
+
+
+BYTES = r"""
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Blob:
+    data: bytes = b"\x00'"
+    more: bytes | None = None
+    parts: list[bytes] = field(default_factory=list)
+
+
+def both(a: bytes, b: bytes) -> list[str]:
+    seen: dict[bytes, int] = {a: 1, b"key": 2}
+    seen[b] = 3
+    grown = a
+    before = grown
+    for i in range(3):
+        grown += b
+        grown = grown + b"\xff" b"\t"
+    out = [repr(a), str(b), f"{a}|{b!r}|{grown}", repr(before), repr(seen)]
+    out.append(f"{len(a)} {a == b} {a != b} {a + b == b + a} {b in seen}")
+    out.append(repr([a, b]) + repr(Blob()) + repr(Blob(a, b, [b, a])))
+    out.append(repr(b.join([a, b"", a])) + a.hex() + repr(bytes.fromhex(b.hex())))
+    out.append(repr(Blob(a) == Blob(b)) + repr([a] == [b]))
+    return out
+
+
+def ints(data: bytes) -> list[int]:
+    out: list[int] = []
+    for byte in data:
+        if byte == 7:
+            continue
+        if byte == 9:
+            break
+        out.append(byte)
+    return out
+
+
+def at(data: bytes, i: int) -> int:
+    return data[i]
+
+
+def made(xs: list[int]) -> bytes:
+    return bytes(xs)
+
+
+def small() -> list[bytes]:
+    return [bytes([]), bytes([1, 255]), bytes(b"a"), b"", bytes(bytes([2]))]
+
+
+def decoded(data: bytes) -> str:
+    return data.decode()
+
+
+def why(data: bytes) -> str:
+    try:
+        return data.decode("utf-8")
+    except ValueError as e:
+        return str(e)
+
+
+def encoded(text: str) -> bytes:
+    kept = text.encode()
+    more = text.encode("UTF-8")
+    more += b"!"
+    text += "?"
+    return kept + more + text.encode()
+
+
+def unhexed(text: str) -> str:
+    try:
+        return repr(bytes.fromhex(text))
+    except ValueError as e:
+        return str(e)
+
+
+def first(data: bytes | None = b"none") -> int | None:
+    if data is None or data == b"":
+        return None
+    return data[0]
+
+
+def missing(data: bytes) -> int:
+    return {b"a": 1}[data]
+
+
+def swapped(d: dict[bytes, bytes]) -> dict[bytes, bytes]:
+    out: dict[bytes, bytes] = {}
+    for key in d:
+        out[d[key]] = key
+    return out
+"""
+
+
+def some_bytes(rng: random.Random) -> bytes:
+    pieces = [b"a", b"'", b'"', b"\\", b"\n", b"\x00", b"\x7f", b"\xff", "é👋".encode()]
+    if rng.random() < 0.5:
+        return b"".join(rng.choices(pieces, k=rng.randint(0, 6)))
+    return rng.randbytes(rng.randint(0, 5))
+
+
+@pytest.mark.parametrize("memory", [1 << 28, 5 << 30])
+def test_bytes_match_python(memory: int) -> None:
+    runtime = torva.Runtime(memory=memory)
+    program = runtime.load(BYTES)
+    python: dict[str, Any] = {}
+    exec(BYTES, python)  # noqa: S102
+    rng = random.Random(1)
+
+    def check(name: str, *args: Any) -> None:
+        try:
+            expected = python[name](*args)
+        except (LookupError, ValueError) as e:
+            kind = ValueError if isinstance(e, ValueError) else type(e)
+            with pytest.raises(kind) as caught:
+                runtime.call(program, name, *args)
+            assert str(caught.value) == str(e), (name, args)
+            return
+        found = runtime.call(program, name, *args)
+        assert (type(found), found) == (type(expected), expected), (name, args)
+
+    for _ in range(400):
+        a, b = some_bytes(rng), some_bytes(rng)
+        check("both", a, b)
+        check("ints", a + bytes([rng.choice([7, 9, 10])]) + b)
+        check("at", a, rng.randint(-6, 6))
+        check("made", [rng.choice([0, 1, 255, *a]) for _ in range(4)])
+        check("first", a)
+        check("missing", rng.choice([a, b"a"]))
+        check("swapped", {a: b, b: a, b"": b"x"})
+        text = "é👋€\x7fa".encode()
+        start = rng.randrange(len(text))
+        broken = text[start : start + rng.randint(1, 9)] + rng.choice([b"", a])
+        for name in ("decoded", "why"):
+            check(name, broken)
+            check(name, a)
+        check(
+            "unhexed", "".join(rng.choices("0aF \t\n\x0b\x1fgé", k=rng.randint(0, 5)))
+        )
+        check("unhexed", a.hex(" ") if a else "")
+    for lead in range(256):
+        for rest in (
+            b"",
+            b"a",
+            b"\x80",
+            b"\x9f\x80",
+            b"\xa0",
+            b"\x90\x80",
+            b"\xbf\xbf\xbf",
+        ):
+            check("why", b"x" + bytes([lead]) + rest)
+    for xs in ([256], [-1], [1, 2**62], []):
+        check("made", xs)
+    for text in ("", "é", "👋 a"):
+        check("encoded", text)
+    check("small")
+    check("first")
+    check("first", None)
+    check("at", b"abc", 2**62)
+    check("at", b"abc", -(2**63))
+
+
+def test_bytes_and_the_host(caplog: pytest.LogCaptureFixture) -> None:
+    @dataclass
+    class Item:
+        data: bytes
+        other: bytes | None = b"\xff"
+
+    def reverse(data: bytes, items: list[Item]) -> bytes:
+        return bytes(reversed(data)) + b"".join(i.data for i in items)
+
+    source = """
+from dataclasses import dataclass
+
+
+def f(items: list[Item]) -> Item:
+    for item in items:
+        item.data += b"!"
+    print(items[0].data, b"it's")
+    return Item(reverse(b"ab\\x00", items))
+"""
+    runtime = torva.Runtime()
+    program = runtime.load(source, Item, reverse)
+    items = [Item(b"\x01"), Item(b"")]
+    with caplog.at_level(logging.INFO):
+        found = runtime.call(program, "f", items)
+    assert found == Item(b"\x00ba\x01!!", b"\xff")
+    assert items[1].data in (b"", b"!")
+    again = runtime.load_wasm(program.to_wasm(), Item, reverse)
+    assert runtime.call(again, "f", [Item(b"\x02")]) == Item(b"\x00ba\x02!")
+    wrongs: list[Any] = ["ab", bytearray(b"a"), [1]]
+    for wrong in wrongs:
+        with pytest.raises(TypeError):
+            runtime.call(runtime.load(BYTES), "decoded", wrong)
+
+
+def test_bytes_that_are_dropped_are_collected() -> None:
+    source = """
+def f(n: int) -> int:
+    data = b"0123456789" + b""
+    for i in range(10):
+        data = data + data
+    total = 0
+    for i in range(n):
+        copy = bytes.fromhex(data.hex())
+        total += len(copy) + len(copy.decode().encode()) + copy[-1]
+    return total
+"""
+    runtime = torva.Runtime(memory=8 << 20)
+    n = 400
+    assert runtime.call(runtime.load(source), "f", n) == n * (2 * 10240 + ord("9"))
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("d[0] = 1", "bytes can't be changed"),
+        ("d[0] += 1", "bytes can't be changed"),
+        ("x = d + s", "expected numbers, got bytes and str"),
+        ("x = d == s", "expected numbers, got bytes and str"),
+        ("x = d < d", "bytes compare only with `==` and `!=`"),
+        ("x = d is d", "bytes compare only with"),
+        ("x = bytes(s)", r"with `\.encode\(\)`"),
+        ("x = bytes(5)", "can't make bytes from int"),
+        ("x = bytes()", "`bytes` takes one argument"),
+        ("x = bytes(['a'])", "expected int, got str"),
+        ("x = d.decode('latin-1')", "`decode` only takes"),
+        ("x = s.encode(encoding='utf-8')", "`encode` only takes"),
+        ("x = d.hex(':')", "`hex` takes no arguments"),
+        ("x = bytes.fromhex(d)", "expected str, got bytes"),
+        ("x = bytes.fromhex()", "`fromhex` takes one argument"),
+        ("x = d.join([s])", "expected bytes, got str"),
+        ("x = d.split()", "bytes has no method `split`"),
+        ("x = f'{d:5}'", "bytes takes no format spec"),
+        ("x = d['a']", "expected int, got str"),
+        ("x: bytes = 'a'", "expected bytes, got str"),
+        ("x: str = b'a'", "expected str, got bytes"),
+    ],
+)
+def test_bad_bytes(runtime: torva.Runtime, body: str, message: str) -> None:
+    with pytest.raises(torva.CompileError, match=message):
+        runtime.load(f"def f(d: bytes, s: str) -> None:\n    {body}\n")
+
+
+SLICES = """
+from dataclasses import dataclass
+
+
+@dataclass
+class Point:
+    x: int
+
+
+def text(s: str, a: int | None, b: int | None, c: int | None) -> list[str]:
+    out = [s[a:b:c], s[a:b], s[a:], s[:b], s[::c], s[a::c], s[:b:c], s[:], s[::]]
+    if a is not None and b is not None and c is not None:
+        for part in [s[a:b:c], s[a:b], s[a:], s[:b], s[::c]]:
+            out.append(part)
+    for part in [s[1:], s[:-1], s[::-1], s[-3:], s[::2], s[None:2], s[2:None:None]]:
+        out.append(part)
+    return out
+
+
+def data(s: bytes, a: int | None, b: int | None, c: int | None) -> list[bytes]:
+    out = [s[a:b:c], s[a:b], s[a:], s[:b], s[::c], s[a::c], s[:b:c], s[:], s[::]]
+    for part in [s[1:], s[:-1], s[::-1], s[-3:], s[::2], s[None:2], s[2:None:None]]:
+        out.append(part)
+    return out
+
+
+def ints(s: list[int], a: int | None, b: int | None, c: int | None) -> list[list[int]]:
+    out = [s[a:b:c], s[a:b], s[a:], s[:b], s[::c], s[a::c], s[:b:c], s[:], s[::]]
+    out[0].append(1)
+    out[7].append(2)
+    out.append(s)
+    return out
+
+
+def bools(s: list[bool], a: int | None, b: int | None, c: int | None) -> list[bool]:
+    return s[a:b:c]
+
+
+def texts(s: list[str], a: int | None, b: int | None, c: int | None) -> list[str]:
+    return s[a:b:c]
+
+
+def starts(a: str, b: str) -> list[bool]:
+    return [a.startswith(b), b.startswith(a), a.startswith(a), a.startswith("")]
+
+
+def starts_bytes(a: bytes, b: bytes) -> list[bool]:
+    return [a.startswith(b), b.startswith(a), a.startswith(a), a.startswith(b"")]
+
+
+def say(log: list[int], n: int) -> int:
+    log.append(n)
+    return n
+
+
+def order(n: int) -> str:
+    log: list[int] = [9]
+    found = log[say(log, 0) : say(log, 3) : say(log, 1)]
+    try:
+        found = log[say(log, 5) :: say(log, 0)]
+    except ValueError as e:
+        print(e)
+    return repr([log, found])
+
+
+def shared(n: int) -> str:
+    points = [Point(1), Point(2), Point(3)]
+    some = points[1:]
+    some[0].x = 9
+    some.append(Point(4))
+    s = "ab"
+    s += "c"
+    kept = s[:]
+    s += "d"
+    d = {"k": [1, 2, 3]}
+    total = 0
+    for i in d["k"][1:]:
+        total += i
+    for byte in b"abc"[1:]:
+        total += byte
+    nested = s[len(s[1:]) :][0:1] + "abcdef"[1:5][::-1][1:3]
+    return repr([points, some]) + kept + s + str(total) + nested
+"""
+
+
+@pytest.mark.parametrize("memory", [1 << 28, 5 << 30])
+def test_slices_match_python(memory: int, caplog: pytest.LogCaptureFixture) -> None:
+    runtime = torva.Runtime(memory=memory, logger=logging.getLogger("guest"))
+    program = runtime.load(SLICES)
+    python: dict[str, Any] = {}
+    exec(SLICES, python)  # noqa: S102
+    rng = random.Random(2)
+    ends = [2**63 - 1, -(2**63), 2**62, -(2**62), 0]
+
+    def check(name: str, *args: Any) -> None:
+        try:
+            expected = python[name](*copy.deepcopy(args))
+        except ValueError as e:
+            with pytest.raises(ValueError, match="slice step cannot be zero") as caught:
+                runtime.call(program, name, *args)
+            assert str(caught.value) == str(e)
+            return
+        found = runtime.call(program, name, *copy.deepcopy(args))
+        assert found == expected, (name, args)
+
+    def bound() -> int | None:
+        if rng.random() < 0.2:
+            return None
+        return rng.choice(ends) if rng.random() < 0.1 else rng.randint(-9, 9)
+
+    for _ in range(600):
+        text = "".join(rng.choices("ab\0é€👋", k=rng.randint(0, 7)))
+        plain = "".join(rng.choices("abc", k=rng.randint(0, 7)))
+        bounds = bound(), bound(), bound()
+        check("text", text, *bounds)
+        check("text", plain, *bounds)
+        check("data", text.encode(), *bounds)
+        check("ints", list(range(rng.randint(0, 7))), *bounds)
+        check("bools", rng.choices([True, False], k=rng.randint(0, 9)), *bounds)
+        check("texts", list(text), *bounds)
+        other = text[: rng.randint(0, 7)] + rng.choice(["", "", "a", "é"])
+        check("starts", text, other)
+        check("starts_bytes", text.encode(), other.encode())
+    check("starts_bytes", "é".encode(), b"\xc3")
+    assert runtime.call(program, "shared", 0) == python["shared"](0)
+    with caplog.at_level(logging.INFO):
+        assert runtime.call(program, "order", 0) == python["order"](0)
+    assert caplog.messages == ["slice step cannot be zero"]
+
+
+def test_slices_that_are_dropped_are_collected() -> None:
+    source = """
+def f(n: int) -> int:
+    text = "é" + "0123456789"
+    for i in range(10):
+        text = text + text
+    data = text.encode()
+    items = text.split("9")
+    total = 0
+    for i in range(n):
+        total += len(text[1:]) + len(text[::-1]) + len(data[1:]) + len(items[1:])
+        if items[-2:][0] != text[-11:][:-1]:
+            return -1
+    return total
+"""
+    runtime = torva.Runtime(memory=8 << 20)
+    size = 11 * 1024
+    each = (size - 1) + size + (size + 1024 - 1) + 1024
+    assert runtime.call(runtime.load(source), "f", 1000) == 1000 * each
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("xs[1:2] = [1]", "a slice of a list can't be changed"),
+        ("xs[:] += [1]", "a slice of a list can't be changed"),
+        ("b[1:2] = b'a'", "bytes can't be changed"),
+        ("s[1:2] = 'a'", "str can't be indexed"),
+        ("x = d[1:2]", r"dict\[str, int\] has no slices"),
+        ("x = xs['a':]", "a slice takes ints, not str"),
+        ("x = xs[:1.5]", "a slice takes ints, not float"),
+        ("x = xs[1:2, 3]", "unsupported expression"),
+        ("x = s[0]", "str can't be indexed"),
+        ("x = s.startswith(b)", "expected str, got bytes"),
+        ("x = b.startswith(s)", "expected bytes, got str"),
+        ("x = s.startswith()", "`startswith` takes one argument, a str"),
+        ("x = b.startswith(b, 1)", "`startswith` takes one argument, a bytes"),
+        ("x = xs.startswith(s)", r"list\[int\] has no method `startswith`"),
+    ],
+)
+def test_bad_slices(runtime: torva.Runtime, body: str, message: str) -> None:
+    signature = "s: str, b: bytes, xs: list[int], d: dict[str, int]"
+    with pytest.raises(torva.CompileError, match=message):
+        runtime.load(f"def f({signature}) -> None:\n    {body}\n")
 
 
 def test_dates_match_python(runtime: torva.Runtime) -> None:
@@ -4842,6 +5600,12 @@ def twice(depth: int) -> int:
         return len("leaf " + str(depth))
     return twice(depth - 1) + twice(depth - 1)
 
+def split(n: int) -> int:
+    total = 0
+    for i in range(n):
+        total += len(",".join((str(i) + " a b").split()))
+    return total
+
 def between(n: int) -> int:
     kept: list[str] = []
     for i in range(n):
@@ -4861,6 +5625,7 @@ def between(n: int) -> int:
         ("decimals", 50_000, "5000.0"),
         ("recursive", 3000, 3000),
         ("twice", 16, 6 << 16),
+        ("split", 100_000, 888_890),
         ("between", 18_000, 18_000),
     ],
 )
