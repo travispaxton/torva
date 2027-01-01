@@ -156,9 +156,9 @@ impl<'a> Guest<&'a mut Store<State>> {
         ) else {
             return Err(Error::msg("an exception with an unknown payload"));
         };
-        let kind = crate::compile::EXCEPTIONS
-            .get(kind as u32 as usize)
-            .unwrap_or(&"Exception");
+        let shared = self.store.data().shared.clone();
+        let kind = shared.exceptions.name(kind as u32 as usize);
+        let kind = kind.ok_or_else(|| Error::msg("an exception of an unknown kind"))?;
         if let Some(raised) = self.store.data_mut().raised.take(kind, at) {
             return Ok(raised);
         }

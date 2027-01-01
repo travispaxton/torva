@@ -1,0 +1,13 @@
+[package]
+name = "torva-base"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Text and time as Python has them, for Torva and for Rust projects that don't need its compiler"
+license = "MIT"
+repository = "https://github.com/travispaxton/torva"
+publish = false
+
+[dependencies]
+unicode-normalization = "0.1.26"
+zmij = "1"

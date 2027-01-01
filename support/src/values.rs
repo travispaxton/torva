@@ -2,12 +2,11 @@
 //! program's, as `src/compile.rs` lays them out. A value here is the bits that
 //! the program holds it as.
 
-use crate::constants::{
-    DATE_MAX, DATE_MIN, DATETIME_MAX, DATETIME_MIN, LEAF, OVERFLOW, RUNTIME, VALUE,
-};
+use crate::constants::{LEAF, OVERFLOW, RUNTIME, VALUE};
 use crate::heap::{self, new_bytes, new_str, read_held, read_str, read_u32};
 use crate::helpers::{new_decimal, read_decimal};
 use crate::shape::{Function, Import, Params, Shape, Shapes, cases, offsets, tag_size};
+use crate::time::{DATE_MAX, DATE_MIN, DATETIME_MAX, DATETIME_MIN};
 use crate::{fail, hold, program, text, time};
 
 /// How deeply a value may nest, and the longest its `repr` can be, as in the

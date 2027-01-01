@@ -88,7 +88,8 @@ class Analysis:
     expressions: list[Expression]
     """In the order they start, a longer one before those within it."""
     classes: list[Class]
-    """Those given to `analyze`, with those they use, then the program's."""
+    """Those given to `analyze`, with those they use, then the program's, and then
+    what `analyze_component` finds that it imports."""
 
 def analyze(source: str, *types: type | Callable[..., object]) -> Analysis:
     """Finds the types in a program, for an editor to show. `types` are as for
@@ -149,13 +150,18 @@ class Runtime:
         fields and methods. They need no `@dataclass` if it has
         `typing.dataclass_transform`.
 
+        Each exception in `types` is one the program can raise, catch and base
+        its own on. It has to be one that can be made with only a message. If the
+        program doesn't catch one of its own, the call raises an exception with that
+        name, based on what the program's is.
+
         Each function in `types` is one the program can call by name. Its
         parameters and result need annotations, and a parameter's can be a
         union, such as `list[User] | list[Order]`. It runs outside the sandbox.
         A synchronous function already running can finish after the deadline.
         It can be `async def` if the program is run with `call_async`, and the
         program calls it without `await`. The program can catch supported
-        errors such as ValueError. Any uncaught error reaches the caller as it is.
+        errors such as ValueError, and exceptions in `types`. Any uncaught error reaches the caller as it is.
 
         Raises TypeError unless the program defines each protocol's public
         methods with exactly their annotated types, omitting `self` or `cls`
@@ -241,3 +247,21 @@ def component(
 
     A program that doesn't fit is a CompileError, and a WIT that's wrong a
     ValueError. A component can't print or use the time."""
+
+def analyze_component(
+    source: str,
+    wit: str,
+    world: str | None = None,
+    *,
+    imports: Mapping[str, str] | None = None,
+    exports: Mapping[str, str] | None = None,
+    types: Mapping[str, type] | None = None,
+    resolve: Callable[[str, str], str | None] | None = None,
+) -> Analysis:
+    """Finds the types in a program for a component, as `analyze` does in others. It
+    takes what `component` does, and the classes include what the program imports, with
+    its functions as static methods.
+
+    The program can be incomplete or wrong, and whether it fits the WIT isn't checked,
+    so `imports` and `exports` make no difference: `component` says what's wrong. Only a
+    WIT that's wrong is a ValueError."""

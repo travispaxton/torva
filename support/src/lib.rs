@@ -14,9 +14,10 @@ mod format;
 mod heap;
 mod helpers;
 mod shape;
-#[path = "../../src/text.rs"]
+#[path = "../../base/src/text.rs"]
+#[allow(dead_code)]
 mod text;
-#[path = "../../src/time.rs"]
+#[path = "../../base/src/time.rs"]
 #[allow(dead_code)]
 mod time;
 mod values;

@@ -1806,7 +1806,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "torva"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-io",
  "cpu-time",
@@ -1817,7 +1817,7 @@ dependencies = [
  "ruff_text_size",
  "siphasher",
  "tokio",
- "unicode-normalization",
+ "torva-base",
  "wasm-encoder 0.264.0",
  "wasmparser 0.264.0",
  "wasmprinter",
@@ -1826,6 +1826,13 @@ dependencies = [
  "wat",
  "wit-component 0.264.0",
  "wit-parser 0.264.0",
+]
+
+[[package]]
+name = "torva-base"
+version = "0.0.0"
+dependencies = [
+ "unicode-normalization",
  "zmij",
 ]
 

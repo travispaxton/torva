@@ -13,14 +13,6 @@ pub(crate) const HEX: i32 = 1;
 pub(crate) const FROM_HEX: i32 = 2;
 pub(crate) const FROM_INTS: i32 = 3;
 
-/// Python's `datetime.min` and `datetime.max`, as `Type::DateTime`.
-pub(crate) const DATETIME_MIN: i64 = -62_135_596_800_000_000;
-pub(crate) const DATETIME_MAX: i64 = 253_402_300_799_999_999;
-
-/// Python's `date.min` and `date.max`, as `Type::Date`.
-pub(crate) const DATE_MIN: i64 = -719_162;
-pub(crate) const DATE_MAX: i64 = 2_932_896;
-
 /// Where the lists of freed blocks start in a program's memory.
 pub(crate) const BLOCKS: i32 = 64;
 /// The least that the host has the free blocks from, which joins those that are

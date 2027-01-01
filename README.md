@@ -52,6 +52,10 @@ add it from git:
 torva = { git = "https://github.com/travispaxton/torva" }
 ```
 
+`torva-base`, in the same repository, is only Python's text for values and its
+calendar, such as `torva_base::text::float_repr` and `torva_base::time::date_str`.
+It's for projects that don't need the compiler.
+
 ## Calling programs
 
 Each top-level `def` is a function the host can call. Arguments and results
@@ -153,6 +157,44 @@ host function runs, the call reports a timeout as soon as that function ends.
 If a host function raises an
 error programs know, such as `ValueError`, the program can catch it; anything
 else, or a `RuntimeError`, ends the call. Uncaught, either reaches the host as the same exception.
+
+Programs also know the exceptions given to `load` (Rust: `Host::exception`), which they can
+raise, catch and base their own on:
+
+```python
+class NotFound(LookupError):
+    pass
+
+
+def find(id: int) -> str:
+    raise NotFound(f"there is no {id}")
+
+
+program = runtime.load(
+    """
+class NoUser(NotFound):
+    pass
+
+
+def name(id: int) -> str:
+    if id < 0:
+        raise NoUser("ids are above 0")
+    try:
+        return find(id)
+    except NotFound as e:
+        return str(e)
+""",
+    NotFound,
+    find,
+)
+```
+
+An exception's class has to be one that can be made with only a message, and can't be based on
+two that the program knows, unless one of those is based on the other. A program that isn't given the class of one that's
+raised sees it as the first in its `__mro__` that it knows. One that the program
+defines and doesn't catch reaches the host as a class of that name, based on what the program's
+is: here `except NotFound` catches a `NoUser`. In Rust, `Exception::kind` is its name, and
+`Program::exceptions` says what it's based on.
 
 ### Async calls
 
@@ -584,6 +626,10 @@ only one. A `string` of any other name is a `str`.
 `resolve` returns `None` for what isn't there. It can raise an `ImportError` to
 give the `CompileError` its message (Rust: `Component::resolve`, and an `Err`).
 
+For editors, `torva.analyze_component` takes what `component` does and gives the types
+in the program, as `torva.analyze` does, with what it imports among the classes (Rust:
+`torva::analyze_component`).
+
 A component exports an interface as a class with its functions as static methods.
 Here `exports` says which class, which is otherwise the one with the interface's
 name:
@@ -613,7 +659,7 @@ A runtime links the two, or either with a component in another language.
 - The host that runs a component limits its time and memory.
 
 `src/support.wasm` is the part of Torva that components include, built by
-`support/build.sh` from `support` and some of `src`. Run that after changing them.
+`support/build.sh` from `support` and some of `base` and `src`. Run that after changing them.
 
 ## The language
 
@@ -635,7 +681,7 @@ Python syntax, with every parameter and return annotated:
   in `next: Node | None`. A method can be a `@staticmethod`, called as
   `Node.make()`. Other decorators on methods, and special methods such as
   `__init__`, aren't supported, nor is inheritance except from
-  [a class of the host's](#classes-based-on-the-hosts) and from protocols. If the host passes a dataclass of the
+  [a class of the host's](#classes-based-on-the-hosts), from protocols and from exceptions. If the host passes a dataclass of the
   same name to `load`, their fields must match, and the two are one class; the
   host can't receive one it didn't pass.
   Programs can read and change a `field(init=False)` of the host's, and that
@@ -715,7 +761,9 @@ Anything else is a `CompileError`. Errors are `ZeroDivisionError`,
 `InvalidOperation` (imported from `decimal`), `UnboundLocalError` (reading a
 variable before it's assigned), `RuntimeError` (adding keys to a dict while
 looping over it) and `Exception`; `except` also takes
-`ArithmeticError`, `LookupError` and `NameError`. One the program
+`ArithmeticError`, `LookupError` and `NameError`. A program can define its own, as in
+`class CreditError(Exception): pass`, based on any of those or on one defined before it. They
+have a message, and no fields or methods. One the program
 doesn't catch reaches the host as the same Python exception (Rust:
 `torva::Exception`). The timeout and the memory limit can't be caught.
 
