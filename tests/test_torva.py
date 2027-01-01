@@ -2354,6 +2354,29 @@ def f(accounts: list[Account]) -> None:
     assert "broken" not in types
 
 
+@pytest.mark.parametrize("bases", ["Shown, Saved", "Saved", "Shown, Sav", "Shown, 1"])
+def test_analyze_a_class_without_all_of_its_base(bases: str) -> None:
+    source = f"""
+from typing import Protocol
+
+class Shown(Protocol):
+    def show(self, n: int) -> str: ...
+
+class Saved(Protocol):
+    def save(self) -> None: ...
+
+class Own({bases}):
+    def show(self, n: int) -> str:
+        return str(n)
+
+    def other(self) -> None:
+        shown = self.show(1)
+"""
+    types = found(source)
+    assert types["shown"] == "str"
+    assert types["self.show"] == "(n: int) -> str"
+
+
 def test_analyze_rejects_what_the_host_gives() -> None:
     def wrong(x: int = "a") -> None:  # type: ignore[assignment]
         pass
@@ -6485,3 +6508,378 @@ def test_surrogates_are_refused(runtime: torva.Runtime) -> None:
         assert runtime.call(program, "f") == ast.literal_eval(
             literal.replace("rf", "r")
         )
+
+
+class NotThere(LookupError):
+    """What a host looks for and doesn't find."""
+
+
+class NoUser(NotThere):
+    pass
+
+
+class Rejected(ValueError):
+    pass
+
+
+class NoKey(KeyError):
+    pass
+
+
+class Stopped(RuntimeError):
+    pass
+
+
+OWN_ERRORS = '''
+class CreditError(Exception):
+    """Over the limit."""
+
+
+class LimitError(CreditError):
+    pass
+
+
+class AmountError(ValueError): ...
+
+
+class NoCode(KeyError):
+    pass
+
+
+def fail(n: int) -> int:
+    if n == 0:
+        raise CreditError("over")
+    if n == 1:
+        raise LimitError(f"limit {n}")
+    if n == 2:
+        raise AmountError
+    if n == 3:
+        raise NoCode("it's")
+    if n == 4:
+        raise Exception("plain")
+    if n == 5:
+        raise KeyError("k")
+    return n
+
+
+def caught(n: int) -> str:
+    try:
+        return str(fail(n))
+    except LimitError as e:
+        return f"limit: {e}"
+    except (CreditError, NoCode) as e:
+        return f"credit: {e}"
+    except ValueError as e:
+        return f"value: {e}"
+    except LookupError as e:
+        return f"lookup: {e}"
+    except Exception as e:
+        return f"other: {e}"
+
+
+def again(n: int) -> int:
+    try:
+        return fail(n)
+    except CreditError as e:
+        print(str(e))
+        raise e
+    except KeyError:
+        raise
+    finally:
+        print("done")
+'''
+
+
+def test_own_exceptions(runtime: torva.Runtime) -> None:
+    program = runtime.load(OWN_ERRORS)
+    python: dict[str, Any] = {}
+    exec(OWN_ERRORS, python)  # noqa: S102
+    for loaded in (
+        program,
+        runtime.load_wasm(program.to_wasm()),
+        runtime.load_wat(program.to_wat()),
+    ):
+        for n in range(7):
+            expected = python["caught"](n)
+            assert runtime.call(loaded, "caught", n) == expected
+            for name in ("fail", "again"):
+                try:
+                    result = python[name](n)
+                except Exception as e:  # noqa: BLE001
+                    bases = [t.__name__ for t in type(e).__mro__]
+                    with pytest.raises(Exception) as found:
+                        runtime.call(loaded, name, n)
+                    error = found.value
+                    assert [t.__name__ for t in type(error).__mro__] == bases
+                    assert str(error) == str(e)
+                else:
+                    assert runtime.call(loaded, name, n) == result
+    # Its class is the same each time.
+    errors = []
+    for n in (0, 1):
+        with pytest.raises(Exception, match="over|limit") as found:
+            runtime.call(program, "fail", n)
+        errors.append(found.type)
+    assert issubclass(errors[1], errors[0])
+
+
+def test_many_exceptions(runtime: torva.Runtime) -> None:
+    """There's no limit, such as the bits that a number has."""
+    random.seed(5)
+    names = ["ValueError", "LookupError", "Exception"]
+    source = ""
+    for i in range(100):
+        source += f"class E{i}({random.choice(names)}): pass\n\n\n"
+        names.append(f"E{i}")
+    source += "def fail(n: int) -> int:\n"
+    source += "".join(f"    if n == {i}:\n        raise E{i}\n" for i in range(100))
+    source += (
+        "    raise IndexError\n\n\ndef caught(n: int) -> list[str]:\n    out = ['']\n"
+    )
+    for name in [*names, "IndexError", "ArithmeticError", "RuntimeError"]:
+        source += f"    try:\n        fail(n)\n    except {name}:\n"
+        source += f"        out.append('{name}')\n    except Exception:\n        pass\n"
+    source += "    return out\n"
+    program, python = runtime.load(source), {}
+    exec(source, python)  # noqa: S102
+    for n in range(101):
+        assert runtime.call(program, "caught", n) == python["caught"](n)
+
+
+HOST_ERRORS = """
+class NoGroup(NotThere):
+    pass
+
+
+def find(what: str) -> str:
+    try:
+        return look(what)
+    except NoUser as e:
+        return f"no user: {e}"
+    except NotThere as e:
+        return f"missing: {e}"
+    except Rejected as e:
+        return f"rejected: {e}"
+    except Stopped as e:
+        return f"stopped: {e}"
+    except NoKey as e:
+        return f"no key: {e}"
+    except ValueError as e:
+        return f"value: {e}"
+
+
+def lookup(what: str) -> str:
+    try:
+        return look(what)
+    except LookupError as e:
+        return f"lookup: {e}"
+
+
+def fail(what: str) -> str:
+    if what == "user":
+        raise NoUser("Ada")
+    if what == "group":
+        raise NoGroup("staff")
+    if what == "key":
+        raise NoKey("k")
+    raise Rejected("no")
+"""
+
+
+class Deeper(NoUser):
+    pass
+
+
+def look(what: str) -> str:
+    errors: dict[str, Exception] = {
+        "user": NoUser("Ada"),
+        "deeper": Deeper("Bo"),
+        "missing": NotThere("it"),
+        "rejected": Rejected("no"),
+        "stopped": Stopped("now"),
+        "key": NoKey("it's"),
+        "value": ValueError("bad"),
+        "runtime": RuntimeError("limit"),
+        "other": OSError("disk"),
+    }
+    if what in errors:
+        raise errors[what]
+    return what
+
+
+# In any order.
+ERRORS = (NoKey, NoUser, Stopped, NotThere, Rejected)
+
+
+def test_host_exceptions(runtime: torva.Runtime) -> None:
+    program = runtime.load(HOST_ERRORS, *ERRORS, look)
+    for loaded in (
+        program,
+        runtime.load_wasm(program.to_wasm(), look, *reversed(ERRORS)),
+    ):
+        for what, expected in {
+            "x": "x",
+            "user": "no user: Ada",
+            "deeper": "no user: Bo",
+            "missing": "missing: it",
+            "rejected": "rejected: no",
+            "stopped": "stopped: now",
+            "key": 'no key: "it\'s"',
+            "value": "value: bad",
+        }.items():
+            assert runtime.call(loaded, "find", what) == expected
+        # These can't be caught, unlike one that's based on them and is given.
+        for what, error in (("runtime", RuntimeError), ("other", OSError)):
+            with pytest.raises(error):
+                runtime.call(loaded, "find", what)
+        # What isn't caught is the very one that was raised.
+        with pytest.raises(Rejected, match="^no$"):
+            runtime.call(loaded, "lookup", "rejected")
+        with pytest.raises(NoUser, match="^Ada$") as found:
+            runtime.call(loaded, "fail", "user")
+        assert found.type is NoUser
+        with pytest.raises(NotThere, match="^staff$") as found:
+            runtime.call(loaded, "fail", "group")
+        assert found.type.__name__ == "NoGroup"
+        with pytest.raises(NoKey) as found:
+            runtime.call(loaded, "fail", "key")
+        assert found.value.args == ("k",)
+        with pytest.raises(Rejected):
+            runtime.call(loaded, "fail", "")
+
+
+def test_host_exceptions_async(runtime: torva.Runtime) -> None:
+    async def look(what: str) -> str:
+        await asyncio.sleep(0)
+        raise Deeper(what)
+
+    program = runtime.load(HOST_ERRORS, *ERRORS, look)
+    call = functools.partial(runtime.call_async, program)
+    assert asyncio.run(call("find", "Cy")) == "no user: Cy"
+    with pytest.raises(NotThere) as found:
+        asyncio.run(call("fail", "group"))
+    assert found.type.__name__ == "NoGroup"
+
+
+class Both(NotThere, ValueError):
+    pass
+
+
+class Again(NoUser, NotThere, LookupError):
+    pass
+
+
+def test_host_exceptions_with_two_bases(runtime: torva.Runtime) -> None:
+    """They're as in CPython, or if the program isn't given one, as what comes first of
+    those that it knows."""
+    source = """
+def found(n: int) -> str:
+    try:
+        return look(n)
+    except ValueError:
+        return "value"
+    except NoUser:
+        return "user"
+    except NotThere:
+        return "missing"
+"""
+
+    def look(n: int) -> str:
+        raise Both("b") if n else Again("a")
+
+    for given in ((NoUser, NotThere), (Again, NoUser, NotThere)):
+        program = runtime.load(source, *given, look)
+        assert runtime.call(program, "found", 0) == "user"
+        assert runtime.call(program, "found", 1) == "missing"
+
+
+class Two(Exception):
+    def __init__(self, one: str, two: str) -> None:
+        super().__init__(one, two)
+
+
+def test_wrong_host_exceptions(runtime: torva.Runtime) -> None:
+    source = "def f() -> int:\n    return 1\n"
+    for given, error in (
+        ((Two,), "`Two` can't be used in a program, which would make one with only"),
+        ((KeyboardInterrupt,), "has to be based on `Exception`"),
+        ((NotThere, type("NotThere", (Exception,), {})), "two exceptions are named"),
+        ((Both, NotThere), "`Both` is based on both `NotThere` and `ValueError`"),
+        ((Both,), "`Both` is based on both `LookupError` and `ValueError`"),
+    ):
+        with pytest.raises(TypeError, match=error):
+            runtime.load(source, *given)
+    for given, error in (
+        ((ValueError,), "`ValueError` can't name an exception"),
+        (
+            (NotThere, make_dataclass("NotThere", [("x", int)])),
+            "the host gave `NotThere` twice",
+        ),
+    ):
+        with pytest.raises((torva.CompileError, TypeError), match=error):
+            runtime.load(source, *given)
+    wasm = runtime.load(HOST_ERRORS, *ERRORS, look).to_wasm()
+    other = type("NotThere", (ValueError,), {})
+    for given in ((), (look,), (look, NoKey, Stopped, Rejected, NoUser, other)):
+        with pytest.raises(TypeError, match="the program needs the exception"):
+            runtime.load_wasm(wasm, *given)
+
+
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        ("class A(Exception):\n    n: int", "line 2: an exception only has a message"),
+        (
+            "class A(Exception):\n    def f(self) -> int:\n        return 1",
+            "line 2: an exception only has a message",
+        ),
+        ("class A(Exception, ValueError):\n    pass", "line 1: an exception can only"),
+        ("class A(Exception, metaclass=type):\n    pass", "line 1: an exception can"),
+        (
+            "class A[T](Exception):\n    pass\n\n\ndef f() -> int:\n    raise A",
+            "line 6: `A` needs its type arguments",
+        ),
+        (
+            "@dataclass\nclass A(Exception):\n    pass",
+            "line 1: an exception has no dec",
+        ),
+        (
+            "class A(B):\n    pass\n\n\nclass B(Exception):\n    pass",
+            "line 1: `B` has to be defined before `A`",
+        ),
+        ("class A(A):\n    pass", "line 1: in `A`: `A` can't be a base"),
+        ("class A(InvalidOperation):\n    pass", "needs `from decimal import"),
+        ("class A(BaseException):\n    pass", "`BaseException` can't be a base"),
+        ("class ValueError(Exception):\n    pass", "`ValueError` can't name an exc"),
+        ("class ArithmeticError(Exception):\n    pass", "can't name an exception"),
+        ("class int(Exception):\n    pass", "`int` can't name an exception"),
+        (
+            "class A(Exception):\n    pass\n\n\nclass A(Exception):\n    pass",
+            "`A` is defined twice",
+        ),
+        (
+            "class A(Exception):\n    pass\n\n\ndef A() -> int:\n    return 1",
+            "`A` is defined twice",
+        ),
+        ("class NotThere(Exception):\n    pass", "`NotThere` is the host's"),
+        ("class NotThere:\n    pass", "`NotThere` is an exception"),
+        ("def NotThere() -> int:\n    return 1", "`NotThere` is a class"),
+        ("class look(Exception):\n    pass", "`look` is the host's"),
+        ("def f() -> int:\n    raise Nope", "unknown exception `Nope`"),
+        ("def f() -> int:\n    raise LookupError", "unknown exception `LookupError`"),
+        ("def f() -> int:\n    raise NotThere(1)", "line 2"),
+        ("def f() -> int:\n    raise NotThere('a', 'b')", "takes one message"),
+        ("def f(e: NotThere) -> int:\n    return 1", "line 1"),
+        ("def f() -> int:\n    NotThere = 1\n    raise NotThere", "is a variable here"),
+    ],
+)
+def test_wrong_exceptions(runtime: torva.Runtime, source: str, error: str) -> None:
+    with pytest.raises(torva.CompileError, match=re.escape(error)):
+        runtime.load(source, NotThere, look)
+
+
+def test_analyzed_exceptions() -> None:
+    found = torva.analyze(f"{OWN_ERRORS}\n\nclass Bad(Nope): pass\n", NotThere)
+    assert [c.name for c in found.classes] == ["Bad"]
+    types = {e.type for e in found.expressions}
+    assert {"(n: int) -> str", "Exception", "int", "str"} <= types

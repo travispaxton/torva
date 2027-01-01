@@ -10,8 +10,10 @@ For example, use `release_tag=v0.7.1` for Torva 0.7.1.
    `pyproject.toml`, then run `cargo update -p torva` and `uv lock` so the
    lock files match. Add an "Upgrading" section to the README for anything
    users must change.
-2. Open a pull request from `next` to `main`. CI runs on it. Merge it with
-   "Rebase and merge", so `main` gets the release commit as is.
+2. Open a pull request from `next` to `main`. Once CI passes, use "Squash and
+   merge" so GitHub signs the commit on `main`. A rebase merge creates a new
+   commit without the original signature. Check that GitHub marks the merged
+   commit as Verified before tagging it.
 3. Write the release notes as a draft release for the tag.
 
    ```sh
@@ -20,11 +22,11 @@ For example, use `release_tag=v0.7.1` for Torva 0.7.1.
 
    Publishing keeps the draft's notes. The tag is pushed in the next step.
    If there is no draft, the workflow generates notes from the commits.
-4. Tag the merged commit and push the tag.
+4. Sign the tag on the merged commit and push it.
 
    ```sh
    git fetch origin
-   git tag "${release_tag:?set the release tag}" origin/main
+   git tag -s "${release_tag:?set the release tag}" -m "$release_tag" origin/main
    git push origin "refs/tags/$release_tag"
    ```
 

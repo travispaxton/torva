@@ -9,8 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pyo3::create_exception;
 use pyo3::exceptions::{
-    PyException, PyImportError, PyIndexError, PyKeyError, PyOverflowError, PyRecursionError,
-    PyRuntimeError, PyTypeError, PyUnboundLocalError, PyValueError, PyZeroDivisionError,
+    PyBaseException, PyException, PyImportError, PyIndexError, PyKeyError, PyOverflowError,
+    PyRecursionError, PyRuntimeError, PyTypeError, PyUnboundLocalError, PyValueError,
+    PyZeroDivisionError,
 };
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -20,6 +21,7 @@ use pyo3::types::{
 };
 use wasmtime::Trap;
 
+use crate::exceptions::{ExceptionClass, built_in};
 use crate::value::DEPTH;
 use crate::{
     Clock, Exception, Function, Host, Limits, Program, Protocol, Record, Runtime, Shape, Slot,
@@ -75,19 +77,46 @@ fn to_py_err(err: wasmtime::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{err:#}"))
 }
 
-/// A `KeyError` of the key whose `repr` is `text`, so that its own `str` is
-/// that. A date's stays as text, as Python has no literal for one.
+/// A `KeyError` of the key whose `repr` is `text`.
 fn key_error(text: String) -> PyErr {
-    if text.is_empty() {
-        return PyKeyError::new_err(());
-    }
-    Python::attach(|py| {
-        let literals = py.import("ast").and_then(|ast| ast.getattr("literal_eval"));
-        match literals.and_then(|read| read.call1((&text,))) {
-            Ok(key) => PyKeyError::new_err((key.unbind(),)),
-            Err(_) => PyKeyError::new_err(text),
-        }
+    Python::attach(|py| match key_args(py, &text) {
+        Ok(args) => PyKeyError::new_err(args.unbind()),
+        Err(e) => e,
     })
+}
+
+/// What to make an error based on `KeyError` with, so that its `str` is `text`,
+/// the `repr` of a key. A date's stays as text, as Python has no literal for one.
+fn key_args<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyTuple>> {
+    if text.is_empty() {
+        return Ok(PyTuple::empty(py));
+    }
+    let literals = py.import("ast")?.getattr("literal_eval")?;
+    match literals.call1((text,)) {
+        Ok(key) => PyTuple::new(py, [key]),
+        Err(_) => PyTuple::new(py, [text]),
+    }
+}
+
+/// The error that a call ended with. One of a class that isn't built in is of
+/// that class.
+fn call_err(err: wasmtime::Error, errors: &Errors) -> PyErr {
+    if err.downcast_ref::<PyErr>().is_none()
+        && let Some(e) = err.downcast_ref::<Exception>()
+        && let Some(class) = errors.get(&e.kind)
+    {
+        return Python::attach(|py| {
+            let class = class.bind(py);
+            let args = if class.is_subclass_of::<PyKeyError>()? {
+                key_args(py, &e.message)?
+            } else {
+                PyTuple::new(py, [&e.message])?
+            };
+            Ok(PyErr::from_value(class.call1(args)?))
+        })
+        .unwrap_or_else(|e| e);
+    }
+    to_py_err(err)
 }
 
 fn load_err(err: wasmtime::Error) -> PyErr {
@@ -100,8 +129,11 @@ fn load_err(err: wasmtime::Error) -> PyErr {
 /// Each record's dataclass, by name.
 type Classes = HashMap<String, (Py<PyAny>, Arc<Record>)>;
 
+/// The exceptions that aren't built in, by name.
+type Errors = HashMap<String, Py<PyType>>;
+
 #[pyclass(name = "Program", module = "torva", frozen)]
-struct PyProgram(Program, Arc<Classes>);
+struct PyProgram(Program, Arc<Classes>, Arc<Errors>);
 
 #[pymethods]
 impl PyProgram {
@@ -222,7 +254,7 @@ impl PyRuntime {
         let (args, now) = (from_args(args, program)?, from_now(now)?);
         let result = py
             .detach(|| self.runtime.call_at(&program.0, name, &args, now))
-            .map_err(to_py_err)?;
+            .map_err(|e| call_err(e, &program.2))?;
         Ok(to_py(py, &result, &program.1)?.unbind())
     }
 
@@ -239,7 +271,7 @@ impl PyRuntime {
     ) -> PyResult<Bound<'py, PyAny>> {
         static DRIVER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
         let py = this.py();
-        let classes = program.get().1.clone();
+        let (classes, errors) = (program.get().1.clone(), program.get().2.clone());
         let (args, now) = (from_args(args, program.get())?, from_now(now)?);
         let runtime = this.clone().unbind();
         let turn = Arc::new(Turn {
@@ -264,6 +296,7 @@ impl PyRuntime {
             queued: AtomicBool::new(false),
             queue: this.get().queue.clone(),
             classes,
+            errors,
         };
         let driver = DRIVER.get_or_try_init(py, || {
             let module = PyModule::from_code(
@@ -390,6 +423,7 @@ struct PyCall {
     queued: AtomicBool,
     queue: Arc<Queue>,
     classes: Arc<Classes>,
+    errors: Arc<Errors>,
 }
 
 #[pymethods]
@@ -423,7 +457,7 @@ impl PyCall {
             let result = if error.is_none() {
                 from_py(result, &self.classes, &[]).map_err(wasmtime::Error::new)
             } else {
-                Err(raised(py, PyErr::from_value(error.clone())))
+                Err(raised(py, PyErr::from_value(error.clone()), &self.errors))
             };
             *lock(&reply) = Some(result);
         }
@@ -464,7 +498,11 @@ impl PyCall {
             match polled {
                 None => return Err(PyRuntimeError::new_err("the call has ended")),
                 Some(Poll::Ready(result)) => {
-                    let result = to_py(py, &result.map_err(to_py_err)?, &self.classes)?;
+                    let result = to_py(
+                        py,
+                        &result.map_err(|e| call_err(e, &self.errors))?,
+                        &self.classes,
+                    )?;
                     return Ok(Some((None, result)));
                 }
                 Some(Poll::Pending) => {}
@@ -562,7 +600,100 @@ fn check(program: Program, given: Given) -> PyResult<PyProgram> {
             .satisfies(protocol)
             .map_err(|e| PyTypeError::new_err(e.0))?;
     }
-    Ok(PyProgram(program, given.classes))
+    let mut errors: Errors = Python::attach(|py| {
+        let given = given.errors.iter();
+        given.map(|(n, t)| (n.clone(), t.clone_ref(py))).collect()
+    });
+    for class in program.exceptions().iter().filter(|class| class.own) {
+        let made = Python::attach(|py| own_error(py, class, &errors))?;
+        errors.insert(class.name.clone(), made);
+    }
+    Ok(PyProgram(program, given.classes, Arc::new(errors)))
+}
+
+/// Makes the class that one of a program's own exceptions reaches the host as.
+fn own_error(py: Python<'_>, class: &ExceptionClass, errors: &Errors) -> PyResult<Py<PyType>> {
+    let base = match errors.get(&class.base) {
+        Some(base) => base.bind(py).clone(),
+        None => built_in_error(py, &class.base)?,
+    };
+    let attributes = PyDict::new(py);
+    attributes.set_item("__module__", "torva")?;
+    let made = py
+        .get_type::<PyType>()
+        .call1((&class.name, (base,), attributes))?;
+    Ok(made.cast_into::<PyType>()?.unbind())
+}
+
+/// An exception that programs have without the host giving it.
+fn built_in_error<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyType>> {
+    if name == "InvalidOperation" {
+        return invalid_operation(py);
+    }
+    Ok(py.import("builtins")?.getattr(name)?.cast_into()?)
+}
+
+/// Reads exceptions by name, and adds them to what the host gives in the order
+/// that it needs, which is after what they're based on.
+fn add_errors(mut host: Host, classes: Vec<Bound<'_, PyType>>) -> PyResult<(Host, Errors)> {
+    let mut errors = Errors::new();
+    let mut read = Vec::new();
+    for class in classes {
+        let py = class.py();
+        let name: String = class.getattr("__name__")?.extract()?;
+        if let Some(before) = errors.get(&name) {
+            if before.bind(py).is(&class) {
+                continue;
+            }
+            return Err(PyTypeError::new_err(format!(
+                "two exceptions are named `{name}`"
+            )));
+        }
+        // what it's made with isn't known of every class
+        let inspect = py.import("inspect")?;
+        if let Ok(signature) = inspect.call_method1("signature", (&class,))
+            && signature.call_method1("bind", ("",)).is_err()
+        {
+            return Err(PyTypeError::new_err(format!(
+                "`{name}` can't be used in a program, which would make one with only a message"
+            )));
+        }
+        errors.insert(name.clone(), class.clone().unbind());
+        read.push((name, class));
+    }
+    // a class has more in its `__mro__` than those that it's based on
+    read.sort_by_key(|(_, class)| class.mro().len());
+    for (name, class) in read {
+        let py = class.py();
+        let mut base: Option<(String, Bound<'_, PyType>)> = None;
+        for of in class.mro().iter().skip(1) {
+            let of = of.cast_into::<PyType>()?;
+            let of_name: String = of.getattr("__name__")?.extract()?;
+            let same = match errors.get(&of_name) {
+                Some(given) => given.bind(py).is(&of),
+                None => built_in(&of_name) && built_in_error(py, &of_name).is_ok_and(|t| t.is(&of)),
+            };
+            if !same {
+                continue;
+            }
+            match &base {
+                None => base = Some((of_name, of)),
+                // which one a program's `except` catches it as would be lost
+                Some((first, based)) if !based.mro().contains(&of)? => {
+                    return Err(PyTypeError::new_err(format!(
+                        "`{name}` is based on both `{first}` and `{of_name}`: \
+                         a program can only know it as one of them"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        let (base, _) = base.ok_or_else(|| {
+            PyTypeError::new_err(format!("`{name}` has to be based on `Exception`"))
+        })?;
+        host = host.exception(&name, &base);
+    }
+    Ok((host, errors))
 }
 
 /// Dataclasses read as records, with those their fields use.
@@ -706,10 +837,11 @@ fn is_dataclass(t: &Bound<'_, PyAny>) -> PyResult<bool> {
 }
 
 /// What `load` was given: dataclasses, with those that they and the others'
-/// types use, functions and protocols.
+/// types use, exceptions, functions and protocols.
 struct Given {
     host: Host,
     classes: Arc<Classes>,
+    errors: Arc<Errors>,
     protocols: Vec<Protocol>,
     raised: Raised,
 }
@@ -727,9 +859,12 @@ fn from_types(types: &Bound<'_, PyTuple>) -> PyResult<Given> {
     let mut records = Records::default();
     let mut protocols = Vec::new();
     let mut functions = Vec::new();
+    let mut errors = Vec::new();
     for t in types.iter() {
-        if t.is_instance_of::<PyType>() {
-            if is_dataclass(&t)? {
+        if let Ok(class) = t.cast::<PyType>() {
+            if class.is_subclass_of::<PyBaseException>()? {
+                errors.push(class.clone());
+            } else if is_dataclass(&t)? {
                 records.read(&t)?;
             } else {
                 protocols.push(from_protocol(&t, &mut records)?);
@@ -739,7 +874,7 @@ fn from_types(types: &Bound<'_, PyTuple>) -> PyResult<Given> {
             functions.push((None, signature, t));
         } else {
             return Err(PyTypeError::new_err(format!(
-                "`load` takes dataclasses, functions and protocols, not {}",
+                "`load` takes dataclasses, exceptions, functions and protocols, not {}",
                 t.repr()?
             )));
         }
@@ -757,12 +892,19 @@ fn from_types(types: &Bound<'_, PyTuple>) -> PyResult<Given> {
     }
     let classes = Arc::new(records.classes);
     let raised = Raised::default();
-    let mut host = Host::new();
+    let (mut host, errors) = add_errors(Host::new(), errors)?;
+    let errors = Arc::new(errors);
     for record in records.order {
         host = host.record(record);
     }
     for (class, signature, function) in functions {
-        let function = from_function(signature, &function, classes.clone(), &raised)?;
+        let function = from_function(
+            signature,
+            &function,
+            classes.clone(),
+            errors.clone(),
+            &raised,
+        )?;
         host = match class {
             Some(class) => host.method(&class, function),
             None => host.function(function),
@@ -771,6 +913,7 @@ fn from_types(types: &Bound<'_, PyTuple>) -> PyResult<Given> {
     Ok(Given {
         host,
         classes,
+        errors,
         protocols,
         raised,
     })
@@ -826,20 +969,16 @@ struct PyAnalysis {
     classes: Vec<Py<PyClassInfo>>,
 }
 
-/// Makes a program a WebAssembly component.
-#[pyfunction]
-#[pyo3(signature = (source, wit, world = None, *, imports = None, exports = None, types = None, resolve = None))]
-#[allow(clippy::too_many_arguments)]
-fn component<'py>(
-    py: Python<'py>,
-    source: &str,
-    wit: &str,
+type Names = Option<HashMap<String, String>>;
+
+/// What `component` is given besides a program and a WIT, and what `resolve` raises.
+fn to_component(
     world: Option<String>,
-    imports: Option<HashMap<String, String>>,
-    exports: Option<HashMap<String, String>>,
-    types: Option<HashMap<String, Bound<'py, PyAny>>>,
+    imports: Names,
+    exports: Names,
+    types: Option<HashMap<String, Bound<'_, PyAny>>>,
     resolve: Option<Py<PyAny>>,
-) -> PyResult<Bound<'py, PyBytes>> {
+) -> PyResult<(crate::Component, Raised)> {
     let mut known = Vec::new();
     for (name, ty) in types.into_iter().flatten() {
         known.push((name, from_annotation(&ty, &mut Records::default())?));
@@ -869,15 +1008,58 @@ fn component<'py>(
         types: known,
         resolve,
     };
+    Ok((given, raised))
+}
+
+fn component_err(e: wasmtime::Error) -> PyErr {
+    match e.is::<crate::CompileError>() {
+        true => to_py_err(e),
+        false => PyValueError::new_err(e.to_string()),
+    }
+}
+
+/// Makes a program a WebAssembly component.
+#[pyfunction]
+#[pyo3(signature = (source, wit, world = None, *, imports = None, exports = None, types = None, resolve = None))]
+#[allow(clippy::too_many_arguments)]
+fn component<'py>(
+    py: Python<'py>,
+    source: &str,
+    wit: &str,
+    world: Option<String>,
+    imports: Names,
+    exports: Names,
+    types: Option<HashMap<String, Bound<'py, PyAny>>>,
+    resolve: Option<Py<PyAny>>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let (given, raised) = to_component(world, imports, exports, types, resolve)?;
     let made = py.detach(|| crate::component(source, wit, &given));
     if let Some(e) = lock(&raised).take() {
         return Err(e);
     }
-    let made = made.map_err(|e| match e.is::<crate::CompileError>() {
-        true => to_py_err(e),
-        false => PyValueError::new_err(e.to_string()),
-    })?;
-    Ok(PyBytes::new(py, &made))
+    Ok(PyBytes::new(py, &made.map_err(component_err)?))
+}
+
+/// Finds the types in a program for a component, which can be incomplete or wrong.
+#[pyfunction]
+#[pyo3(signature = (source, wit, world = None, *, imports = None, exports = None, types = None, resolve = None))]
+#[allow(clippy::too_many_arguments)]
+fn analyze_component(
+    py: Python<'_>,
+    source: &str,
+    wit: &str,
+    world: Option<String>,
+    imports: Names,
+    exports: Names,
+    types: Option<HashMap<String, Bound<'_, PyAny>>>,
+    resolve: Option<Py<PyAny>>,
+) -> PyResult<PyAnalysis> {
+    let (given, raised) = to_component(world, imports, exports, types, resolve)?;
+    let found = py.detach(|| crate::analyze_component(source, wit, &given));
+    if let Some(e) = lock(&raised).take() {
+        return Err(e);
+    }
+    to_analysis(py, found.map_err(component_err)?)
 }
 
 /// Finds the types in a program, which can be incomplete or wrong.
@@ -889,7 +1071,10 @@ fn analyze(py: Python<'_>, source: &str, types: &Bound<'_, PyTuple>) -> PyResult
     if let Some(e) = given.error() {
         return Err(e);
     }
-    let found = found.or_else(|e| Err(compile_err(py, &e)?))?;
+    to_analysis(py, found.or_else(|e| Err(compile_err(py, &e)?))?)
+}
+
+fn to_analysis(py: Python<'_>, found: crate::Analysis) -> PyResult<PyAnalysis> {
     let expression = |e: crate::Expression| {
         let Span {
             line,
@@ -1013,6 +1198,7 @@ struct PyFunction {
     function: Py<PyAny>,
     is_async: bool,
     classes: Arc<Classes>,
+    errors: Arc<Errors>,
 }
 
 impl PyFunction {
@@ -1024,7 +1210,7 @@ impl PyFunction {
     fn run(&self, py: Python<'_>, args: &[Value]) -> wasmtime::Result<Value> {
         let result = self.function.bind(py).call1(self.args(py, args)?);
         Ok(from_py(
-            &result.map_err(|e| raised(py, e))?,
+            &result.map_err(|e| raised(py, e, &self.errors))?,
             &self.classes,
             &[],
         )?)
@@ -1035,6 +1221,7 @@ fn from_function(
     signature: Signature<'_>,
     function: &Bound<'_, PyAny>,
     classes: Arc<Classes>,
+    errors: Arc<Errors>,
     raised_by: &Raised,
 ) -> PyResult<Function> {
     let inspect = function.py().import("inspect")?;
@@ -1045,6 +1232,7 @@ fn from_function(
         function: function.clone().unbind(),
         is_async,
         classes: classes.clone(),
+        errors,
     });
     let suspended = function.clone();
     let run_async = move |args| request(suspended.clone(), args);
@@ -1166,10 +1354,19 @@ fn template<'py, 's>(
 }
 
 /// The error a host function raised, as one the program can catch if it's of a
-/// kind that programs know. A `RuntimeError` isn't, as that's also what a call
-/// on another `Runtime` gives when it passes its limits.
-fn raised(py: Python<'_>, e: PyErr) -> wasmtime::Error {
-    let kind = if e.is_instance_of::<PyZeroDivisionError>(py) {
+/// kind that programs know: the first of `errors` that it's based on, or one
+/// that's built in. A plain `RuntimeError` isn't, as that's also what a call on
+/// another `Runtime` gives when it passes its limits.
+fn raised(py: Python<'_>, e: PyErr, errors: &Errors) -> wasmtime::Error {
+    let of = e.get_type(py);
+    let given = of.mro().iter().find_map(|class| {
+        let mut errors = errors.iter();
+        let found = errors.find(|(_, given)| given.bind(py).is(&class));
+        found.map(|(name, _)| name.as_str())
+    });
+    let kind = if let Some(given) = given {
+        given
+    } else if e.is_instance_of::<PyZeroDivisionError>(py) {
         "ZeroDivisionError"
     } else if e.is_instance_of::<PyOverflowError>(py) {
         "OverflowError"
@@ -1639,6 +1836,7 @@ fn torva(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyExpression>()?;
     m.add_class::<PyClassInfo>()?;
     m.add_function(wrap_pyfunction!(analyze, m)?)?;
+    m.add_function(wrap_pyfunction!(analyze_component, m)?)?;
     m.add_function(wrap_pyfunction!(component, m)?)?;
     m.add_function(wrap_pyfunction!(method, m)?)?;
     m.add_function(wrap_pyfunction!(returns, m)?)?;

@@ -14,6 +14,7 @@ mod component;
 mod constants;
 mod decimal;
 mod errors;
+mod exceptions;
 mod format;
 mod generics;
 mod heap;
@@ -52,6 +53,7 @@ use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 
 pub use compile::{Class, Hole, Record, Shape, Type};
 pub use decimal::{Decimal, ParseDecimalError};
+pub use exceptions::ExceptionClass;
 pub use host::{Function, Host, Param, Returns};
 
 const TICK: Duration = Duration::from_millis(10);
@@ -176,6 +178,19 @@ pub fn analyze(source: &str, host: &Host) -> std::result::Result<Analysis, Compi
         message: e.message,
         span: None,
     })?;
+    Ok(described(source, notes))
+}
+
+/// `analyze` for a program that's to be a component, given what `component` is.
+/// What it imports is among the classes, with its functions as static methods. The
+/// only errors here are about the WIT: whether the program fits it isn't checked.
+pub fn analyze_component(source: &str, wit: &str, given: &Component) -> Result<Analysis> {
+    let linked = Linked::new(wit, given)?;
+    let notes = compile::analyze(source, &linked.host).map_err(|e| Error::msg(e.message))?;
+    Ok(described(source, notes))
+}
+
+fn described(source: &str, notes: compile::Notes) -> Analysis {
     let lines = Lines::new(source);
     let mut types: Vec<_> = notes.types.into_iter().collect();
     types.sort_by_key(|((start, end), _)| (*start, std::cmp::Reverse(*end)));
@@ -183,10 +198,10 @@ pub fn analyze(source: &str, host: &Host) -> std::result::Result<Analysis, Compi
         span: lines.span(start as usize..end as usize),
         ty,
     });
-    Ok(Analysis {
+    Analysis {
         expressions: expressions.collect(),
         classes: notes.classes,
-    })
+    }
 }
 
 /// Arguments that don't match the function's parameters, or a host
@@ -206,6 +221,7 @@ impl std::error::Error for ArgumentError {}
 /// that a host function raises for it to catch.
 #[derive(Debug)]
 pub struct Exception {
+    /// The name of its class: one that's built in, or of `Program::exceptions`.
     pub kind: String,
     /// What Python's `str` gives of it, which for a `KeyError` is its key's
     /// `repr`.
@@ -369,6 +385,54 @@ impl fmt::Debug for Component {
     }
 }
 
+/// A WIT's world, and what a program for it can use.
+struct Linked {
+    world: Arc<component::World>,
+    host: Host,
+    /// The WIT's functions for what the program imported.
+    named: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Linked {
+    fn new(wit: &str, given: &Component) -> Result<Self> {
+        let world = component::World::read(wit, given.world.as_deref(), given.types.clone());
+        let world = Arc::new(world.map_err(unfit)?);
+        let named = Arc::new(Mutex::new(Vec::new()));
+        let resolver = given.resolve.clone().map(|resolve| {
+            let (world, named) = (world.clone(), named.clone());
+            host::Resolver(Arc::new(move |module: &str, name: &str| {
+                let Some(interface) = resolve(module, name)? else {
+                    return Ok(None);
+                };
+                let mut functions = Vec::new();
+                for (function, wit) in world.functions(&interface, name)? {
+                    let mut named = named.lock().unwrap_or_else(|e| e.into_inner());
+                    named.push((function.name.clone(), wit));
+                    functions.push(function);
+                }
+                Ok(Some(functions))
+            }))
+        });
+        let host = Host {
+            imports: true,
+            resolver,
+            ..Host::default()
+        };
+        Ok(Linked { world, host, named })
+    }
+}
+
+fn unfit(e: component::Error) -> Error {
+    match e {
+        component::Error::Program(message) => CompileError {
+            message,
+            span: None,
+        }
+        .into(),
+        component::Error::Wit(message) => Error::msg(message),
+    }
+}
+
 /// Compiles Python source to a WebAssembly component that has the functions which
 /// a world in `wit` exports. It includes all that it needs, and so can run without
 /// Torva.
@@ -378,40 +442,15 @@ impl fmt::Debug for Component {
 /// functions that the component imports, as are those of what
 /// `Component::resolve` finds.
 pub fn component(source: &str, wit: &str, given: &Component) -> Result<Vec<u8>> {
-    let wrong = |message, span| CompileError { message, span };
-    let failed = |e| match e {
-        component::Error::Program(message) => wrong(message, None).into(),
-        component::Error::Wit(message) => Error::msg(message),
-    };
-    let world = component::World::read(wit, given.world.as_deref(), given.types.clone());
-    let world = Arc::new(world.map_err(failed)?);
-    // the WIT's functions for what was imported
-    let named = Arc::new(Mutex::new(Vec::new()));
-    let resolver = given.resolve.clone().map(|resolve| {
-        let (world, named) = (world.clone(), named.clone());
-        host::Resolver(Arc::new(move |module: &str, name: &str| {
-            let Some(interface) = resolve(module, name)? else {
-                return Ok(None);
-            };
-            let mut functions = Vec::new();
-            for (function, wit) in world.functions(&interface, name)? {
-                let mut named = named.lock().unwrap_or_else(|e| e.into_inner());
-                named.push((function.name.clone(), wit));
-                functions.push(function);
-            }
-            Ok(Some(functions))
-        }))
-    });
-    let host = Host {
-        imports: true,
-        resolver,
-        ..Host::default()
-    };
-    let (wasm, _) = compile::compile(source, &host, false)
-        .map_err(|e| wrong(e.message, e.at.map(|at| Lines::new(source).span(at.into()))))?;
-    let mut named = named.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let linked = Linked::new(wit, given)?;
+    let (wasm, _) = compile::compile(source, &linked.host, false).map_err(|e| CompileError {
+        message: e.message,
+        span: e.at.map(|at| Lines::new(source).span(at.into())),
+    })?;
+    let named = linked.named.lock().unwrap_or_else(|e| e.into_inner());
+    let mut named = named.clone();
     named.extend(given.imports.iter().cloned());
-    component::encode(&wasm, &world, &named, &given.exports).map_err(failed)
+    component::encode(&wasm, &linked.world, &named, &given.exports).map_err(unfit)
 }
 
 /// Functions a program must define, each with the parameter and return types
@@ -536,6 +575,12 @@ impl Program {
     /// The records the program was loaded with, then those it defines.
     pub fn records(&self) -> &[Arc<Record>] {
         &self.records
+    }
+
+    /// The exceptions besides those built in: those the program was loaded with,
+    /// then those it defines, each after what it's based on.
+    pub fn exceptions(&self) -> &[ExceptionClass] {
+        self.shared.exceptions.all()
     }
 
     /// The program's WebAssembly binary, which `Runtime::load_wasm` loads.
@@ -1002,6 +1047,7 @@ impl Runtime {
         let largest = wasm_layout(wasm)?;
         let compile::Signatures {
             records,
+            exceptions,
             functions,
             calls,
             templates,
@@ -1017,6 +1063,15 @@ impl Runtime {
                 return Err(ProtocolError(format!(
                     "the dataclass `{}` doesn't match the program's",
                     record.name
+                ))
+                .into());
+            }
+        }
+        for class in exceptions.all().iter().filter(|class| !class.own) {
+            if host.exceptions.get(&class.name) != Some(class) {
+                return Err(ProtocolError(format!(
+                    "the program needs the exception `{}`, based on `{}`",
+                    class.name, class.base
                 ))
                 .into());
             }
@@ -1105,6 +1160,7 @@ impl Runtime {
                     .get_export("__stack")
                     .map_or(0, |_| compile::STACK as usize),
                 records: known,
+                exceptions,
                 functions: calls_to,
                 templates,
             }),
@@ -1275,7 +1331,7 @@ impl Runtime {
         let now = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(|_| ArgumentError("`now` is before 1970".into()))?;
-        if now.as_micros() > compile::DATETIME_MAX as u128 {
+        if now.as_micros() > time::DATETIME_MAX as u128 {
             return Err(ArgumentError("`now` is after year 9999".into()).into());
         }
         let sig = program

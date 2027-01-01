@@ -78,6 +78,7 @@ use crate::Value;
 pub(crate) use crate::constants::*;
 use crate::decimal;
 use crate::errors;
+use crate::exceptions::{EXCEPTIONS, ExceptionClass, Exceptions, built_in};
 use crate::format::{Kind, Spec};
 use crate::generics;
 use crate::heap;
@@ -85,6 +86,7 @@ use crate::host::{Function as HostFunction, Host, Param, Returns};
 use crate::nesting;
 use crate::roots;
 use crate::text::{bytes_repr, float_repr, str_repr};
+use crate::time::{DATE_MAX, DATE_MIN, DATETIME_MAX, DATETIME_MIN};
 use crate::value::{conforms, conforms_exactly};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -533,35 +535,11 @@ const TAG: u32 = 0;
 const TAG_TYPE: u32 = 0;
 const CAUGHT_TYPE: u32 = 1;
 
-/// The errors a program can raise, numbered by their kind.
-pub(crate) const EXCEPTIONS: [&str; 10] = [
-    "Exception",
-    "ZeroDivisionError",
-    "IndexError",
-    "KeyError",
-    "OverflowError",
-    "ValueError",
-    "TypeError",
-    "InvalidOperation",
-    "UnboundLocalError",
-    "RuntimeError",
-];
+// some of the numbers of `EXCEPTIONS`
 const INDEX: i32 = 2;
 const KEY: i32 = 3;
 const TYPE: i32 = 6;
 const UNBOUND_LOCAL: i32 = 8;
-
-/// The kinds an `except` clause naming `name` catches, as a bit mask.
-fn catches(name: &str) -> Option<i32> {
-    let bit = |kind: i32| 1 << kind;
-    Some(match name {
-        "Exception" => -1,
-        "ArithmeticError" => bit(ZERO_DIVISION) | bit(OVERFLOW) | bit(INVALID_OPERATION),
-        "LookupError" => bit(INDEX) | bit(KEY),
-        "NameError" => bit(UNBOUND_LOCAL),
-        _ => bit(EXCEPTIONS.iter().position(|e| *e == name)? as i32),
-    })
-}
 
 // Helper functions, numbered from the first index after the imports.
 const ALLOC: u32 = 0;
@@ -772,6 +750,7 @@ const SIGNATURES: &str = "torva";
 /// What a module's `torva` section says of it.
 pub(crate) struct Signatures {
     pub records: Vec<Arc<Record>>,
+    pub exceptions: Exceptions,
     pub functions: Sigs,
     /// The host functions it calls, by their numbers.
     pub calls: Vec<(Call, Sig)>,
@@ -1067,12 +1046,26 @@ pub(crate) fn signatures(wasm: &[u8]) -> Result<Signatures> {
             let names = class_names(&parsed.syntax().body);
             let names = &|n: &str| names.contains(n);
             let mut records = Vec::new();
+            let mut exceptions = Exceptions::default();
             let mut functions = HashMap::new();
             let mut calls = Vec::new();
             let mut templates = Vec::new();
             for stmt in &parsed.syntax().body {
                 let def = match stmt {
                     Stmt::FunctionDef(def) => def,
+                    Stmt::ClassDef(class) if let Some(arguments) = &class.arguments => {
+                        let [Expr::Name(base)] = &arguments.args[..] else {
+                            return Err("an exception is listed wrongly".into());
+                        };
+                        let class = ExceptionClass {
+                            name: class.name.to_string(),
+                            base: base.id.to_string(),
+                            own: !class.decorator_list.is_empty(),
+                        };
+                        check_exception(&class, &exceptions)?;
+                        exceptions.add(class);
+                        continue;
+                    }
                     Stmt::ClassDef(class) => {
                         let mut record = Record::new(&generics::stubbed(class));
                         for field in &class.body {
@@ -1116,6 +1109,7 @@ pub(crate) fn signatures(wasm: &[u8]) -> Result<Signatures> {
             }
             return Ok(Signatures {
                 records,
+                exceptions,
                 functions,
                 calls,
                 templates,
@@ -1414,7 +1408,13 @@ fn class<'a>(
         let found = hosts
             .iter()
             .find(|r| r.name == name.id.as_str() && r.name != record.name)
-            .ok_or(format!("`{}` can't be a base: only the host's classes can", name.id).into())
+            .ok_or(
+                format!(
+                    "`{}` can't be a base: only exceptions and the host's classes can",
+                    name.id
+                )
+                .into(),
+            )
             .at(name)?;
         record.fields = found.fields.clone();
         record.defaults = found.defaults.clone();
@@ -1771,7 +1771,7 @@ fn nameable(name: &str) -> bool {
 }
 
 fn reserved(name: &str) -> bool {
-    RESERVED.contains(&name) || catches(name).is_some()
+    RESERVED.contains(&name) || built_in(name)
 }
 
 fn identifier(name: &str) -> bool {
@@ -1780,6 +1780,126 @@ fn identifier(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Checks that an exception's name is free, and that it's based on one that's
+/// built in or `before` it.
+fn check_exception(class: &ExceptionClass, before: &Exceptions) -> std::result::Result<(), String> {
+    let ExceptionClass { name, base, .. } = class;
+    if !nameable(name) {
+        return Err(format!("`{name}` can't name an exception"));
+    }
+    if before.get(name).is_some() {
+        return Err(format!("two exceptions are named `{name}`"));
+    }
+    if !before.known(base) {
+        return Err(format!(
+            "`{name}` is based on `{base}`, which isn't an exception"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the exceptions that the host gave.
+fn check_exceptions(host: &Host, known: &Records) -> Result<()> {
+    let mut before = Exceptions::default();
+    for class in host.exceptions.all() {
+        check_exception(class, &before)?;
+        if known.contains_key(&class.name) || host.find(&class.name).is_some() {
+            return Err(format!("the host gave `{}` twice", class.name).into());
+        }
+        before.add(class.clone());
+    }
+    Ok(())
+}
+
+/// Adds the program's exceptions to the host's.
+fn own_exceptions(
+    body: &[Stmt],
+    given: &Host,
+    protocols: &Protocols,
+    imported: &HashSet<&'static str>,
+) -> Result<Exceptions> {
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    for s in body {
+        let name = match s {
+            Stmt::ClassDef(c) => c.name.as_str(),
+            Stmt::FunctionDef(f) => f.name.as_str(),
+            _ => continue,
+        };
+        *names.entry(name).or_default() += 1;
+    }
+    let mut known = given.exceptions.clone();
+    for class in body.iter().filter_map(Stmt::as_class_def_stmt) {
+        let name = class.name.as_str();
+        let bases = class.arguments.iter().flat_map(|a| &a.args);
+        let bases: Vec<_> = bases.filter_map(|e| e.as_name_expr()).collect();
+        if !bases.iter().any(|base| known.known(&base.id)) {
+            if known.get(name).is_some() {
+                return Err(format!("`{name}` is an exception").into()).at(&class.name);
+            }
+            // as in Python, a class is there once it has been defined
+            let later = bases.iter().find(|base| {
+                let base = base.id.as_str();
+                let defined = names.contains_key(base) && !protocols.0.contains_key(base);
+                defined
+                    && !given.records.iter().any(|r| r.name == base)
+                    && body
+                        .iter()
+                        .filter_map(Stmt::as_class_def_stmt)
+                        .any(|c| c.name.as_str() == base && c.range.start() > class.range.start())
+            });
+            if let Some(base) = later {
+                let message = format!("`{}` has to be defined before `{name}`", base.id);
+                return Err(message.into()).at(*base);
+            }
+            continue;
+        }
+        let arguments = class.arguments.as_deref().expect("it has a base");
+        let ([Expr::Name(base)], [], None) = (
+            &arguments.args[..],
+            &arguments.keywords[..],
+            &class.type_params,
+        ) else {
+            return Err("an exception can only have one base, by its name".into()).at(arguments);
+        };
+        raisable(&base.id, imported).at(base)?;
+        if let Some(decorator) = class.decorator_list.first() {
+            return Err("an exception has no decorator".into()).at(decorator);
+        }
+        for s in &class.body {
+            let empty = match s {
+                Stmt::Pass(_) => true,
+                Stmt::Expr(e) => {
+                    matches!(&*e.value, Expr::StringLiteral(_) | Expr::EllipsisLiteral(_))
+                }
+                _ => false,
+            };
+            if !empty {
+                let message = "an exception only has a message: its class is only `pass`";
+                return Err(message.into()).at(s);
+            }
+        }
+        if names[name] > 1 {
+            return Err(format!("`{name}` is defined twice").into()).at(&class.name);
+        }
+        let hosts = given.records.iter().any(|r| r.name == name)
+            || given.find(name).is_some()
+            || given.exceptions.get(name).is_some();
+        if hosts {
+            return Err(format!("`{name}` is the host's").into()).at(&class.name);
+        }
+        let found = ExceptionClass {
+            name: name.into(),
+            base: base.id.to_string(),
+            own: true,
+        };
+        check_exception(&found, &known)
+            .map_err(Error::from)
+            .at(&class.name)?;
+        known.add(found);
+    }
+    Ok(known)
 }
 
 /// Checks a type the host gave, or a program's once it knows its classes.
@@ -1998,10 +2118,16 @@ pub(crate) fn check_size(function: usize, before: usize) -> Result<()> {
     Err(format!("the {what} is too long, as it takes over {most} WebAssembly instructions").into())
 }
 
+fn check_host(given: &Host) -> Result<()> {
+    let known = check_records(&given.records, &|_, _| None)?;
+    check_functions(given, &known)?;
+    check_exceptions(given, &known)
+}
+
 /// The module's bytes and each exported function's signature. `wide` is
 /// whether its memory can pass 4 GiB, which makes it slower.
 pub(crate) fn compile(source: &str, given: &Host, wide: bool) -> Result<(Vec<u8>, Sigs)> {
-    check_functions(given, &check_records(&given.records, &|_, _| None)?)?;
+    check_host(given)?;
     nesting::check(source)?;
     let parsed = ruff_python_parser::parse_module(source)?;
     check_escapes(source, &parsed)?;
@@ -2035,7 +2161,7 @@ pub struct Class {
 /// Compiles a program only for its types, going on past what's wrong with it.
 /// An error is about what the host gave.
 pub(crate) fn analyze(source: &str, given: &Host) -> Result<Notes> {
-    check_functions(given, &check_records(&given.records, &|_, _| None)?)?;
+    check_host(given)?;
     if nesting::check(source).is_err() {
         return Ok(Notes::default());
     }
@@ -2068,14 +2194,18 @@ pub(crate) fn analyze(source: &str, given: &Host) -> Result<Notes> {
         let within = |s: &Stmt| e.at.is_some_and(|at| s.range().contains_range(at));
         match module.body.iter().position(within) {
             Some(i) => {
-                // only the field or method it's in, if it's in one
-                if let Stmt::ClassDef(class) = &mut module.body[i]
-                    && let Some(j) = class.body.iter().position(within)
-                {
-                    class.body.remove(j);
-                } else {
-                    module.body.remove(i);
+                // only the field or method it's in, if it's in one, or else what
+                // the class is based on, which it may not have all of yet
+                if let Stmt::ClassDef(class) = &mut module.body[i] {
+                    if let Some(j) = class.body.iter().position(within) {
+                        class.body.remove(j);
+                        continue;
+                    }
+                    if class.arguments.take().is_some() {
+                        continue;
+                    }
                 }
+                module.body.remove(i);
             }
             None => return Ok(Notes::default()),
         }
@@ -2138,7 +2268,24 @@ fn describe_classes(records: &[Arc<Record>], sigs: &Sigs, host: &Host) -> Vec<Cl
             static_methods: own(r, true).into_iter().collect(),
         }
     };
-    records.iter().map(describe).collect()
+    let mut classes: Vec<_> = records.iter().map(describe).collect();
+    let mut imported: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
+    for f in host.functions.iter().filter(|f| f.imported) {
+        let Some((class, name)) = f.method() else {
+            continue;
+        };
+        let functions = imported.entry(class).or_default();
+        if f.refused.is_none() {
+            functions.insert(name.into(), describe_host(f, 0, None));
+        }
+    }
+    classes.extend(imported.into_iter().map(|(name, functions)| Class {
+        name: name.into(),
+        fields: Vec::new(),
+        methods: Vec::new(),
+        static_methods: functions.into_iter().collect(),
+    }));
+    classes
 }
 
 /// A function as the `torva` section has it.
@@ -2220,7 +2367,8 @@ fn compile_module(
     let mut records = records.to_vec();
     let protocols = Protocols::find(&module.body, &imported)?;
     let mut names = class_names(&module.body);
-    names.retain(|name| !protocols.0.contains_key(name.as_str()));
+    let exceptions = own_exceptions(&module.body, given, &protocols, &imported)?;
+    names.retain(|name| !protocols.0.contains_key(name.as_str()) && exceptions.get(name).is_none());
     names.extend(hosts.iter().cloned());
     let is_class = &|n: &str| names.contains(n);
     let mut methods = Vec::new();
@@ -2228,7 +2376,7 @@ fn compile_module(
         let Stmt::ClassDef(c) = stmt else {
             continue;
         };
-        if protocols.0.contains_key(c.name.as_str()) {
+        if protocols.0.contains_key(c.name.as_str()) || exceptions.get(&c.name).is_some() {
             continue;
         }
         if given.find(&c.name).is_some() {
@@ -2285,6 +2433,7 @@ fn compile_module(
         })
     })?;
     let mut extended = given.clone();
+    extended.exceptions = exceptions;
     if given.imports {
         for (function, def) in protocols.imports(&module.body, is_class)? {
             extended = extended.function(function);
@@ -2321,6 +2470,10 @@ fn compile_module(
             stubs.push_str("    pass\n");
         }
     }
+    for ExceptionClass { name, base, own } in given.exceptions.all() {
+        let mark = if *own { "@own\n" } else { "" };
+        stubs.push_str(&format!("{mark}class {name}({base}):\n    pass\n"));
+    }
     for stmt in &module.body {
         let def = match stmt {
             Stmt::FunctionDef(def) => def,
@@ -2344,7 +2497,7 @@ fn compile_module(
         if given.find(&def.name).is_some() {
             return Err(format!("`{}` is a host function", def.name).into()).at(&def.name);
         }
-        if known.contains_key(def.name.as_str()) {
+        if known.contains_key(def.name.as_str()) || given.exceptions.get(&def.name).is_some() {
             return Err(format!("`{}` is a class", def.name).into()).at(&def.name);
         }
         let mut sig = signature(def, None, is_class)?;
@@ -6289,9 +6442,10 @@ impl<'a> FnCtx<'a> {
                     },
                     _ => return Err("`raise` needs an exception's name".into()),
                 };
-                let kind = EXCEPTIONS
-                    .iter()
-                    .position(|e| *e == name)
+                let kind = self
+                    .host
+                    .exceptions
+                    .kind(name)
                     .ok_or(format!("unknown exception `{name}`"))?;
                 self.not_variable(name)?;
                 raisable(name, self.imported)?;
@@ -6304,7 +6458,7 @@ impl<'a> FnCtx<'a> {
                     [message] => {
                         self.expect(message, &Type::Str)?;
                         // Python's `str` of one is its argument's `repr`
-                        if kind as i32 == KEY {
+                        if self.host.exceptions.root(name) == "KeyError" {
                             self.repr(&Type::Str)?;
                         }
                     }
@@ -6730,16 +6884,64 @@ impl<'a> FnCtx<'a> {
         Ok(())
     }
 
-    /// The kinds an `except` clause naming `e` catches, as a bit mask.
-    fn exception_mask(&self, e: &Expr) -> Result<i32> {
+    /// The kinds an `except` clause naming `e` catches.
+    fn caught(&self, e: &Expr) -> Result<Vec<usize>> {
         let Expr::Name(n) = e else {
             return Err("`except` needs exception names".into()).at(e);
         };
         self.not_variable(&n.id).at(e)?;
         raisable(&n.id, self.imported).at(e)?;
-        let mask = catches(&n.id);
-        mask.ok_or(format!("unknown exception `{}`", n.id).into())
+        let kinds = self.host.exceptions.caught(&n.id);
+        kinds
+            .ok_or(format!("unknown exception `{}`", n.id).into())
             .at(e)
+    }
+
+    /// Whether the error of the `kind` in a local is one of `kinds`, as a number
+    /// that's 0 if it isn't.
+    fn is_caught(&mut self, kind: u32, kinds: &HashSet<usize>) {
+        // the bits of those built in, which are the first
+        let built_in = kinds.iter().filter(|kind| **kind < EXCEPTIONS.len());
+        let mask = built_in.fold(0, |mask, kind| mask | 1 << kind);
+        self.emit([
+            I::I32Const(1),
+            I::LocalGet(kind),
+            I::I32Shl,
+            I::I32Const(mask),
+            I::I32And,
+        ]);
+        if self.host.exceptions.all().is_empty() {
+            return;
+        }
+        // a shift is by the kind modulo 32
+        self.emit([
+            I::I32Const(0),
+            I::I32Ne,
+            I::LocalGet(kind),
+            I::I32Const(EXCEPTIONS.len() as i32),
+            I::I32LtU,
+            I::I32And,
+        ]);
+        let mut others: Vec<_> = kinds.iter().filter(|k| **k >= EXCEPTIONS.len()).collect();
+        others.sort();
+        // each run of numbers that follow each other, by its first and how many
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &other in others {
+            match runs.last_mut() {
+                Some((first, count)) if *first + *count == other => *count += 1,
+                _ => runs.push((other, 1)),
+            }
+        }
+        for (first, count) in runs {
+            self.emit([
+                I::LocalGet(kind),
+                I::I32Const(first as i32),
+                I::I32Sub,
+                I::I32Const(count as i32),
+                I::I32LtU,
+                I::I32Or,
+            ]);
+        }
     }
 
     /// Checks that no variable hides what `name` means.
@@ -6780,25 +6982,16 @@ impl<'a> FnCtx<'a> {
         let mut after = std::mem::take(&mut self.flow);
         for handler in &t.handlers {
             let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
-            let mask = match h.type_.as_deref() {
-                None => -1,
-                Some(Expr::Tuple(names)) => names
-                    .elts
-                    .iter()
-                    .map(|e| self.exception_mask(e))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .fold(0, |a, b| a | b),
-                Some(name) => self.exception_mask(name)?,
+            let kinds = match h.type_.as_deref() {
+                None => self.host.exceptions.caught("Exception").unwrap_or_default(),
+                Some(Expr::Tuple(names)) => {
+                    let kinds = names.elts.iter().map(|e| self.caught(e));
+                    kinds.collect::<Result<Vec<_>>>()?.concat()
+                }
+                Some(name) => self.caught(name)?,
             };
-            self.emit([
-                I::I32Const(1),
-                I::LocalGet(kind),
-                I::I32Shl,
-                I::I32Const(mask),
-                I::I32And,
-                I::If(BlockType::Empty),
-            ]);
+            self.is_caught(kind, &kinds.into_iter().collect());
+            self.emit([I::If(BlockType::Empty)]);
             self.depth += 1;
             // `as e` binds the error for the clause only, as in Python, where
             // it's deleted at the end. That would delete a variable too.

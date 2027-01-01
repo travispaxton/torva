@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use torva::{CompileError, Host, Limits, Runtime, Value};
+use torva::{CompileError, Function, Host, Limits, Runtime, Type, Value};
 
 /// Few calls, as on Linux each test's runtime reserves address space for them,
 /// and as many tests run at once as there are cores.
@@ -1425,6 +1425,29 @@ fn analysis() {
 }
 
 #[test]
+fn analysis_of_a_component() {
+    use std::sync::Arc;
+    let wit = "package a:b;
+        interface text { tidied: func(text: string) -> string; }
+        world w { import text; export run: func(name: string) -> string; }";
+    let given = torva::Component {
+        resolve: Some(Arc::new(|module, _| {
+            Ok((module == "tools").then(|| "text".into()))
+        })),
+        ..Default::default()
+    };
+    let source = "from tools import Text\ndef run(name: str) -> str:\n    Text.\n    return Text.tidied(name)\n";
+    let found = torva::analyze_component(source, wit, &given).unwrap();
+    let signature = "(text: str) -> str".to_string();
+    assert_eq!(found.classes[0].name, "Text");
+    let functions = [("tidied".to_string(), signature.clone())];
+    assert_eq!(found.classes[0].static_methods, functions);
+    assert!(found.expressions.iter().any(|e| e.ty == signature));
+    let wrong = torva::analyze_component(source, "world", &given).unwrap_err();
+    assert!(!wrong.is::<torva::CompileError>());
+}
+
+#[test]
 fn host_methods() {
     use torva::{Function, Record, Type};
     let runtime = Runtime::new(limits()).unwrap();
@@ -2521,4 +2544,61 @@ def deep(n: int) -> int:
         assert_eq!(error.to_string(), message);
         assert_eq!(error.downcast_ref(), Some(&trap));
     }
+}
+
+#[test]
+fn exceptions() {
+    let fail = Function::new("find", Type::Int, |_| {
+        Err(torva::Exception {
+            kind: "NoUser".into(),
+            message: "Ada".into(),
+        }
+        .into())
+    });
+    let host = Host::new()
+        .exception("Missing", "LookupError")
+        .exception("NoUser", "Missing")
+        .function(fail);
+    let source = r#"
+class Mine(NoUser):
+    pass
+
+
+def caught() -> str:
+    try:
+        return str(find())
+    except Missing as e:
+        return f"no {e}"
+
+
+def fails(own: bool) -> int:
+    if own:
+        raise Mine("mine")
+    return find()
+"#;
+    let runtime = Runtime::new(Limits::default()).unwrap();
+    let program = runtime.load_with(source, &host).unwrap();
+    let call = |name: &str, args: &[Value]| runtime.call(&program, name, args);
+    assert_eq!(call("caught", &[]).unwrap(), Value::Str("no Ada".into()));
+    for (own, kind, message) in [(true, "Mine", "mine"), (false, "NoUser", "Ada")] {
+        let e = call("fails", &[Value::Bool(own)]).unwrap_err();
+        let e = e.downcast_ref::<torva::Exception>().unwrap();
+        assert_eq!((&*e.kind, &*e.message), (kind, message));
+    }
+    let classes: Vec<_> = program
+        .exceptions()
+        .iter()
+        .map(|class| (&*class.name, &*class.base, class.own))
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            ("Missing", "LookupError", false),
+            ("NoUser", "Missing", false),
+            ("Mine", "NoUser", true),
+        ]
+    );
+    // it's based on one that isn't there yet
+    let host = Host::new().exception("NoUser", "Missing");
+    assert!(runtime.load_with("", &host).is_err());
 }

@@ -921,6 +921,79 @@ def test_resolving() -> None:
         torva.Runtime().load(SHOP)
 
 
+def test_analyze() -> None:
+    def analyzed(source: str, **given: Any) -> torva.Analysis:
+        given = {"types": TYPES, "resolve": resolve, **given}
+        return torva.analyze_component(source, TOOLS_WIT, "shop", **given)
+
+    def types_in(source: str, found: torva.Analysis) -> dict[str, str]:
+        lines = source.split("\n")
+        return {
+            lines[e.line - 1][e.column - 1 : e.end_column - 1]: e.type
+            for e in found.expressions
+            if e.line == e.end_line
+        }
+
+    found = analyzed(SHOP)
+    types = types_in(SHOP, found)
+    assert types["Money.doubled"] == "(price: Decimal) -> Decimal"
+    assert types["Money.resized"] == "(size: str) -> str"
+    assert types["moment"] == "datetime"
+    [money] = found.classes
+    assert (money.name, money.fields, money.methods) == ("Money", {}, {})
+    assert money.static_methods["first"] == "(texts: list[str]) -> str | None"
+    assert money.static_methods["half"] == "(n: int) -> int"
+    assert "sum" not in money.static_methods
+
+    for line in ("Money.", "x = Money.", "Money.doubled(Money.)", "Money.pong()"):
+        source = SHOP.replace("Money.ping()", line)
+        found = analyzed(source)
+        assert types_in(source, found)["moment"] == "datetime"
+        assert [c.name for c in found.classes] == ["Money"]
+    for old, new in (("shop.tools", "shop.broken"), ("import Money", "import Lost")):
+        source = SHOP.replace(old, new)
+        found = analyzed(source)
+        assert types_in(source, found)["name"] == "str"
+        assert found.classes == []
+    assert analyzed(SHOP, resolve=None).classes == []
+    with pytest.raises(ZeroDivisionError, match="a bug"):
+        analyzed(SHOP.replace("shop.tools", "shop.bug"))
+    with pytest.raises(ValueError, match="the WIT is wrong"):
+        torva.analyze_component(SHOP, "interface {")
+
+
+def test_analyze_a_protocol_that_is_imported() -> None:
+    wit = """
+package shop:orders;
+interface orders {
+  record order { id: s64 }
+  save: func(orders: list<order>) -> result<_, string>;
+}
+world shop { import orders; export run: func(); }
+"""
+    source = """
+from dataclasses import dataclass
+from typing import Protocol
+
+@dataclass
+class Order:
+    id: int
+
+class Orders(Protocol):
+    @staticmethod
+    def save(orders: list[Order]) -> None: ...
+
+def run() -> None:
+    Orders.
+"""
+    found = torva.analyze_component(source, wit)
+    shown = [(c.name, c.fields, c.static_methods) for c in found.classes]
+    assert shown == [
+        ("Order", {"id": "int"}, {}),
+        ("Orders", {}, {"save": "(orders: list[Order]) -> None"}),
+    ]
+
+
 def test_types(money: bytes) -> None:
     with pytest.raises(torva.CompileError, match="expected str, got Decimal"):
         torva.component(SHOP, TOOLS_WIT, "shop", resolve=resolve)
@@ -1196,6 +1269,16 @@ def test_bad_wit(wit: str, world: str | None) -> None:
     assert not isinstance(caught.value, torva.CompileError)
 
 
+def test_component_omits_local_rust_paths() -> None:
+    wasm = torva.component(
+        "def f() -> None:\n    pass", "package a:b; world w { export f: func(); }"
+    )
+    assert b"/.rustup/" not in wasm
+    assert b"/.cargo/registry/" not in wasm
+    assert b"/Users/" not in wasm
+    assert b"/home/" not in wasm
+
+
 def test_the_support_is_up_to_date() -> None:
     """If this fails, run support/build.sh."""
     for line in (SUPPORT / "built.sha256").read_text().splitlines():
@@ -1204,3 +1287,41 @@ def test_the_support_is_up_to_date() -> None:
         if not name.endswith(".wasm"):
             content = content.replace(b"\r\n", b"\n")
         assert hashlib.sha256(content).hexdigest() == expected, name
+
+
+def test_own_exceptions() -> None:
+    source = """
+class CreditError(Exception):
+    pass
+
+
+class LimitError(CreditError):
+    pass
+
+
+def caught(n: int) -> str:
+    try:
+        return str(fail(n))
+    except CreditError as e:
+        return str(e)
+
+
+def fail(n: int) -> int:
+    if n > 1:
+        raise LimitError(f"over by {n}")
+    if n > 0:
+        raise ValueError("value")
+    return n
+"""
+    wit = """package a:b;
+
+world w {
+  export caught: func(n: s64) -> string;
+  export fail: func(n: s64) -> s64;
+}
+"""
+    instance = Instance(torva.component(source, wit))
+    assert instance("caught", 0) == "0"
+    assert instance("caught", 5) == "over by 5"
+    for n in (1, 2):
+        instance.traps("fail", n)

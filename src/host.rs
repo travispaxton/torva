@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use wasmtime::{Caller, Error, Linker, Result};
 
-use crate::compile::{EXCEPTIONS, Records, Shape, check_result};
+use crate::compile::{Records, Shape, check_result};
+use crate::exceptions::{ExceptionClass, Exceptions};
 use crate::value::{Guest, Units, conforms};
 use crate::{ArgumentError, Exception, Record, State, Type, Value};
 
@@ -240,10 +241,12 @@ impl fmt::Debug for Function {
     }
 }
 
-/// What a program can use by name, with no import: classes, and functions.
+/// What a program can use by name, with no import: classes, exceptions and
+/// functions.
 #[derive(Clone, Debug, Default)]
 pub struct Host {
     pub(crate) records: Vec<Arc<Record>>,
+    pub(crate) exceptions: Exceptions,
     pub(crate) functions: Vec<Arc<Function>>,
     /// Whether the program is to be a component, whose protocols can declare
     /// functions that it imports.
@@ -275,6 +278,19 @@ impl Host {
     /// its own included.
     pub fn record(mut self, record: impl Into<Arc<Record>>) -> Self {
         self.records.push(record.into());
+        self
+    }
+
+    /// Adds an exception that programs can raise, catch and base theirs on. Its
+    /// `base` is one that's built in, such as `ValueError`, or another of the
+    /// host's, which has to be added first. To raise one, a function fails with an
+    /// `Exception` whose `kind` is its name.
+    pub fn exception(mut self, name: &str, base: &str) -> Self {
+        self.exceptions.add(ExceptionClass {
+            name: name.into(),
+            base: base.into(),
+            own: false,
+        });
         self
     }
 
@@ -329,6 +345,7 @@ pub(crate) struct Shared {
     /// The size of its stack of roots, if it has one.
     pub stack: usize,
     pub records: Records,
+    pub exceptions: Exceptions,
     /// The host functions the program calls, by its numbers for them.
     pub functions: Vec<Called>,
     /// The program's t-strings, by its numbers for them.
@@ -419,7 +436,7 @@ impl Call {
             }
             Err(e) => {
                 let Some((kind, message)) = e.downcast_ref::<Exception>().and_then(|e| {
-                    let kind = EXCEPTIONS.iter().position(|k| *k == e.kind)?;
+                    let kind = self.shared.exceptions.kind(&e.kind)?;
                     Some((kind, Value::Str(e.message.clone())))
                 }) else {
                     return Err(e);
